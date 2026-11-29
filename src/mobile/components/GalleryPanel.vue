@@ -32,10 +32,21 @@ const dialog = useDialog()
 
 const items = ref<GalleryItem[]>([])
 const loading = ref(false)
+
+/// 双列按「下一张放到当前较矮的一列」排，保证越靠上的越新
+const doubleColumns = computed<GalleryItem[][]>(() => {
+  const columns: GalleryItem[][] = [[], []]
+  const heights = [0, 0]
+  for (const item of items.value) {
+    const column = heights[0] <= heights[1] ? 0 : 1
+    columns[column].push(item)
+    const ratio = item.width > 0 && item.height > 0 ? item.height / item.width : 1.4
+    heights[column] += ratio + 0.06
+  }
+  return columns
+})
 const mode = ref<GalleryMode>(readMode())
 const selected = ref<GalleryItem>()
-/// 大图左右切图方向：1 下一张，-1 上一张，0 不播入场动画
-const slideDirection = ref(0)
 /// 必须是可写 ref：useOverlayLayer 关闭时会写 false，computed 写不进去，返回键就失效
 const viewerShowing = ref(false)
 useOverlayLayer(viewerShowing)
@@ -84,7 +95,7 @@ function imageUrl(item: GalleryItem): string {
 
 function openViewer(item: GalleryItem) {
   resetZoom()
-  slideDirection.value = 0
+  dragX.value = 0
   selected.value = item
   viewerShowing.value = true
 }
@@ -167,11 +178,35 @@ async function saveToAlbum() {
 const scale = ref(1)
 const offsetX = ref(0)
 const offsetY = ref(0)
+const baseSize = ref({ width: 0, height: 0 })
 let pinchDistance = 0
 let pinchStartScale = 1
 let dragStart: { x: number; y: number; offsetX: number; offsetY: number } | undefined
-/// 大图模式左右滑切换：单指、未缩放时记录起点
-let swipeStart: { x: number; y: number } | undefined
+
+/// 轮播：轨道固定三格（上一张 / 当前 / 下一张），拖动时整条轨道平移
+const stageEl = ref<HTMLElement>()
+const dragX = ref(0)
+const carouselAnimating = ref(false)
+let carouselStartX = 0
+let carouselDragging = false
+let swipeTimer: number | undefined
+let pendingSwipe: GalleryItem | undefined
+
+const currentIndex = computed(() => {
+  const current = selected.value
+  return current === undefined ? -1 : items.value.findIndex((item) => item.id === current.id)
+})
+
+const carouselSlides = computed(() => {
+  const index = currentIndex.value
+  if (index < 0) return []
+  return [items.value[index - 1], items.value[index], items.value[index + 1]]
+})
+
+const trackStyle = computed(() => ({
+  transform: `translate3d(calc(-33.3333% + ${dragX.value}px), 0, 0)`,
+  transition: carouselAnimating.value ? 'transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none',
+}))
 
 const imageStyle = computed(() => ({
   transform: `translate(${offsetX.value}px, ${offsetY.value}px) scale(${scale.value})`,
@@ -183,6 +218,32 @@ function resetZoom() {
   offsetY.value = 0
 }
 
+/// 记录当前图在 scale=1 时实际显示尺寸：缩放时用它把左右边界夹住
+function onViewerImageLoad(event: Event, position: number) {
+  if (position !== 1) return
+  const image = event.target as HTMLImageElement
+  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
+  const stageHeight = stageEl.value?.clientHeight ?? window.innerHeight
+  if (image.naturalWidth === 0 || image.naturalHeight === 0) return
+  const ratio = Math.min(stageWidth / image.naturalWidth, stageHeight / image.naturalHeight)
+  baseSize.value = { width: image.naturalWidth * ratio, height: image.naturalHeight * ratio }
+}
+
+function clampOffsets() {
+  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
+  const stageHeight = stageEl.value?.clientHeight ?? window.innerHeight
+  const maxX = Math.max(0, (baseSize.value.width * scale.value - stageWidth) / 2)
+  const maxY = Math.max(0, (baseSize.value.height * scale.value - stageHeight) / 2)
+  offsetX.value = Math.min(maxX, Math.max(-maxX, offsetX.value))
+  offsetY.value = Math.min(maxY, Math.max(-maxY, offsetY.value))
+}
+
+function minZoomScale(): number {
+  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
+  if (baseSize.value.width <= 0) return 1
+  return Math.max(1, stageWidth / baseSize.value.width)
+}
+
 function distanceOf(touches: TouchList): number {
   const first = touches[0]
   const second = touches[1]
@@ -190,16 +251,36 @@ function distanceOf(touches: TouchList): number {
   return Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY)
 }
 
+/// 新触摸立即结束上一段吸附动画：不必等动画播完才能滑下一张
+function settleSwipe() {
+  if (swipeTimer !== undefined) {
+    window.clearTimeout(swipeTimer)
+    swipeTimer = undefined
+  }
+  if (pendingSwipe !== undefined) {
+    selected.value = pendingSwipe
+    pendingSwipe = undefined
+  }
+  carouselAnimating.value = false
+  dragX.value = 0
+}
+
 function onTouchStart(event: TouchEvent) {
-  swipeStart = undefined
+  settleSwipe()
   if (event.touches.length === 2) {
     pinchDistance = distanceOf(event.touches)
-    pinchStartScale = scale.value
+    // 双指开始时至少放大到左右贴边，避免图片两侧留黑
+    pinchStartScale = Math.max(scale.value, minZoomScale())
+    scale.value = pinchStartScale
+    clampOffsets()
     dragStart = undefined
+    carouselDragging = false
     return
   }
   if (scale.value === 1 && event.touches.length === 1) {
-    swipeStart = { x: event.touches[0].clientX, y: event.touches[0].clientY }
+    carouselStartX = event.touches[0].clientX
+    carouselDragging = true
+    dragX.value = 0
     return
   }
   if (scale.value > 1 && event.touches.length === 1) {
@@ -216,45 +297,66 @@ function onTouchMove(event: TouchEvent) {
   if (event.touches.length === 2 && pinchDistance > 0) {
     event.preventDefault()
     const next = (distanceOf(event.touches) / pinchDistance) * pinchStartScale
-    scale.value = Math.min(4, Math.max(1, next))
+    scale.value = Math.min(4, Math.max(minZoomScale(), next))
+    clampOffsets()
+    return
+  }
+  if (carouselDragging && scale.value === 1 && event.touches.length === 1) {
+    event.preventDefault()
+    const width = stageEl.value?.clientWidth ?? window.innerWidth
+    let dx = event.touches[0].clientX - carouselStartX
+    if (dx > 0 && currentIndex.value <= 0) {
+      dx = 0
+    }
+    if (dx < 0 && currentIndex.value >= items.value.length - 1) {
+      dx = 0
+    }
+    dragX.value = Math.max(-width, Math.min(width, dx))
     return
   }
   if (dragStart !== undefined && scale.value > 1 && event.touches.length === 1) {
     event.preventDefault()
     offsetX.value = dragStart.offsetX + event.touches[0].clientX - dragStart.x
     offsetY.value = dragStart.offsetY + event.touches[0].clientY - dragStart.y
+    clampOffsets()
   }
 }
 
-function onTouchEnd(event: TouchEvent) {
+function onTouchEnd() {
   dragStart = undefined
   pinchDistance = 0
-  const start = swipeStart
-  swipeStart = undefined
-  if (start !== undefined && scale.value === 1) {
-    const touch = event.changedTouches[0]
-    if (touch !== undefined) {
-      const dx = touch.clientX - start.x
-      const dy = touch.clientY - start.y
-      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-        switchItem(dx < 0 ? 1 : -1)
-      }
+  if (carouselDragging && scale.value === 1) {
+    carouselDragging = false
+    const width = stageEl.value?.clientWidth ?? window.innerWidth
+    const threshold = width * 0.25
+    if (dragX.value < -threshold && currentIndex.value < items.value.length - 1) {
+      commitSwipe(1, width)
+    } else if (dragX.value > threshold && currentIndex.value > 0) {
+      commitSwipe(-1, width)
+    } else {
+      carouselAnimating.value = true
+      dragX.value = 0
+      window.setTimeout(() => {
+        carouselAnimating.value = false
+      }, 280)
     }
+    return
   }
-  if (scale.value < 1.05) {
+  if (scale.value <= minZoomScale()) {
     resetZoom()
   }
 }
 
-function switchItem(delta: number) {
-  const current = selected.value
-  if (current === undefined) return
-  const index = items.value.findIndex((item) => item.id === current.id)
-  const next = items.value[index + delta]
+function commitSwipe(delta: number, width: number) {
+  const next = items.value[currentIndex.value + delta]
   if (next === undefined) return
-  slideDirection.value = delta
-  resetZoom()
-  selected.value = next
+  pendingSwipe = next
+  carouselAnimating.value = true
+  dragX.value = -delta * width
+  swipeTimer = window.setTimeout(() => {
+    swipeTimer = undefined
+    settleSwipe()
+  }, 200)
 }
 
 onMounted(() => void load())
@@ -277,7 +379,7 @@ onMounted(() => void load())
 
     <div v-if="loading" class="empty">{{ t('common.loading') }}</div>
     <div v-else-if="items.length === 0" class="empty">{{ t('mobile.galleryEmpty') }}</div>
-    <div v-else class="masonry" :class="`mode-${mode}`">
+    <div v-else-if="mode === 'single'" class="gallery-single">
       <button
         v-for="item in items"
         :key="item.id"
@@ -286,6 +388,18 @@ onMounted(() => void load())
         @click="openViewer(item)">
         <img :src="imageUrl(item)" alt="" loading="lazy" />
       </button>
+    </div>
+    <div v-else class="gallery-double">
+      <div v-for="(column, columnIndex) in doubleColumns" :key="columnIndex" class="gallery-column">
+        <button
+          v-for="item in column"
+          :key="item.id"
+          class="tile"
+          type="button"
+          @click="openViewer(item)">
+          <img :src="imageUrl(item)" alt="" loading="lazy" />
+        </button>
+      </div>
     </div>
 
     <teleport to="body">
@@ -299,18 +413,23 @@ onMounted(() => void load())
           </div>
         </div>
         <div
+          ref="stageEl"
           class="viewer-stage"
           @touchstart.passive="onTouchStart"
           @touchmove="onTouchMove"
           @touchend="onTouchEnd">
-          <img
-            :key="selected.id"
-            :src="imageUrl(selected)"
-            :class="slideDirection === 1 ? 'slide-next' : slideDirection === -1 ? 'slide-prev' : ''"
-            alt=""
-            :style="imageStyle"
-            draggable="false"
-            @dblclick="scale = scale > 1 ? 1 : 2.5; offsetX = 0; offsetY = 0" />
+          <div class="viewer-track" :style="trackStyle">
+            <div v-for="(item, position) in carouselSlides" :key="position" class="viewer-slide">
+              <img
+                v-if="item !== undefined"
+                :src="imageUrl(item)"
+                alt=""
+                :style="position === 1 ? imageStyle : undefined"
+                @load="onViewerImageLoad($event, position)"
+                draggable="false"
+                @dblclick="position === 1 ? (scale = scale > 1 ? 1 : 2.5) : undefined; offsetX = 0; offsetY = 0" />
+            </div>
+          </div>
         </div>
         <div class="viewer-actions">
           <button type="button" @click="jumpToComic">{{ t('mobile.galleryOpenComic') }}</button>
@@ -357,31 +476,35 @@ onMounted(() => void load())
   color: #666;
 }
 
-.masonry {
-  width: 100%;
-}
-
-.mode-double.masonry {
-  column-count: 2;
-  column-gap: 6px;
-}
-
-.mode-single.masonry {
+.gallery-single {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
+.gallery-double {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.gallery-column {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
 .tile {
   display: block;
   width: 100%;
-  margin: 0 0 6px;
+  margin: 0;
   padding: 0;
   border: none;
   border-radius: 4px;
   background: #f2f2f2;
   overflow: hidden;
-  break-inside: avoid;
 }
 
 .tile img {
@@ -412,39 +535,33 @@ onMounted(() => void load())
 
 .viewer-stage {
   flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
   overflow: hidden;
   touch-action: none;
 }
 
-.viewer-stage img {
+.viewer-track {
+  display: flex;
+  width: 300%;
+  height: 100%;
+  will-change: transform;
+}
+
+.viewer-slide {
+  flex: 0 0 33.3333%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  overflow: hidden;
+}
+
+.viewer-slide img {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   transition: transform 0.05s linear;
   user-select: none;
-}
-
-.viewer-stage img.slide-next {
-  animation: viewer-slide-next 0.22s ease-out;
-}
-
-.viewer-stage img.slide-prev {
-  animation: viewer-slide-prev 0.22s ease-out;
-}
-
-@keyframes viewer-slide-next {
-  from {
-    transform: translateX(100%);
-  }
-}
-
-@keyframes viewer-slide-prev {
-  from {
-    transform: translateX(-100%);
-  }
 }
 
 .viewer-info {

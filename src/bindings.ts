@@ -1387,7 +1387,7 @@ comicId: number | null;
  * 来自下载目录还是导出目录（只有"占用最大的漫画"有）
  */
 source: LocalLibrarySource | null }
-export type StorageStats = { download: SizeStat; export: SizeStat; logs: SizeStat; 
+export type StorageStats = { download: SizeStat; export: SizeStat; gallery: SizeStat; logs: SizeStat; 
 /**
  * 快速阅读器分享包（下载目录 + 导出目录里的）
  */

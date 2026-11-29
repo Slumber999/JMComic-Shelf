@@ -359,11 +359,22 @@ async function copyRepoUrl() {
           </div>
         </div>
         <div class="dir-row">
-          <button class="dir-line dir-toggle" type="button" @click="confirmCleanLogs">
+          <div class="dir-line">
+            <span class="dir-name">{{ t('mobile.gallery') }}</span>
+            <span class="usage-size">{{ formatBytes(stats.gallery.bytes) }}</span>
+            <span class="usage-count">{{ t('settings.storage.pageCount', { count: stats.gallery.count }) }}</span>
+            <span class="dir-spacer" />
+          </div>
+        </div>
+        <div class="dir-row">
+          <div class="dir-line">
             <span class="dir-name">{{ t('settings.storage.logsLabel') }}</span>
             <span class="usage-size">{{ formatBytes(stats.logs.bytes) }}</span>
             <span class="usage-count">{{ t('settings.storage.fileCount', { count: stats.logs.count }) }}</span>
-          </button>
+            <button class="dir-trash" type="button" @click="confirmCleanLogs">
+              <ph-trash :size="15" />
+            </button>
+          </div>
         </div>
       </div>
       <p v-else-if="!loading" class="field-hint">{{ t('settings.storage.countingShort') }}</p>
@@ -501,6 +512,23 @@ async function copyRepoUrl() {
   transform: rotate(180deg);
 }
 
+.dir-spacer {
+  flex: 0 0 16px;
+}
+
+.dir-trash {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #999;
+}
+
 .dir-group {
   display: flex;
   flex-direction: column;
@@ -511,7 +539,7 @@ async function copyRepoUrl() {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  height: 62vh;
+  max-height: 66vh;
   padding: 9px 10px;
   overflow-y: auto;
   border: 1px solid #eee;

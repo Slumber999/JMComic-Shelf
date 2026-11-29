@@ -6,6 +6,7 @@ import { PhColumns, PhHandSwipeLeft, PhHandSwipeRight, PhRows, PhX } from '@phos
 import { useMessage } from 'naive-ui'
 import { useI18n } from '../i18n.ts'
 import { showError } from '../errors.ts'
+import { galleryEnabled } from './useGalleryEnabled.ts'
 import { getProgress, markChapterRead, saveProgress as saveReaderProgress } from '../reader/progress.ts'
 import { recordLocalHistory } from '../reader/history.ts'
 import { readerPageUrl } from '../reader/protocol.ts'
@@ -1716,7 +1717,7 @@ onBeforeUnmount(() => {
           </button>
         </header>
         <div class="sheet-list">
-          <button class="sheet-item" type="button" @click="collectCurrentPage">
+          <button v-if="galleryEnabled" class="sheet-item" type="button" @click="collectCurrentPage">
             <span class="sheet-title">{{ t('mobile.collectToGallery') }}</span>
           </button>
           <button class="sheet-item" type="button" @click="savePageToGallery">
