@@ -51,6 +51,9 @@ pub async fn get_favorite_folders(app: AppHandle) -> CommandResult<Vec<FavoriteF
 
     // 收藏夹列表里就有账号 uid，顺手记给索引用，省掉一次请求
     favorites_index::remember_account_uid(&favorites.folder_list);
+    if let Err(err) = favorites_index::prune_folders(&app, &favorites.folder_list).await {
+        tracing::warn!(message = %err, "清理失效收藏夹索引失败");
+    }
 
     Ok(favorites.folder_list)
 }
@@ -92,6 +95,13 @@ pub async fn get_favorite_folder(
         .get_favorite_folder(folder_id, page, sort)
         .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
+
+    favorites_index::remember_account_uid(&get_favorite_resp_data.folder_list);
+    if page == 1 {
+        if let Err(err) = favorites_index::prune_folders(&app, &get_favorite_resp_data.folder_list).await {
+            tracing::warn!(message = %err, "清理失效收藏夹索引失败");
+        }
+    }
 
     let get_favorite_result = GetFavoriteResult::from_resp_data(&app, get_favorite_resp_data)
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
@@ -224,6 +234,7 @@ pub async fn remove_from_favorites_index(app: AppHandle, comic_id: i64) -> Comma
         .await
         .map_err(|err| CommandError::from("更新收藏夹索引失败", err))
 }
+
 
 /// 收藏夹的标签快照：标签云（按出现次数倒序）+ 已经取到标签的每本漫画
 /// - 纯本地读缓存，不发请求；没缓存过的本不参与统计

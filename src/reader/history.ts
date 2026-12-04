@@ -13,7 +13,36 @@ export interface LocalHistoryEntry {
 }
 
 const KEY_PREFIX = 'reader-history:'
-const MAX_ENTRIES = 500
+const LIMIT_KEY = 'view:localHistoryLimit'
+export const LOCAL_HISTORY_LIMITS = [500, 1000, 1500] as const
+
+function loadLimit(): number {
+  try {
+    const saved = Number(localStorage.getItem(LIMIT_KEY))
+    if (LOCAL_HISTORY_LIMITS.includes(saved as (typeof LOCAL_HISTORY_LIMITS)[number])) {
+      return saved
+    }
+  } catch {
+    // 忽略读取失败
+  }
+  return 500
+}
+
+/// 本地历史保留上限（本），可在设置页调整
+export const localHistoryLimit = ref<number>(loadLimit())
+
+export function setLocalHistoryLimit(value: number): void {
+  if (!LOCAL_HISTORY_LIMITS.includes(value as (typeof LOCAL_HISTORY_LIMITS)[number])) {
+    return
+  }
+  localHistoryLimit.value = value
+  try {
+    localStorage.setItem(LIMIT_KEY, String(value))
+  } catch {
+    // 忽略写入失败
+  }
+  trim()
+}
 
 const entries = ref<Record<string, LocalHistoryEntry>>({})
 
@@ -51,10 +80,10 @@ function loadAll(): void {
 
 function trim(): void {
   const list = Object.values(entries.value).sort((a, b) => b.lastAt - a.lastAt)
-  if (list.length <= MAX_ENTRIES) {
+  if (list.length <= localHistoryLimit.value) {
     return
   }
-  for (const entry of list.slice(MAX_ENTRIES)) {
+  for (const entry of list.slice(localHistoryLimit.value)) {
     delete entries.value[String(entry.comicId)]
     try {
       localStorage.removeItem(KEY_PREFIX + entry.comicId)

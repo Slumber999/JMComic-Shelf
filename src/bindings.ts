@@ -748,6 +748,65 @@ async exportPdfChapters(comic: Comic, chapterIds: number[]) : Promise<Result<nul
 /**
  * 空间统计：下载目录 / 导出目录 / 日志目录的占用，以及可以清理的东西
  */
+async getDataStats() : Promise<Result<DataStats, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_data_stats") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async exportFavoritesBackup() : Promise<Result<string[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_favorites_backup") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async exportTagsBackup() : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_tags_backup") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async exportGalleryBackup() : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_gallery_backup") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async importFavoritesBackup(text: string) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_favorites_backup", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getTempFavorites() : Promise<ComicInFavorite[]> {
+    return await TAURI_INVOKE("get_temp_favorites");
+},
+async addTempFavorite(comic: Comic) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("add_temp_favorite", { comic }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeTempFavorite(comicId: number) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_temp_favorite", { comicId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getStorageEntries(source: LocalLibrarySource) : Promise<Result<StorageEntry[], CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_storage_entries", { source }) };
@@ -1121,6 +1180,9 @@ export type Language = "zh-CN" | "zh-TW"
  * - 注意：这只是"看哪个目录"的视图偏好，由前端存在 localStorage 里，
  * 不再是 Config 的一部分（切一下目录不该触发保存配置）
  */
+export type DataStats = { favoritesBytes: number; favoritesCount: number; tagsBytes: number; tagsCount: number; galleryBytes: number; galleryCount: number }
+
+export type TempFavoriteInput = { id: number; name: string; author: string }
 export type GalleryItem = { id: string; galleryId: string; comicId: number; comicTitle: string; chapterId: number; chapterTitle: string; pageIndex: number; width: number; height: number; createdAt: number }
 export type LocalLibrarySource = 
 /**
@@ -1387,7 +1449,7 @@ comicId: number | null;
  * 来自下载目录还是导出目录（只有"占用最大的漫画"有）
  */
 source: LocalLibrarySource | null }
-export type StorageStats = { download: SizeStat; export: SizeStat; gallery: SizeStat; logs: SizeStat; 
+export type StorageStats = { download: SizeStat; export: SizeStat; logs: SizeStat; 
 /**
  * 快速阅读器分享包（下载目录 + 导出目录里的）
  */

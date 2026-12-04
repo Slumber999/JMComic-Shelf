@@ -17,7 +17,7 @@ use std::{
 use eyre::{eyre, WrapErr};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use walkdir::WalkDir;
 
 use crate::config::LocalLibrarySource;
@@ -69,8 +69,6 @@ pub struct StorageStats {
     pub leftovers: Vec<StorageEntry>,
     /// 占用最大的几本漫画
     pub biggest_comics: Vec<StorageEntry>,
-    /// 本地画廊（图片 + 缩略图 + 索引）
-    pub gallery: SizeStat,
 }
 
 #[derive(Default)]
@@ -124,18 +122,7 @@ pub fn stats(app: &AppHandle) -> eyre::Result<StorageStats> {
     biggest_comics.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     biggest_comics.truncate(BIGGEST_COMIC_COUNT);
 
-    let (gallery_bytes, gallery_count) = gallery_stat(app)?;
-
     Ok(StorageStats {
-        gallery: SizeStat {
-            path: app
-                .path()
-                .app_data_dir()
-                .map(|dir| dir.join("gallery").to_string_lossy().to_string())
-                .unwrap_or_default(),
-            bytes: gallery_bytes,
-            count: gallery_count,
-        },
         download: SizeStat {
             path: download_dir.to_string_lossy().to_string(),
             bytes: download_scan.bytes,
@@ -177,30 +164,6 @@ pub fn entries(app: &AppHandle, source: LocalLibrarySource) -> eyre::Result<Vec<
     Ok(entries)
 }
 
-/// 画廊占用：总字节数统计整个 gallery 目录（含缩略图/索引），count 只数原图页数
-fn gallery_stat(app: &AppHandle) -> eyre::Result<(u64, u32)> {
-    let gallery_dir = app.path().app_data_dir()?.join("gallery");
-    if !gallery_dir.exists() {
-        return Ok((0, 0));
-    }
-    let mut bytes = 0_u64;
-    let mut pages = 0_u32;
-    for entry in WalkDir::new(&gallery_dir).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let in_images = entry
-            .path()
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .is_some_and(|name| name == "images");
-        if in_images {
-            pages += 1;
-        }
-    }
-    Ok((bytes, pages))
-}
 /// 清理下载残留（`.下载中-*`），返回释放的字节数
 pub fn clean_leftovers(app: &AppHandle) -> eyre::Result<u64> {
     let (download_dir, _) = dirs(app);

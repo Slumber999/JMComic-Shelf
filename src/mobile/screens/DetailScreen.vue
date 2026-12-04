@@ -465,6 +465,8 @@ async function changePage(next: number) {
             v-if="favoriteComicId !== 0"
             :comic-id="favoriteComicId"
             :is-favorite="comicIsFavorite"
+            :show-temp="true"
+            :comic="comic"
             variant="button"
             @favorite-changed="reloadComic" />
           <span>{{ t('favoriteButton.titleFavorite') }}</span>

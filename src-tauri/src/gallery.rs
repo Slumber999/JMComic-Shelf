@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    io::Cursor,
+    io::{Cursor, Write},
     path::PathBuf,
     sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
@@ -25,7 +25,6 @@ use crate::{
 
 const DEFAULT_GALLERY: &str = "default";
 const INDEX_VERSION: u32 = 1;
-const THUMB_WIDTH: u32 = 480;
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -73,7 +72,6 @@ fn gallery_dir(app: &AppHandle) -> eyre::Result<PathBuf> {
         .wrap_err("获取应用数据目录失败")?
         .join("gallery");
     fs::create_dir_all(dir.join("images")).wrap_err("创建画廊图片目录失败")?;
-    fs::create_dir_all(dir.join("thumbs")).wrap_err("创建画廊缩略图目录失败")?;
     Ok(dir)
 }
 
@@ -117,28 +115,6 @@ fn content_type_of(name: &str) -> &'static str {
     }
 }
 
-/// 生成缩略图：只缩宽，保持比例；解码失败就跳过，卡片退化为原图
-fn write_thumb(dir: &PathBuf, id: &str, bytes: &[u8]) -> Option<()> {
-    let image = image::load_from_memory(bytes).ok()?;
-    let width = image.width();
-    let height = image.height();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let target_width = width.min(THUMB_WIDTH);
-    let thumb = if target_width < width {
-        image.resize(target_width, u32::MAX, image::imageops::FilterType::Triangle)
-    } else {
-        image
-    };
-    let mut buffer = Vec::new();
-    thumb
-        .to_rgb8()
-        .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::Jpeg)
-        .ok()?;
-    fs::write(dir.join("thumbs").join(format!("{id}.jpg")), buffer).ok()?;
-    Some(())
-}
 
 #[instrument(level = "error", skip_all, fields(comic_id = comic_id, page = page_index))]
 fn add_image(
@@ -169,7 +145,6 @@ fn add_image(
     fs::write(dir.join("images").join(&name), &bytes).wrap_err("写入画廊图片失败")?;
     let (width, height) = image::image_dimensions(dir.join("images").join(&name))
         .wrap_err("读取画廊图片尺寸失败")?;
-    write_thumb(&dir, &id, &bytes);
 
     let item = GalleryItem {
         id,
@@ -252,20 +227,56 @@ pub fn gallery_remove(app: AppHandle, id: String) -> CommandResult<()> {
             }
         }
     }
-    let thumb = dir.join("thumbs").join(format!("{}.jpg", item.id));
-    let _ = fs::remove_file(thumb);
     index.items.retain(|item| item.id != id);
     save_index(&app, &index).map_err(|err| CommandError::from("删除画廊记录失败", err))?;
     Ok(())
 }
 
-/// 自定义协议：/gallery/{id} 原图，/gallery-thumb/{id} 缩略图
+
+/// 画廊占用：整个 gallery 目录字节数，页数只数 images 下的原图
+pub fn stats(app: &AppHandle) -> eyre::Result<(u64, u32)> {
+    let dir = gallery_dir(app)?;
+    let mut bytes = 0_u64;
+    let mut pages = 0_u32;
+    for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if entry.path().parent().and_then(|parent| parent.file_name()).is_some_and(|name| name == "images") {
+            pages += 1;
+        }
+    }
+    Ok((bytes, pages))
+}
+
+/// 导出为 zip：index.json + images/ + thumbs/
+pub fn zip_archive(app: &AppHandle) -> eyre::Result<Vec<u8>> {
+    let dir = gallery_dir(app)?;
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let relative = entry.path().strip_prefix(&dir)?;
+            if relative.starts_with("thumbs") {
+                continue;
+            }
+            writer.start_file(relative.to_string_lossy().to_string(), options)?;
+            writer.write_all(&fs::read(entry.path())?)?;
+        }
+        writer.finish()?;
+    }
+    Ok(buffer.into_inner())
+}
+
+/// 自定义协议：/gallery/{id} 原图
 pub fn handle_request(app: &AppHandle, path: &str) -> Option<tauri::http::Response<Vec<u8>>> {
-    let (id, thumb) = if let Some(id) = path.strip_prefix("/gallery-thumb/") {
-        (id, true)
-    } else if let Some(id) = path.strip_prefix("/gallery/") {
-        (id, false)
-    } else {
+    let Some(id) = path.strip_prefix("/gallery/") else {
         return None;
     };
     if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
@@ -284,16 +295,7 @@ pub fn handle_request(app: &AppHandle, path: &str) -> Option<tauri::http::Respon
         let content_type = content_type_of(&entry.file_name().to_string_lossy());
         Some((entry.path(), content_type))
     };
-    let (file, content_type) = if thumb {
-        let thumb_path = dir.join("thumbs").join(format!("{}.jpg", item.id));
-        if thumb_path.exists() {
-            (thumb_path, "image/jpeg")
-        } else {
-            original()?
-        }
-    } else {
-        original()?
-    };
+    let (file, content_type) = original()?;
     let bytes = fs::read(file).ok()?;
     Some(crate::reader::image_response(bytes, content_type))
 }

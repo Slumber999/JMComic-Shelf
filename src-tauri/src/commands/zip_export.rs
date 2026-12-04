@@ -425,7 +425,7 @@ mod tests {
 /// 选 Kotlin 助手而不是纯 JNI 直调 MediaStore：ContentValues/Uri/OutputStream 这些 Java API
 /// 留在 Kotlin 里由编译器检查，Rust 只做一次静态方法调用，出错面小、也容易在真机上定位。
 #[cfg(target_os = "android")]
-mod downloads {
+pub(crate) mod downloads {
     use std::path::Path;
 
     use jni::objects::{JClass, JObject, JString, JValue, JValueOwned};

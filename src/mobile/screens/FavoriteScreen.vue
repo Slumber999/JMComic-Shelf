@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhFolderSimple, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
-import { NInput, NSelect, useDialog, useMessage } from 'naive-ui'
+import { NButton, NInput, NSelect, useDialog, useMessage } from 'naive-ui'
 import { commands } from '../../bindings.ts'
 import type {
   Comic,
@@ -47,6 +47,8 @@ const SERVER_PAGES_PER_PAGE = 2
 const TAG_FETCH_BUDGET = 240
 const TAG_FETCH_CHUNK = 60
 const MEMORY_KEY = 'favorite'
+/// 临时收藏夹的伪文件夹 id（纯本地）
+const TEMP_FOLDER_ID = -1
 
 const { t } = useI18n()
 const store = useStore()
@@ -328,15 +330,24 @@ const emptyText = computed(() => {
 })
 
 /// 文件夹下拉选项：有计数就带在本数后面，没算出来时只显示名字
-const folderOptions = computed(() =>
-  folders.value.map((folder) => {
+const folderOptions = computed(() => {
+  const options = folders.value.map((folder) => {
     const count = folderCounts.value.get(folder.id)
     return {
       label: count === undefined ? folder.label : `${folder.label} (${count})`,
       value: folder.id,
     }
-  }),
-)
+  })
+  const tempCount = folderCounts.value.get(TEMP_FOLDER_ID)
+  options.push({
+    label:
+      tempCount === undefined
+        ? t('favoriteButton.tempFolder')
+        : `${t('favoriteButton.tempFolder')} (${tempCount})`,
+    value: TEMP_FOLDER_ID,
+  })
+  return options
+})
 
 /// 选中模式顶栏的进度：下载 / 导出都按本数报 x/y，PDF 先报「正在检查」
 const busyText = computed(() => {
@@ -378,7 +389,51 @@ const tagProgressText = computed(() => {
   })
 })
 
+/// 只刷新文件夹列表，不动当前列表（临时收藏夹模式也要能切回官方文件夹）
+async function refreshFolderList() {
+  if (store.userProfile === undefined) return
+  try {
+    const result = await commands.getFavoriteFolder(0, 1, 'FavoriteTime')
+    if (result.status === 'error') return
+    folders.value = [
+      { id: 0, label: t('favorite.allFolders') },
+      ...result.data.folderList.map((folder) => ({ id: Number(folder.FID), label: folder.name })),
+    ]
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+/// 临时收藏夹：纯本地列表，不依赖登录态
+async function loadTempFavorites(nextPage: number) {
+  loading.value = true
+  failed.value = false
+  try {
+    if (folders.value.length === 0) {
+      await refreshFolderList()
+    }
+    const list = await commands.getTempFavorites()
+    total.value = list.length
+    serverPageSize.value = LIST_PAGE_SIZE
+    page.value = nextPage
+    comics.value = slicePage(list, nextPage, LIST_PAGE_SIZE)
+    allFavoriteIds.value = list.map((comic) => comic.id)
+    const next = new Map(folderCounts.value)
+    next.set(TEMP_FOLDER_ID, list.length)
+    folderCounts.value = next
+  } catch (error) {
+    console.error(error)
+    failed.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
 async function load(nextPage: number) {
+  if (folderId.value === TEMP_FOLDER_ID) {
+    await loadTempFavorites(nextPage)
+    return
+  }
   if (store.userProfile === undefined) {
     return
   }
@@ -451,14 +506,15 @@ async function load(nextPage: number) {
 
 /// 补文件夹本数：每个文件夹取第一页读 total，和列表计数同一口径
 async function loadFolderCounts() {
-  if (store.userProfile === undefined) {
-    return
-  }
   if (folderCountsLoading.value) {
     return
   }
   folderCountsLoading.value = true
   try {
+    if (store.userProfile === undefined) {
+      folderCounts.value = new Map([[TEMP_FOLDER_ID, (await commands.getTempFavorites()).length]])
+      return
+    }
     const results = await Promise.all(
       folders.value.map(async (folder) => {
         const result = await commands.getFavoriteFolder(folder.id, 1, 'FavoriteTime')
@@ -473,6 +529,7 @@ async function loadFolderCounts() {
         next.set(entry[0], entry[1])
       }
     }
+    next.set(TEMP_FOLDER_ID, (await commands.getTempFavorites()).length)
     folderCounts.value = next
   } catch (error) {
     console.error(error)
@@ -1017,7 +1074,25 @@ function openAddToGroup() {
           ),
         ),
       ),
-    positiveText: t('common.cancel'),
+    action: () =>
+      h('div', { style: 'display:flex;justify-content:flex-end;gap:8px' }, [
+        h(
+          NButton,
+          {
+            size: 'small',
+            onClick: () => {
+              picker.destroy()
+              createGroupFromSelection()
+            },
+          },
+          { default: () => t('favorite.new') },
+        ),
+        h(
+          NButton,
+          { size: 'small', onClick: () => picker.destroy() },
+          { default: () => t('common.cancel') },
+        ),
+      ]),
   })
 }
 
@@ -1500,7 +1575,10 @@ async function runUnfavorite(comicIds: number[]) {
   try {
     for (const comicId of comicIds) {
       try {
-        const result = await commands.toggleFavorite(comicId)
+        const result =
+          folderId.value === TEMP_FOLDER_ID
+            ? await commands.removeTempFavorite(comicId)
+            : await commands.toggleFavorite(comicId)
         if (result.status === 'error') {
           failed += 1
           console.error(result.error)
@@ -1592,8 +1670,14 @@ if (typeof savedState?.folderId === 'number') {
 watch(
   () => store.userProfile,
   async (profile) => {
+    if (profile !== undefined && folderId.value === TEMP_FOLDER_ID) {
+      folderId.value = 0
+      page.value = 1
+    }
+
     if (profile === undefined) {
       clearListCache(MEMORY_KEY)
+      folderId.value = TEMP_FOLDER_ID
       comics.value = []
       total.value = 0
       folders.value = []
@@ -1614,6 +1698,7 @@ watch(
       tagCheckConfirmed.clear()
       indexPromptDismissed.clear()
       tagFetchCancelled.value = true
+      await load(1)
       return
     }
 
@@ -1630,6 +1715,18 @@ watch(
       folders.value = cache.folders
       folderCounts.value = new Map(cache.folderCounts)
       page.value = Math.min(cache.page, pageCount.value)
+      // 缓存里的文件夹可能已在服务端删除：静默刷新一次，别让旧名字一直留着
+      await refreshFolderList()
+      if (
+        folderId.value !== 0 &&
+        folderId.value !== TEMP_FOLDER_ID &&
+        !folders.value.some((folder) => folder.id === folderId.value)
+      ) {
+        folderId.value = 0
+        page.value = 1
+        await load(1)
+        return
+      }
       if (saved !== undefined && savedState?.folderId === folderId.value) {
         await restore(saved.scrollTop)
       }
@@ -1703,9 +1800,6 @@ onBeforeUnmount(() => {
       <button type="button" :disabled="busy" @click="selectAll">
         {{ t('mobile.selectAll') }}
       </button>
-      <button v-if="!groupViewOpen" type="button" :disabled="busy" @click="createGroupFromSelection">
-        {{ t('favorite.groups.create') }}
-      </button>
       <!-- 没有分组时按钮禁用，外层接住点击给出提示（disabled 按钮自己不收点击） -->
       <span v-if="!groupViewOpen && groups.length === 0" class="add-hint" @click="showNoGroupHint">
         <button type="button" disabled>{{ t('favorite.groups.addTo') }}</button>
@@ -1727,7 +1821,7 @@ onBeforeUnmount(() => {
       </button>
     </selection-bar>
 
-    <div v-if="store.userProfile === undefined" class="empty">
+    <div v-if="store.userProfile === undefined && folderId !== TEMP_FOLDER_ID" class="empty">
       <button class="primary" type="button" @click="emit('login')">{{ t('app.login') }}</button>
     </div>
 

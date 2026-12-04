@@ -32,8 +32,10 @@ mod errors;
 mod events;
 mod export;
 mod extensions;
+mod data_backup;
 mod favorites_index;
 mod gallery;
+mod temp_favorites;
 mod jm_client;
 mod lines;
 mod reader_window;
@@ -182,6 +184,15 @@ pub fn run() {
             gallery_list,
             gallery_add_page,
             gallery_remove,
+            get_data_stats,
+            export_favorites_backup,
+            export_tags_backup,
+            export_gallery_backup,
+            import_favorites_backup,
+            get_temp_favorites,
+            add_temp_favorite,
+            remove_temp_favorite,
+            import_temp_favorites,
             open_log_file,
             open_reader_window,
             get_reader_window_target,

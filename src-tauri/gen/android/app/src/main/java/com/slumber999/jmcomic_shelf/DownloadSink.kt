@@ -19,6 +19,8 @@ import java.io.OutputStream
 object DownloadSink {
     private const val MIME_ZIP = "application/zip"
     private const val MIME_PDF = "application/pdf"
+    private const val MIME_JSON = "application/json"
+    private const val MIME_BIN = "application/octet-stream"
 
     // 下载目录下建一个应用自己的子目录，别把 zip 直接撒在用户的 Download 里
     private const val SUBDIR = "禁漫书架"
@@ -42,7 +44,12 @@ object DownloadSink {
         }
         val resolver = context.contentResolver
         // 按扩展名给 MIME：给错类型 MediaStore 会按类型追加后缀（pdf 会变成 xxx.pdf.zip）
-        val mime = if (displayName.endsWith(".pdf", true)) MIME_PDF else MIME_ZIP
+        val mime = when {
+            displayName.endsWith(".pdf", true) -> MIME_PDF
+            displayName.endsWith(".zip", true) -> MIME_ZIP
+            displayName.endsWith(".json", true) -> MIME_JSON
+            else -> MIME_BIN
+        }
         val folder = subDir.ifBlank { SUBDIR }
         val pending = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, displayName)

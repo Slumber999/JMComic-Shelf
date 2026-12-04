@@ -4,8 +4,7 @@
 
 # 禁漫书架 · JMComic Shelf
 
-禁漫天堂（JMComic / 18comic）客户端 · 桌面 / 安卓
-搜索 · 下载 · 任务管理 · 本地书库 · 内置阅读器
+禁漫天堂（JMComic）第三方客户端：广告屏蔽、收藏夹检索、画廊、本地历史、多端
 
 </div>
 
@@ -21,20 +20,20 @@
 
 #### 如果本项目对你有帮助，欢迎点个**⭐**支持！
 
-- **多关键词搜索**：搜索框右侧开关，多个关键词按标签取精确交集（更慢但更准）
+- **多关键词搜索**：搜索框右侧开关，多个关键词按标签取精确交集
 - **屏蔽词**：屏蔽搜索结果里含指定标签的漫画
-- **收藏夹搜索**：官方没有接口，用本地索引按标题 / 作者 / 禁漫号过滤，零请求瞬间搜索
+- **收藏夹搜索**：本地索引按标题 / 作者 / 禁漫号过滤，零请求瞬间搜索
 - **收藏夹按标签筛选**：标签抽屉多选，本地索引精确筛选
 - **本地分组**：把收藏夹里的漫画建立分组，纯本地
+- **临时收藏夹**：未登录状态下使用的本地收藏夹，本机所有账号公用
 - **本地标签云**：离线聚合已下载漫画的标签，点击触发搜索或收藏夹筛选
 - **作者收藏**：详情页可收藏作者，作者进入本地标签体系，可快捷搜索或筛库存
 - **评论屏蔽**：按关键词屏蔽广告评论，可一键屏蔽高频广告关键词
-- **本地阅读历史**：可在设置项中与官方历史切换，上限500本，本地无同步功能
+- **本地阅读历史**：上限最高1500本，对官方20本的扩容，本地保存，无同步功能
 - **本地库存**：下载 / 导出两种来源切换，网格与立体书架，标签筛选
 - **画廊**：可将漫画图片单独收藏进画廊，作为列表浏览
 - **导出 cbz / pdf**：把已下载的漫画打包成单文件
-- **免下载直出 cbz**：图片在内存里取回、还原拼图后直接打包cbz
-- **快速阅读器**：导出成自包含的 HTML 分享包，离线可看，方便直接分享
+- **索引导入导出**：用于跨账号迁移收藏夹，导入后进临时收藏夹
 - **语言**：适配简体中文 / 繁体中文
 
 ## 界面截图
@@ -78,7 +77,7 @@ git clone https://github.com/Slumber999/JMComic-Shelf.git
 cd JMComic-Shelf
 pnpm install
 
-# 开发模式（改前端热更新）
+# 开发模式
 pnpm tauri dev
 
 # 打包：exe + NSIS 安装包
@@ -88,24 +87,6 @@ pnpm tauri build --bundles nsis
 pnpm build
 pnpm tauri build --no-bundle
 ```
-
-### macOS 打包
-
-需要 macOS 与 Xcode Command Line Tools（`xcode-select --install`）。
-
-```bash
-# Apple Silicon（M 系列）
-pnpm tauri build --target aarch64-apple-darwin
-
-# Intel 机型
-pnpm tauri build --target x86_64-apple-darwin
-
-# 通用包（两种芯片都能跑，需先装两个 target）
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
-pnpm tauri build --target universal-apple-darwin
-```
-
-产物在 `src-tauri/target/<target>/release/bundle/dmg/*.dmg`。
 
 ## 反馈与贡献
 

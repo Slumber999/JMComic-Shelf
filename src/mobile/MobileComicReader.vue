@@ -1663,7 +1663,12 @@ onBeforeUnmount(() => {
         </button>
         <!-- 收藏复用桌面 FavoriteButton（纯图标），间距靠下面的 .favorite-tool 压平 -->
         <div v-if="comicId !== 0" class="tool favorite-tool">
-          <FavoriteButton :comic-id="comicId" :is-favorite="isFavorite" variant="icon" />
+          <FavoriteButton
+            :comic-id="comicId"
+            :is-favorite="isFavorite"
+            :show-temp="true"
+            :comic="comic"
+            variant="icon" />
           <span>{{ t('favoriteButton.titleFavorite') }}</span>
         </div>
 

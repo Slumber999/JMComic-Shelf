@@ -294,6 +294,22 @@ pub async fn remove_comic(app: &AppHandle, comic_id: i64) -> eyre::Result<()> {
     save_index_file(app, &uid, &index_file)
 }
 
+
+/// 官方收藏夹被删除后，把索引文件里对应的层一起清掉
+pub async fn prune_folders(app: &AppHandle, folder_list: &[FavoriteFolderRespData]) -> eyre::Result<()> {
+    let uid = account_uid(app).await?;
+    let mut valid: HashSet<String> = folder_list.iter().map(|folder| folder.fid.clone()).collect();
+    // 「全部」层不是真实文件夹，索引里也要保留
+    valid.insert("0".to_string());
+    let _guard = INDEX_WRITE_LOCK.lock().await;
+    let mut index_file = load_index_file(app, &uid);
+    let before = index_file.len();
+    index_file.retain(|folder_id, _| valid.contains(folder_id));
+    if index_file.len() == before {
+        return Ok(());
+    }
+    save_index_file(app, &uid, &index_file)
+}
 /// 解析当前账号 uid：缓存 → 收藏夹列表 → 用户信息（一个自建收藏夹都没有时列表是空的）
 async fn account_uid(app: &AppHandle) -> eyre::Result<String> {
     if let Some(uid) = ACCOUNT_UID.read().clone() {

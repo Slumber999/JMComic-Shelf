@@ -4,19 +4,18 @@ import {
   NButton,
   NIcon,
   NPopconfirm,
-  NRadio,
-  NRadioGroup,
+  NSelect,
   NSwitch,
   useDialog,
   useMessage,
 } from 'naive-ui'
-import { PhCaretDown, PhTrash } from '@phosphor-icons/vue'
+import { PhArrowsClockwise, PhCaretDown, PhDownloadSimple, PhTrash, PhUploadSimple } from '@phosphor-icons/vue'
 import { getVersion } from '@tauri-apps/api/app'
 import AccountSettings from '../../dialogs/SettingsDialog/components/AccountSettings.vue'
 import {
   commands,
-  type FavoritesFolderIndex,
   type Language,
+  type DataStats,
   type LocalLibrarySource,
   type StorageEntry,
   type StorageStats,
@@ -29,6 +28,7 @@ import { readerVolumeKeys, setReaderVolumeKeys } from '../useReaderVolume.ts'
 import { longPressSave, setLongPressSave } from '../useLongPressSave.ts'
 import { hideRareTags, setHideRareTags } from '../../hideRareTags.ts'
 import { historySource, setHistorySource, type HistorySource } from '../../historySource.ts'
+import { LOCAL_HISTORY_LIMITS, localHistoryLimit, setLocalHistoryLimit } from '../../reader/history.ts'
 import { fanMenuEnabled, setFanMenuEnabled } from '../useFanMenu.ts'
 import { galleryEnabled, setGalleryEnabled } from '../useGalleryEnabled.ts'
 
@@ -36,8 +36,27 @@ const store = useStore()
 const { t } = useI18n()
 const message = useMessage()
 const dialog = useDialog()
+const historySourceOptions = computed(() => [
+  { label: t('settings.historyOfficial'), value: 'official' },
+  { label: t('settings.historyLocal'), value: 'local' },
+])
+
+function onHistorySourceSelect(value: string | number) {
+  onHistorySourceChange(value as HistorySource)
+}
+
+const historyLimitOptions = computed(() =>
+  LOCAL_HISTORY_LIMITS.map((limit) => ({
+    label: t('mobile.historyLimitOption', { count: limit }),
+    value: limit,
+  })),
+)
 
 /// 切到本地历史前说明：本地历史不会跨端同步
+function onLocalHistoryLimitChange(value: number) {
+  setLocalHistoryLimit(value)
+}
+
 function onHistorySourceChange(value: HistorySource) {
   if (value !== 'local' || historySource.value === 'local') {
     setHistorySource(value)
@@ -58,50 +77,15 @@ const version = ref('')
 
 /// 空间段与桌面 StorageSettings 同款，只去掉「刷新」和「打开文件夹」两个按钮
 const stats = ref<StorageStats>()
+const dataStats = ref<DataStats>()
+const dataExpanded = ref(false)
+const dataLoading = ref(false)
+const favoritesInput = ref<HTMLInputElement>()
 const loading = ref(true)
 /// 正在清理哪一项（用来显示 loading，同时避免重复点击）
 const cleaning = ref<string>()
 
-/// 收藏索引：只看/重建 folderId=0 这层（「全部收藏」），其余层在收藏夹页按需建立
-const favoritesIndex = ref<FavoritesFolderIndex | null>(null)
 const rebuildingIndex = ref(false)
-
-const indexStatusText = computed(() => {
-  if (favoritesIndex.value === null) {
-    return t('settings.storage.indexMissing')
-  }
-  return t('settings.storage.indexStatus', {
-    time: new Date(favoritesIndex.value.updatedAt).toLocaleString(),
-    count: favoritesIndex.value.total,
-  })
-})
-
-
-async function refreshFavoritesIndex() {
-  try {
-    favoritesIndex.value = await commands.getFavoritesIndex(0)
-  } catch (error) {
-    console.error(error)
-  }
-}
-
-/// 全量重建：整层覆盖，建完刷新状态并把总数报给用户
-async function rebuildFavoritesIndex() {
-  rebuildingIndex.value = true
-  try {
-    const result = await commands.buildFavoritesIndex(0)
-    if (result.status === 'error') {
-      showError(result.error)
-      return
-    }
-    await refreshFavoritesIndex()
-    message.success(t('settings.storage.indexRebuilt', { total: result.data.total }))
-  } catch (error) {
-    console.error(error)
-  } finally {
-    rebuildingIndex.value = false
-  }
-}
 
 type CleanResult = Awaited<ReturnType<typeof commands.cleanStorageLogs>>
 
@@ -181,6 +165,81 @@ async function loadDirEntries(source: LocalLibrarySource) {
   }
 }
 
+async function loadDataStats() {
+  dataLoading.value = true
+  try {
+    const result = await commands.getDataStats()
+    if (result.status === 'error') {
+      showError(result.error)
+      return
+    }
+    dataStats.value = result.data
+  } catch (error) {
+    console.error(error)
+  } finally {
+    dataLoading.value = false
+  }
+}
+
+function toggleData() {
+  dataExpanded.value = !dataExpanded.value
+  if (dataExpanded.value && dataStats.value === undefined) {
+    void loadDataStats()
+  }
+}
+
+async function exportData(kind: 'favorites' | 'tags' | 'gallery') {
+  let result
+  if (kind === 'favorites') {
+    result = await commands.exportFavoritesBackup()
+  } else if (kind === 'tags') {
+    result = await commands.exportTagsBackup()
+  } else {
+    result = await commands.exportGalleryBackup()
+  }
+  if (result.status === 'error') {
+    showError(result.error)
+    return
+  }
+  const text =
+    kind === 'favorites'
+      ? t('settings.storage.exportedFiles', { count: result.data.length })
+      : String(result.data)
+  message.success(text)
+}
+
+async function rebuildFavoriteIndex() {
+  rebuildingIndex.value = true
+  try {
+    const result = await commands.buildFavoritesIndex(0)
+    if (result.status === 'error') {
+      showError(result.error)
+      return
+    }
+    await loadDataStats()
+  } finally {
+    rebuildingIndex.value = false
+  }
+}
+
+function pickImport() {
+  favoritesInput.value?.click()
+}
+
+async function onFavoritesFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file === undefined) return
+  const result = await commands.importFavoritesBackup(await file.text())
+  if (result.status === 'error') {
+    showError(result.error)
+    return
+  }
+  message.success(t('settings.storage.importedToTemp', { count: result.data }))
+  await loadDataStats()
+}
+
 function toggleDir(source: LocalLibrarySource) {
   if (expandedSource.value === source) {
     expandedSource.value = undefined
@@ -216,7 +275,7 @@ onMounted(async () => {
   }
 
   void refresh()
-  void refreshFavoritesIndex()
+  void loadDataStats()
 })
 
 function onLanguageChange(value: string | number) {
@@ -254,48 +313,50 @@ async function copyRepoUrl() {
       <h2 class="block-title">{{ t('settings.tab.interface') }}</h2>
       <div class="field">
         <span class="field-label">{{ t('settings.language') }}</span>
-        <n-radio-group :value="store.config?.language" size="small" @update:value="onLanguageChange">
-          <n-radio v-for="option in localeOptions" :key="option.value" :value="option.value">
-            {{ option.label }}
-          </n-radio>
-        </n-radio-group>
+        <n-select
+          class="field-select"
+          size="small"
+          :value="store.config?.language"
+          :options="localeOptions"
+          @update:value="onLanguageChange" />
       </div>
       <div class="field">
-        <div class="field-row">
-          <span class="field-label">{{ t('mobile.readerVolumeLabel') }}</span>
-          <n-switch :value="readerVolumeKeys" size="small" @update:value="setReaderVolumeKeys" />
-        </div>
+        <span class="field-label">{{ t('interface.showFanMenu') }}</span>
+        <n-switch :value="fanMenuEnabled" size="small" @update:value="setFanMenuEnabled" />
       </div>
       <div class="field">
-        <div class="field-row">
-          <span class="field-label">{{ t('mobile.longPressSaveLabel') }}</span>
-          <n-switch :value="longPressSave" size="small" @update:value="setLongPressSave" />
-        </div>
+        <span class="field-label">{{ t('mobile.showGallery') }}</span>
+        <n-switch :value="galleryEnabled" size="small" @update:value="setGalleryEnabled" />
       </div>
       <div class="field">
-        <div class="field-row">
-          <span class="field-label">{{ t('interface.hideRareTags') }}</span>
-          <n-switch :value="hideRareTags" size="small" @update:value="setHideRareTags" />
-        </div>
+        <span class="field-label">{{ t('mobile.readerVolumeLabel') }}</span>
+        <n-switch :value="readerVolumeKeys" size="small" @update:value="setReaderVolumeKeys" />
       </div>
       <div class="field">
-        <div class="field-row">
-          <span class="field-label">{{ t('interface.showFanMenu') }}</span>
-          <n-switch :value="fanMenuEnabled" size="small" @update:value="setFanMenuEnabled" />
-        </div>
+        <span class="field-label">{{ t('mobile.longPressSaveLabel') }}</span>
+        <n-switch :value="longPressSave" size="small" @update:value="setLongPressSave" />
       </div>
       <div class="field">
-        <div class="field-row">
-          <span class="field-label">{{ t('mobile.showGallery') }}</span>
-          <n-switch :value="galleryEnabled" size="small" @update:value="setGalleryEnabled" />
-        </div>
+        <span class="field-label">{{ t('interface.hideRareTags') }}</span>
+        <n-switch :value="hideRareTags" size="small" @update:value="setHideRareTags" />
       </div>
       <div class="field">
         <span class="field-label">{{ t('settings.historySource') }}</span>
-        <n-radio-group :value="historySource" size="small" @update:value="onHistorySourceChange">
-          <n-radio value="official">{{ t('settings.historyOfficial') }}</n-radio>
-          <n-radio value="local">{{ t('settings.historyLocal') }}</n-radio>
-        </n-radio-group>
+        <n-select
+          class="field-select"
+          size="small"
+          :value="historySource"
+          :options="historySourceOptions"
+          @update:value="onHistorySourceSelect" />
+      </div>
+      <div class="field">
+        <span class="field-label">{{ t('mobile.historyLimitLabel') }}</span>
+        <n-select
+          class="field-select"
+          size="small"
+          :value="localHistoryLimit"
+          :options="historyLimitOptions"
+          @update:value="onLocalHistoryLimitChange" />
       </div>
     </section>
 
@@ -303,10 +364,6 @@ async function copyRepoUrl() {
       <h2 class="block-title">{{ t('settings.tab.storage') }}</h2>
 
       <!-- 占用统计：三个目录的字节数、数量与路径，刷新按钮已去掉 -->
-      <div class="sub-head">
-        <span class="field-label">{{ t('settings.storage.usage') }}</span>
-        <span v-if="loading" class="field-hint">{{ t('settings.storage.counting') }}</span>
-      </div>
       <div v-if="stats !== undefined" class="dir-list">
         <div v-for="source in (['DownloadDir', 'ExportDir'] as const)" :key="source" class="dir-group">
           <div class="dir-row">
@@ -358,14 +415,7 @@ async function copyRepoUrl() {
             </template>
           </div>
         </div>
-        <div class="dir-row">
-          <div class="dir-line">
-            <span class="dir-name">{{ t('mobile.gallery') }}</span>
-            <span class="usage-size">{{ formatBytes(stats.gallery.bytes) }}</span>
-            <span class="usage-count">{{ t('settings.storage.pageCount', { count: stats.gallery.count }) }}</span>
-            <span class="dir-spacer" />
-          </div>
-        </div>
+
         <div class="dir-row">
           <div class="dir-line">
             <span class="dir-name">{{ t('settings.storage.logsLabel') }}</span>
@@ -376,27 +426,56 @@ async function copyRepoUrl() {
             </button>
           </div>
         </div>
+        <div class="dir-row">
+          <button class="dir-line dir-toggle" type="button" @click="toggleData">
+            <span class="dir-name">{{ t('settings.storage.data') }}</span>
+            <span class="usage-size">{{ dataStats === undefined ? '—' : formatBytes(dataStats.favoritesBytes + dataStats.tagsBytes + dataStats.galleryBytes) }}</span>
+            <span class="usage-count" />
+            <ph-caret-down :size="14" class="chevron" :class="{ open: dataExpanded }" />
+          </button>
+        </div>
+        <div v-if="dataExpanded" class="dir-entries data-entries">
+          <span v-if="dataLoading || dataStats === undefined" class="field-hint">{{ t('common.loading') }}</span>
+          <template v-else>
+            <div class="data-row">
+              <span class="comic-name">{{ t('settings.storage.favoritesIndex') }}</span>
+              <span class="comic-size">{{ formatBytes(dataStats.favoritesBytes) }}</span>
+              <button class="data-icon" type="button" :title="t('settings.storage.indexRebuild')" :disabled="rebuildingIndex" @click="rebuildFavoriteIndex">
+                <ph-arrows-clockwise :size="15" />
+              </button>
+              <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('favorites')">
+                <ph-download-simple :size="15" />
+              </button>
+              <button class="data-icon" type="button" :title="t('settings.storage.import')" @click="pickImport()">
+                <ph-upload-simple :size="15" />
+              </button>
+            </div>
+            <div class="data-row">
+              <span class="comic-name">{{ t('settings.storage.tagsIndex') }}</span>
+              <span class="comic-size">{{ formatBytes(dataStats.tagsBytes) }}</span>
+              <span class="data-slot" />
+              <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('tags')">
+                <ph-download-simple :size="15" />
+              </button>
+              <span class="data-slot" />
+            </div>
+            <div class="data-row">
+              <span class="comic-name">{{ t('mobile.gallery') }}</span>
+              <span class="comic-size">{{ formatBytes(dataStats.galleryBytes) }}</span>
+              <span class="data-slot" />
+              <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('gallery')">
+                <ph-download-simple :size="15" />
+              </button>
+              <span class="data-slot" />
+            </div>
+          </template>
+        </div>
       </div>
       <p v-else-if="!loading" class="field-hint">{{ t('settings.storage.countingShort') }}</p>
 
 
 
-      <!-- 收藏索引：搜索收藏夹要用的本地文件，重建就是整层覆盖 -->
-      <div class="card">
-        <span class="card-title">{{ t('settings.storage.indexTitle') }}</span>
-        <div class="entry-row">
-          <span class="entry-text">{{ indexStatusText }}</span>
-          <n-button
-            class="shrink-0"
-            size="small"
-            type="primary"
-            quaternary
-            :loading="rebuildingIndex"
-            @click="rebuildFavoritesIndex">
-            {{ t('settings.storage.indexRebuild') }}
-          </n-button>
-        </div>
-      </div>
+
     </section>
 
     <section class="block">
@@ -410,6 +489,7 @@ async function copyRepoUrl() {
         <span class="repo-value">{{ REPO_URL }}</span>
       </button>
     </section>
+    <input ref="favoritesInput" type="file" accept=".json,application/json" hidden @change="onFavoritesFile" />
   </section>
 </template>
 
@@ -439,26 +519,31 @@ async function copyRepoUrl() {
 
 .field {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
 }
 
 .field + .field {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid #eee;
-}
-
-.field-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  border-top: 1px solid #f2f2f2;
 }
 
 .field-label {
+  flex: 1;
+  min-width: 0;
   color: #333;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
+}
+
+.field-select {
+  width: 128px;
+  flex: 0 0 auto;
+}
+
+.field :deep(.n-radio-group) {
+  flex: 0 0 auto;
 }
 
 .field-hint {
@@ -514,6 +599,38 @@ async function copyRepoUrl() {
 
 .dir-spacer {
   flex: 0 0 16px;
+}
+
+.data-entries {
+  max-height: 40vh;
+}
+
+.data-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  font-size: 13px;
+}
+
+.data-slot {
+  flex: 0 0 18px;
+}
+
+.data-icon {
+  display: flex;
+  flex: 0 0 18px;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #666;
+}
+
+.data-icon:disabled {
+  opacity: 0.4;
 }
 
 .dir-trash {

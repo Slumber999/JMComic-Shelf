@@ -1,0 +1,117 @@
+//! 本地临时收藏夹：纯本地、不跟账号走，导入收藏索引也只进这里。
+
+use std::{fs, path::PathBuf, sync::LazyLock};
+
+use eyre::WrapErr;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use tauri::{AppHandle, Manager};
+
+use crate::{errors::{CommandError, CommandResult}, responses::{CategoryRespData, CategorySubRespData}, types::{Comic, ComicInFavorite}};
+
+const FILE_NAME: &str = "temp-favorites.json";
+const VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TempFile {
+    version: u32,
+    comics: Vec<Comic>,
+}
+
+impl Default for TempFile {
+    fn default() -> Self {
+        Self { version: VERSION, comics: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TempFavoriteInput {
+    pub id: i64,
+    pub name: String,
+    pub author: String,
+}
+
+static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn path(app: &AppHandle) -> eyre::Result<PathBuf> {
+    Ok(app.path().app_data_dir().wrap_err("获取应用数据目录失败")?.join(FILE_NAME))
+}
+
+fn load(app: &AppHandle) -> TempFile {
+    let Ok(path) = path(app) else { return TempFile::default() };
+    let Ok(text) = fs::read_to_string(path) else { return TempFile::default() };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save(app: &AppHandle, file: &TempFile) -> eyre::Result<()> {
+    let text = serde_json::to_string_pretty(file)?;
+    fs::write(path(app)?, text).wrap_err("写入临时收藏夹失败")
+}
+
+fn to_in_favorite(comic: &Comic) -> ComicInFavorite {
+    ComicInFavorite {
+        id: comic.id,
+        author: comic.author.join("、"),
+        description: if comic.description.is_empty() { None } else { Some(comic.description.clone()) },
+        name: if comic.name.is_empty() { format!("JM{}", comic.id) } else { comic.name.clone() },
+        latest_ep: None,
+        latest_ep_aid: None,
+        image: String::new(),
+        category: CategoryRespData::default(),
+        category_sub: CategorySubRespData::default(),
+        is_downloaded: comic.is_downloaded.unwrap_or(false),
+        is_exported: false,
+        comic_download_dir: comic.comic_download_dir.clone().unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_temp_favorites(app: AppHandle) -> Vec<ComicInFavorite> {
+    let _guard = LOCK.lock();
+    load(&app).comics.iter().map(to_in_favorite).collect()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn add_temp_favorite(app: AppHandle, comic: Comic) -> CommandResult<()> {
+    let _guard = LOCK.lock();
+    let mut file = load(&app);
+    file.comics.retain(|item| item.id != comic.id);
+    file.comics.insert(0, comic);
+    save(&app, &file).map_err(|err| CommandError::from("收藏到临时收藏夹失败", err))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn remove_temp_favorite(app: AppHandle, comic_id: i64) -> CommandResult<()> {
+    let _guard = LOCK.lock();
+    let mut file = load(&app);
+    file.comics.retain(|item| item.id != comic_id);
+    save(&app, &file).map_err(|err| CommandError::from("从临时收藏夹移除失败", err))
+}
+
+/// 合并导入条目：按 id 去重，返回新增数量
+pub fn merge_entries(app: &AppHandle, entries: Vec<TempFavoriteInput>) -> eyre::Result<usize> {
+    let _guard = LOCK.lock();
+    let mut file = load(app);
+    let mut added = 0;
+    for entry in entries {
+        if file.comics.iter().any(|item| item.id == entry.id) {
+            continue;
+        }
+        let author = if entry.author.trim().is_empty() { Vec::new() } else { vec![entry.author] };
+        file.comics.push(Comic { id: entry.id, name: entry.name, author, ..Default::default() });
+        added += 1;
+    }
+    save(app, &file)?;
+    Ok(added)
+}
+/// 导入收藏索引：只合并进临时收藏夹，按 id 去重，不向官方发任何请求
+#[tauri::command]
+#[specta::specta]
+pub fn import_temp_favorites(app: AppHandle, entries: Vec<TempFavoriteInput>) -> CommandResult<usize> {
+    merge_entries(&app, entries).map_err(|err| CommandError::from("导入临时收藏夹失败", err))
+}

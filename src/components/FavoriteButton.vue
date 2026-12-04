@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { showError } from '../errors.ts'
 import { DropdownOption, NButton, NDropdown, NIcon, useMessage } from 'naive-ui'
 import { commands } from '../bindings.ts'
+import type { Comic } from '../bindings.ts'
 import { favoriteFolders, refreshFavoriteFolders } from '../favoriteFolders.ts'
 import { useStore } from '../store.ts'
 import IconButton from './IconButton.vue'
@@ -15,8 +16,10 @@ const props = withDefaults(
     comicId: number
     isFavorite?: boolean
     variant?: 'icon' | 'button'
+    showTemp?: boolean
+    comic?: Comic
   }>(),
-  { isFavorite: false, variant: 'icon' },
+  { isFavorite: false, variant: 'icon', showTemp: false, comic: undefined },
 )
 
 const emit = defineEmits<{ favoriteChanged: [] }>()
@@ -53,6 +56,10 @@ const favoriteOptions = computed<DropdownOption[]>(() => {
     })),
   )
 
+  if (props.showTemp) {
+    options.push({ label: t('favoriteButton.tempFolder'), key: 'temp' })
+  }
+
   return options
 })
 
@@ -64,6 +71,27 @@ function onFavoriteDropdownShow(show: boolean) {
 }
 
 async function onFavoriteSelect(key: string) {
+  // 临时收藏夹是纯本地的：未登录也允许，先于登录检查处理
+  if (key === 'temp') {
+    let comic = props.comic
+    if (comic === undefined) {
+      const detail = await commands.getComic(props.comicId)
+      if (detail.status === 'error') {
+        showError(detail.error)
+        return
+      }
+      comic = detail.data
+    }
+    const result = await commands.addTempFavorite(comic)
+    if (result.status === 'error') {
+      showError(result.error)
+      return
+    }
+    message.success(t('favoriteButton.addedToTemp'))
+    emit('favoriteChanged')
+    return
+  }
+
   if (store.userProfile === undefined) {
     message.warning(t('favoriteButton.needLogin'))
     return
