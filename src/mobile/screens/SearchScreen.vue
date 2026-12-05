@@ -323,6 +323,9 @@ const keywordInput = ref<HTMLInputElement>()
 const selectedTags = ref<string[]>([])
 const localTags = ref<LocalTag[]>([])
 const localTagsLoaded = ref(false)
+/// 官方用户收藏的搜索标签（/tags_favorite）
+const favoriteTags = ref<string[]>([])
+let favoriteTagsLoaded = false
 /// 连点分类/标签/翻页时只认最后一次请求
 let requestId = 0
 let handledPendingSearch = false
@@ -799,6 +802,7 @@ function toggleTagDrawer() {
   tagManualOpen.value = !drawerOpen.value
   if (drawerOpen.value) {
     void loadLocalTags()
+    void loadFavoriteTags()
     // 缓存陈旧才顺带后台刷新：新缓存直接用，展开标签不再发请求
     if (isOfficialCacheStale()) {
       void loadOfficialTags()
@@ -864,6 +868,34 @@ function onTagClick(tag: string) {
   selectTag(tag)
 }
 
+async function loadFavoriteTags() {
+  if (favoriteTagsLoaded || store.userProfile === undefined) {
+    return
+  }
+  favoriteTagsLoaded = true
+  try {
+    const result = await commands.getFavoriteTags()
+    if (result.status === 'error') {
+      favoriteTagsLoaded = false
+      return
+    }
+    favoriteTags.value = result.data
+  } catch (error) {
+    favoriteTagsLoaded = false
+    console.error(error)
+  }
+}
+
+watch(
+  () => store.userProfile,
+  (profile) => {
+    favoriteTagsLoaded = false
+    favoriteTags.value = []
+    if (profile !== undefined && drawerOpen.value) {
+      void loadFavoriteTags()
+    }
+  },
+)
 /// 本地标签（下载目录 + 导出目录）第一次展开标签区时才读，别拖慢搜索页首屏
 async function loadLocalTags() {
   if (localTagsLoaded.value) {
@@ -1154,6 +1186,7 @@ onMounted(async () => {
   // 标签区默认展开，本地标签也要跟着读一次
   if (drawerOpen.value) {
     void loadLocalTags()
+    void loadFavoriteTags()
   }
   if (handledPendingSearch) {
     return
@@ -1390,6 +1423,21 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="!hasTags" class="tag-empty">{{ t('mobile.tagsUnavailable') }}</p>
 
+        <!-- 官方用户收藏标签：本地标签上方，点一下同样发起搜索 -->
+        <div v-if="favoriteTags.length > 0" class="tag-group">
+          <span class="tag-group-title">{{ t('mobile.favoriteTags') }}</span>
+          <div class="tag-list">
+            <button
+              v-for="tag in favoriteTags"
+              :key="tag"
+              class="tag"
+              :class="{ current: selectedTags.includes(tag) }"
+              type="button"
+              @click="onTagClick(tag)">
+              {{ tag }}
+            </button>
+          </div>
+        </div>
         <!-- 本地标签（下载目录 + 导出目录），和官方标签一样点一下即搜索 -->
         <div v-if="localTags.length > 0" class="tag-group">
           <span class="tag-group-title">{{ t('downloaded.localTags') }}</span>

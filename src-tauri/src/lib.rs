@@ -128,6 +128,7 @@ pub fn run() {
             update_favorites_index,
             remove_from_favorites_index,
             get_favorites_tags,
+            get_favorite_tags,
             fetch_comic_tags,
             get_comic_tags,
             get_weekly_info,

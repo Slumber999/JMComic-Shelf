@@ -326,6 +326,14 @@ async removeFromFavoritesIndex(comicId: number) : Promise<Result<null, CommandEr
  * 收藏夹的标签快照：标签云（按出现次数倒序）+ 已经取到标签的每本漫画
  * - 纯本地读缓存，不发请求；没缓存过的本不参与统计
  */
+async getFavoriteTags() : Promise<Result<string[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_favorite_tags") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getFavoritesTags(folderId: number) : Promise<FavoritesTagsSnapshot> {
     return await TAURI_INVOKE("get_favorites_tags", { folderId });
 },

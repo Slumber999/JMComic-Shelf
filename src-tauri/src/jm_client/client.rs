@@ -1415,6 +1415,38 @@ impl JmClient {
 
 
 
+
+    /// 用户收藏的搜索标签（官方 `/tags_favorite`，最多 50 个）
+    #[instrument(level = "error", skip_all)]
+    pub async fn get_favorite_tags(&self) -> eyre::Result<Vec<String>> {
+        let data = self
+            .request_decrypted_data(
+                reqwest::Method::GET,
+                ApiPath::FavoriteTags,
+                None,
+                None,
+                "获取收藏标签失败",
+                None,
+            )
+            .await?;
+        let value: serde_json::Value = serde_json::from_str(&data)
+            .wrap_err("解析收藏标签失败")?;
+        let list = value
+            .get("list")
+            .or_else(|| value.get("data"))
+            .unwrap_or(&value);
+        let Some(items) = list.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .or_else(|| item.get("tag").and_then(|tag| tag.as_str()).map(str::to_string))
+            })
+            .collect())
+    }
     #[instrument(level = "error", skip_all, fields(aid = aid, folder_id = folder_id))]
     pub async fn move_favorite_to_folder(&self, aid: i64, folder_id: &str) -> eyre::Result<()> {
         let form = json!({

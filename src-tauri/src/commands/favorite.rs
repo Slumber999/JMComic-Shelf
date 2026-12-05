@@ -236,6 +236,17 @@ pub async fn remove_from_favorites_index(app: AppHandle, comic_id: i64) -> Comma
 }
 
 
+
+/// 用户收藏的搜索标签
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub async fn get_favorite_tags(app: AppHandle) -> CommandResult<Vec<String>> {
+    app.get_jm_client()
+        .get_favorite_tags()
+        .await
+        .map_err(|err| CommandError::from("获取收藏标签失败", err))
+}
 /// 收藏夹的标签快照：标签云（按出现次数倒序）+ 已经取到标签的每本漫画
 /// - 纯本地读缓存，不发请求；没缓存过的本不参与统计
 #[tauri::command(async)]
