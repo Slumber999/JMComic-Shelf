@@ -39,6 +39,9 @@ pub struct GalleryItem {
     pub width: u32,
     pub height: u32,
     pub created_at: i64,
+    /// 图片内容最后修改时间；前端用它做缓存失效
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -157,6 +160,7 @@ fn add_image(
         width,
         height,
         created_at: now_ms(),
+        updated_at: now_ms(),
     };
     index.items.push(item.clone());
     index.items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -274,6 +278,83 @@ pub fn zip_archive(app: &AppHandle) -> eyre::Result<Vec<u8>> {
     Ok(buffer.into_inner())
 }
 
+
+/// 裁剪画廊原图：坐标基于原图像素，成功后直接替换文件并更新宽高
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(id = id))]
+pub fn gallery_crop(app: AppHandle, id: String, x: u32, y: u32, width: u32, height: u32) -> CommandResult<GalleryItem> {
+    let _guard = GALLERY_LOCK.lock();
+    let dir = gallery_dir(&app).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+    let mut index = load_index(&app).map_err(|err| CommandError::from("读取画廊索引失败", err))?;
+    let item_index = index
+        .items
+        .iter()
+        .position(|item| item.id == id)
+        .ok_or_else(|| CommandError::from("裁剪画廊图片失败", eyre!("画廊记录不存在")))?;
+    let image_path = fs::read_dir(dir.join("images"))
+        .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with(&id))
+        .map(|entry| entry.path())
+        .ok_or_else(|| CommandError::from("裁剪画廊图片失败", eyre!("原图不存在")))?;
+    let ext = image_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    let bytes = fs::read(&image_path).map_err(|err| CommandError::from("读取画廊图片失败", err))?;
+    let image = image::load_from_memory(&bytes).map_err(|err| CommandError::from("解码画廊图片失败", err))?;
+    if width < 16 || height < 16 || x + width > image.width() || y + height > image.height() {
+        return Err(CommandError::from("裁剪画廊图片失败", eyre!("裁剪区域不合法")));
+    }
+    let cropped = image.crop_imm(x, y, width, height);
+    let encoded = encode_cropped(&cropped, &ext)?;
+    let tmp_path = image_path.with_extension(format!("{ext}.crop"));
+    fs::write(&tmp_path, &encoded).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+    let backup_path = image_path.with_extension(format!("{ext}.bak"));
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
+    }
+    fs::rename(&image_path, &backup_path).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+    if let Err(err) = fs::rename(&tmp_path, &image_path) {
+        let _ = fs::rename(&backup_path, &image_path);
+        return Err(CommandError::from("裁剪画廊图片失败", err));
+    }
+    let _ = fs::remove_file(&backup_path);
+
+    let item = &mut index.items[item_index];
+    item.width = width;
+    item.height = height;
+    item.updated_at = now_ms();
+    let updated = item.clone();
+    save_index(&app, &index).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+    Ok(updated)
+}
+
+fn encode_cropped(image: &image::DynamicImage, ext: &str) -> CommandResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    match ext {
+        "jpg" | "jpeg" => {
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, 92);
+            encoder
+                .encode_image(image)
+                .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+        }
+        "png" => {
+            image
+                .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::Png)
+                .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+        }
+        "webp" => {
+            image
+                .write_to(&mut Cursor::new(&mut buffer), image::ImageFormat::WebP)
+                .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+        }
+        _ => return Err(CommandError::from("裁剪画廊图片失败", eyre!("暂不支持裁剪这种格式"))),
+    }
+    Ok(buffer)
+}
 /// 自定义协议：/gallery/{id} 原图
 pub fn handle_request(app: &AppHandle, path: &str) -> Option<tauri::http::Response<Vec<u8>>> {
     let Some(id) = path.strip_prefix("/gallery/") else {

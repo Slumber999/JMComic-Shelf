@@ -237,6 +237,7 @@ pub async fn remove_from_favorites_index(app: AppHandle, comic_id: i64) -> Comma
 
 
 
+
 /// 用户收藏的搜索标签
 #[tauri::command]
 #[specta::specta]

@@ -186,7 +186,6 @@ async function startReading() {
   await openReaderForComic(comic.value)
 }
 
-/// 收藏变更后重新取详情，标签 / 收藏状态跟着更新
 async function reloadComic() {
   const current = comic.value
   if (current === undefined) {
@@ -707,6 +706,7 @@ async function changePage(next: number) {
   border-radius: 14px;
   background: #fff;
 }
+
 
 .action {
   display: flex;

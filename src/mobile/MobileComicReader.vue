@@ -2,12 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
 import type { Comic, ReaderComic } from '../bindings.ts'
-import { PhColumns, PhHandSwipeLeft, PhHandSwipeRight, PhRows, PhX } from '@phosphor-icons/vue'
+import { PhCheck, PhColumns, PhHandSwipeLeft, PhHandSwipeRight, PhRows, PhX } from '@phosphor-icons/vue'
 import { useMessage } from 'naive-ui'
 import { useI18n } from '../i18n.ts'
 import { showError } from '../errors.ts'
 import { galleryEnabled } from './useGalleryEnabled.ts'
-import { getProgress, markChapterRead, saveProgress as saveReaderProgress } from '../reader/progress.ts'
+import { getProgress, getReadChapters, markChapterRead, saveProgress as saveReaderProgress } from '../reader/progress.ts'
 import { recordLocalHistory } from '../reader/history.ts'
 import { readerPageUrl } from '../reader/protocol.ts'
 import FavoriteButton from '../components/FavoriteButton.vue'
@@ -42,6 +42,18 @@ const preparing = ref<boolean>(false)
 const isFavorite = ref<boolean>(false)
 const commentDrawerShowing = ref<boolean>(false)
 const chapterSheetShowing = ref<boolean>(false)
+const catalogListEl = ref<HTMLElement>()
+
+// 打开目录时把当前章节滚到中间，长目录不用自己找
+watch(chapterSheetShowing, (showing) => {
+  if (!showing) return
+  void nextTick(() => {
+    const list = catalogListEl.value
+    const current = list?.querySelector<HTMLElement>('.sheet-item.current')
+    if (list === undefined || list === null || current === undefined || current === null) return
+    list.scrollTop = current.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop
+  })
+})
 
 const scrollContainer = ref<HTMLElement>()
 const preloaded: HTMLImageElement[] = []
@@ -802,6 +814,11 @@ function toggleMode() {
   setMode(readingMode.value === 'scroll' ? 'paged' : 'scroll')
 }
 
+const readChapterSet = computed(() => getReadChapters(comicId.value))
+
+function isChapterRead(index: number): boolean {
+  return readChapterSet.value.has(index)
+}
 function pickChapter(index: number) {
   chapterSheetShowing.value = false
   if (index === chapterIndex.value) {
@@ -1684,20 +1701,22 @@ onBeforeUnmount(() => {
       <section class="sheet">
         <header class="sheet-head">
           <span>{{ t('mobile.readerCatalog') }}</span>
+          <span class="sheet-count">{{ t('mobile.chapterCount', { count: chapters.length }) }}</span>
           <button class="sheet-close" type="button" :aria-label="t('mobile.back')" @click="chapterSheetShowing = false">
             <ph-x :size="20" />
           </button>
         </header>
-        <div class="sheet-list">
+        <div ref="catalogListEl" class="sheet-list">
           <button
             v-for="(chapter, index) in chapters"
             :key="chapter.token"
             class="sheet-item"
-            :class="{ current: index === chapterIndex }"
+            :class="{ current: index === chapterIndex, read: isChapterRead(index) }"
             type="button"
             @click="pickChapter(index)">
             <span class="sheet-index">{{ index + 1 }}</span>
             <span class="sheet-title">{{ chapter.title }}</span>
+            <ph-check v-if="isChapterRead(index)" class="chapter-read" :size="12" />
             <span v-if="chapter.downloaded" class="chapter-mark downloaded" :title="t('mobile.chapterDownloaded')" />
             <span v-if="chapter.exported" class="chapter-mark exported" :title="t('mobile.chapterExported')" />
             <span class="sheet-pages">
@@ -2042,6 +2061,29 @@ onBeforeUnmount(() => {
   color: #222;
 }
 
+.sheet-count {
+  margin-left: auto;
+  margin-right: 8px;
+  color: #999;
+  font-size: 11px;
+}
+
+.chapter-read {
+  flex: 0 0 auto;
+  color: #ff7a00;
+}
+
+.sheet-item.read .sheet-index,
+.sheet-item.read .sheet-title {
+  color: #ff7a00;
+}
+
+.sheet-item.current .sheet-index,
+.sheet-item.current .sheet-title {
+  color: #d96200;
+}
+
+
 .sheet-head {
   display: flex;
   flex: 0 0 auto;
@@ -2061,7 +2103,7 @@ onBeforeUnmount(() => {
   height: 44px;
   border: none;
   border-radius: 50%;
-  background: #f4f4f4;
+  background: #fff;
   color: #333;
 }
 

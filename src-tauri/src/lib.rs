@@ -185,6 +185,7 @@ pub fn run() {
             gallery_list,
             gallery_add_page,
             gallery_remove,
+            gallery_crop,
             get_data_stats,
             export_favorites_backup,
             export_tags_backup,

@@ -591,6 +591,14 @@ async galleryAddPage(token: number, index: number, comicId: number, comicTitle: 
     else return { status: "error", error: e  as any };
 }
 },
+async galleryCrop(id: string, x: number, y: number, width: number, height: number) : Promise<Result<GalleryItem, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_crop", { id, x, y, width, height }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async galleryRemove(id: string) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("gallery_remove", { id }) };
@@ -1191,7 +1199,7 @@ export type Language = "zh-CN" | "zh-TW"
 export type DataStats = { favoritesBytes: number; favoritesCount: number; tagsBytes: number; tagsCount: number; galleryBytes: number; galleryCount: number }
 
 export type TempFavoriteInput = { id: number; name: string; author: string }
-export type GalleryItem = { id: string; galleryId: string; comicId: number; comicTitle: string; chapterId: number; chapterTitle: string; pageIndex: number; width: number; height: number; createdAt: number }
+export type GalleryItem = { id: string; galleryId: string; comicId: number; comicTitle: string; chapterId: number; chapterTitle: string; pageIndex: number; width: number; height: number; createdAt: number; updatedAt: number }
 export type LocalLibrarySource = 
 /**
  * 下载目录（正常下载的漫画）

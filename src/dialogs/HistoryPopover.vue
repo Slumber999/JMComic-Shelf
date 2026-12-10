@@ -46,12 +46,19 @@ const today = new Date()
 const calendarYear = ref(today.getFullYear())
 const calendarMonth = ref(today.getMonth())
 
+const latestDate = computed(() => {
+  const latest = localItems.value.reduce<number | undefined>(
+    (max, entry) => (max === undefined || entry.lastAt > max ? entry.lastAt : max),
+    undefined,
+  )
+  return latest === undefined ? undefined : new Date(latest)
+})
+
+/// 打开日历直接定位到最近有记录的那个月
 function openCalendar() {
-  const earliest = earliestDate.value
-  if (earliest !== undefined) {
-    calendarYear.value = earliest.getFullYear()
-    calendarMonth.value = earliest.getMonth()
-  }
+  const latest = latestDate.value ?? new Date()
+  calendarYear.value = latest.getFullYear()
+  calendarMonth.value = latest.getMonth()
   calendarOpen.value = true
 }
 
