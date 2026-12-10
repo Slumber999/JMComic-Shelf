@@ -162,9 +162,7 @@ function readAsBase64(blob: Blob): Promise<string> {
 async function saveToAlbum() {
   const item = selected.value
   if (item === undefined) return
-  const bridge = (window as Window & {
-    JMGallery?: { saveImage?: (base64: string, mime: string, name: string) => string }
-  }).JMGallery
+  const bridge = galleryBridge()
   if (bridge?.saveImage === undefined) {
     message.warning(t('mobile.saveUnsupported'))
     return
@@ -192,6 +190,14 @@ async function saveToAlbum() {
 // ---------- 裁剪 ----------
 /// 裁剪只改 UI 坐标，点完成才回写原图
 const cropMode = ref(false)
+type GalleryBridge = {
+  saveImage?: (base64: string, mime: string, name: string) => string
+}
+
+function galleryBridge(): GalleryBridge | undefined {
+  return (window as Window & { JMGallery?: GalleryBridge }).JMGallery
+}
+
 const cropSaving = ref(false)
 const cropFrameEl = ref<HTMLElement>()
 const cropRect = ref({ left: 0, top: 0, width: 0, height: 0 })
@@ -833,6 +839,7 @@ onMounted(() => void load())
   align-items: center;
   justify-content: center;
   min-height: 0;
+  padding: 0 20px;
   overflow: hidden;
   background: #000;
 }
@@ -840,8 +847,8 @@ onMounted(() => void load())
 .crop-frame {
   position: relative;
   display: inline-block;
-  max-width: 100vw;
-  max-height: calc(100dvh - 100px);
+  max-width: calc(100vw - 40px);
+  max-height: calc(100dvh - 64px);
   line-height: 0;
 }
 
@@ -849,8 +856,8 @@ onMounted(() => void load())
   display: block;
   width: auto;
   height: auto;
-  max-width: 100vw;
-  max-height: calc(100dvh - 100px);
+  max-width: calc(100vw - 40px);
+  max-height: calc(100dvh - 64px);
   user-select: none;
 }
 
