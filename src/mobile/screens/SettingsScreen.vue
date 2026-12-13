@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   NButton,
+  NDropdown,
   NIcon,
   NPopconfirm,
   NSelect,
@@ -9,7 +10,13 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui'
-import { PhArrowsClockwise, PhCaretDown, PhDownloadSimple, PhTrash, PhUploadSimple } from '@phosphor-icons/vue'
+import {
+  PhArrowsClockwise,
+  PhCaretDown,
+  PhDownloadSimple,
+  PhTrash,
+  PhUploadSimple,
+} from '@phosphor-icons/vue'
 import { getVersion } from '@tauri-apps/api/app'
 import AccountSettings from '../../dialogs/SettingsDialog/components/AccountSettings.vue'
 import {
@@ -31,6 +38,7 @@ import { historySource, setHistorySource, type HistorySource } from '../../histo
 import { LOCAL_HISTORY_LIMITS, localHistoryLimit, setLocalHistoryLimit } from '../../reader/history.ts'
 import { fanMenuEnabled, setFanMenuEnabled } from '../useFanMenu.ts'
 import { galleryEnabled, setGalleryEnabled } from '../useGalleryEnabled.ts'
+import { importFavoriteGroupsBackup, serializeFavoriteGroups } from '../useFavoriteGroups.ts'
 
 const store = useStore()
 const { t } = useI18n()
@@ -78,9 +86,12 @@ const version = ref('')
 /// 空间段与桌面 StorageSettings 同款，只去掉「刷新」和「打开文件夹」两个按钮
 const stats = ref<StorageStats>()
 const dataStats = ref<DataStats>()
+const favoriteGroupsBytes = computed(
+  () => new TextEncoder().encode(serializeFavoriteGroups()).length,
+)
 const dataExpanded = ref(false)
 const dataLoading = ref(false)
-const favoritesInput = ref<HTMLInputElement>()
+const galleryImporting = ref(false)
 const loading = ref(true)
 /// 正在清理哪一项（用来显示 loading，同时避免重复点击）
 const cleaning = ref<string>()
@@ -188,12 +199,16 @@ function toggleData() {
   }
 }
 
-async function exportData(kind: 'favorites' | 'tags' | 'gallery') {
+async function exportData(kind: 'favorites' | 'tags' | 'gallery' | 'temp' | 'groups') {
   let result
   if (kind === 'favorites') {
     result = await commands.exportFavoritesBackup()
   } else if (kind === 'tags') {
     result = await commands.exportTagsBackup()
+  } else if (kind === 'temp') {
+    result = await commands.exportTempFavoritesBackup()
+  } else if (kind === 'groups') {
+    result = await commands.exportFavoriteGroupsBackup(serializeFavoriteGroups())
   } else {
     result = await commands.exportGalleryBackup()
   }
@@ -222,24 +237,190 @@ async function rebuildFavoriteIndex() {
   }
 }
 
-function pickImport() {
-  favoritesInput.value?.click()
+async function finishGalleryImport(imported: number, skipped: number) {
+  await loadDataStats()
+  message.success(t('settings.storage.galleryImported', { imported, skipped }))
 }
 
-async function onFavoritesFile(event: Event) {
+type GalleryBridgeWindow = Window & {
+  __jmGalleryFolderPicked?: (path: string) => void
+  JMGallery?: { pickGalleryFolder?: () => void }
+}
+
+type ImportKind = 'favorites' | 'temp' | 'groups' | 'galleryZip'
+
+const backupInput = ref<HTMLInputElement>()
+const folderInput = ref<HTMLInputElement>()
+const pendingFileKind = ref<ImportKind>('favorites')
+
+function importErrorMessage(kind: ImportKind): string {
+  return kind === 'galleryZip'
+    ? t('settings.storage.galleryZipInvalid')
+    : t('settings.storage.backupFileInvalid')
+}
+
+function base64OfBytes(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk))
+  }
+  return btoa(binary)
+}
+
+function pickBackupFile(kind: ImportKind) {
+  pendingFileKind.value = kind
+  const input = backupInput.value
+  if (input === undefined) return
+  input.accept = kind === 'galleryZip' ? '.zip,application/zip' : '.json,application/json'
+  input.click()
+}
+
+async function onBackupFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (file === undefined) return
-  const result = await commands.importFavoritesBackup(await file.text())
-  if (result.status === 'error') {
-    showError(result.error)
-    return
+  const kind = pendingFileKind.value
+  galleryImporting.value = true
+  try {
+    if (kind === 'galleryZip') {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const result = await commands.galleryImportZip(base64OfBytes(bytes))
+      if (result.status === 'error') {
+        message.error(importErrorMessage(kind))
+        return
+      }
+      await finishGalleryImport(result.data.imported, result.data.skipped)
+      return
+    }
+    const text = await file.text()
+    if (kind === 'favorites') {
+      const result = await commands.importFavoritesBackup(text)
+      if (result.status === 'error') {
+        message.error(importErrorMessage(kind))
+        return
+      }
+      message.success(t('settings.storage.importedToTemp', { count: result.data }))
+    } else if (kind === 'temp') {
+      const result = await commands.importTempFavoritesBackup(text)
+      if (result.status === 'error') {
+        message.error(importErrorMessage(kind))
+        return
+      }
+      message.success(t('settings.storage.tempFavoritesImported', { count: result.data }))
+    } else {
+      const result = importFavoriteGroupsBackup(text)
+      message.success(t('settings.storage.groupsImported', result))
+    }
+    await loadDataStats()
+  } catch (error) {
+    console.error(error)
+    message.error(importErrorMessage(kind))
+  } finally {
+    galleryImporting.value = false
   }
-  message.success(t('settings.storage.importedToTemp', { count: result.data }))
-  await loadDataStats()
 }
 
+function readFolderFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = String(reader.result ?? '')
+      resolve(result.slice(result.indexOf(',') + 1))
+    }
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+async function onFolderFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const selected = Array.from(input.files ?? [])
+  input.value = ''
+  if (selected.length === 0) return
+  const withPath = selected.map((file) => ({
+    file,
+    path: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+  }))
+  if (!withPath.some((entry) => entry.path.endsWith('index.json'))) {
+    message.error(t('settings.storage.galleryFolderInvalid'))
+    return
+  }
+  galleryImporting.value = true
+  try {
+    const files = await Promise.all(
+      withPath
+        .filter(
+          (entry) =>
+            entry.path.endsWith('index.json') ||
+            entry.path.startsWith('images/') ||
+            entry.path.includes('/images/'),
+        )
+        .map(async (entry) => ({ path: entry.path, data: await readFolderFile(entry.file) })),
+    )
+    const result = await commands.galleryImportFolder(files)
+    if (result.status === 'error') {
+      message.error(t('settings.storage.galleryFolderInvalid'))
+      return
+    }
+    await finishGalleryImport(result.data.imported, result.data.skipped)
+  } catch (error) {
+    console.error(error)
+    message.error(t('settings.storage.galleryFolderInvalid'))
+  } finally {
+    galleryImporting.value = false
+  }
+}
+
+const galleryImportOptions = computed(() => [
+  { label: t('settings.storage.galleryImportZip'), key: 'zip' },
+  { label: t('settings.storage.galleryImportFolder'), key: 'folder' },
+])
+
+function handleGalleryImport(key: string) {
+  if (key === 'zip') {
+    pickBackupFile('galleryZip')
+  } else if (key === 'folder') {
+    pickGalleryFolder()
+  }
+}
+
+function pickGalleryFolder() {
+  const bridge = (window as GalleryBridgeWindow).JMGallery
+  if (bridge?.pickGalleryFolder === undefined) {
+    folderInput.value?.click()
+    return
+  }
+  const target = window as GalleryBridgeWindow
+  target.__jmGalleryFolderPicked = (path: string) => {
+    delete target.__jmGalleryFolderPicked
+    if (path === 'CANCEL') return
+    if (path.startsWith('ERR:')) {
+      message.error(t('settings.storage.galleryFolderInvalid'))
+      return
+    }
+    void importGalleryFolderPath(path)
+  }
+  bridge.pickGalleryFolder()
+}
+
+async function importGalleryFolderPath(path: string) {
+  galleryImporting.value = true
+  try {
+    const result = await commands.galleryImportPath(path)
+    if (result.status === 'error') {
+      message.error(t('settings.storage.galleryFolderInvalid'))
+      return
+    }
+    await finishGalleryImport(result.data.imported, result.data.skipped)
+  } catch (error) {
+    console.error(error)
+    message.error(t('settings.storage.galleryFolderInvalid'))
+  } finally {
+    galleryImporting.value = false
+  }
+}
 function toggleDir(source: LocalLibrarySource) {
   if (expandedSource.value === source) {
     expandedSource.value = undefined
@@ -429,7 +610,7 @@ async function copyRepoUrl() {
         <div class="dir-row">
           <button class="dir-line dir-toggle" type="button" @click="toggleData">
             <span class="dir-name">{{ t('settings.storage.data') }}</span>
-            <span class="usage-size">{{ dataStats === undefined ? '—' : formatBytes(dataStats.favoritesBytes + dataStats.tagsBytes + dataStats.galleryBytes) }}</span>
+            <span class="usage-size">{{ dataStats === undefined ? '—' : formatBytes(dataStats.favoritesBytes + dataStats.tagsBytes + dataStats.galleryBytes + dataStats.tempFavoritesBytes + favoriteGroupsBytes) }}</span>
             <span class="usage-count" />
             <ph-caret-down :size="14" class="chevron" :class="{ open: dataExpanded }" />
           </button>
@@ -446,7 +627,18 @@ async function copyRepoUrl() {
               <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('favorites')">
                 <ph-download-simple :size="15" />
               </button>
-              <button class="data-icon" type="button" :title="t('settings.storage.import')" @click="pickImport()">
+              <button class="data-icon" type="button" :title="t('settings.storage.import')" @click="pickBackupFile('favorites')">
+                <ph-upload-simple :size="15" />
+              </button>
+            </div>
+            <div class="data-row">
+              <span class="comic-name">{{ t('settings.storage.favoriteGroups') }}</span>
+              <span class="comic-size">{{ formatBytes(favoriteGroupsBytes) }}</span>
+              <span class="data-slot" />
+              <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('groups')">
+                <ph-download-simple :size="15" />
+              </button>
+              <button class="data-icon" type="button" :title="t('settings.storage.import')" :disabled="galleryImporting" @click="pickBackupFile('groups')">
                 <ph-upload-simple :size="15" />
               </button>
             </div>
@@ -466,7 +658,22 @@ async function copyRepoUrl() {
               <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('gallery')">
                 <ph-download-simple :size="15" />
               </button>
+              <n-dropdown trigger="click" :options="galleryImportOptions" @select="handleGalleryImport">
+                <button class="data-icon" type="button" :title="t('settings.storage.import')" :disabled="galleryImporting">
+                  <ph-upload-simple :size="15" />
+                </button>
+              </n-dropdown>
+            </div>
+            <div class="data-row">
+              <span class="comic-name">{{ t('settings.storage.tempFavorites') }}</span>
+              <span class="comic-size">{{ formatBytes(dataStats.tempFavoritesBytes) }}</span>
               <span class="data-slot" />
+              <button class="data-icon" type="button" :title="t('settings.storage.export')" @click="exportData('temp')">
+                <ph-download-simple :size="15" />
+              </button>
+              <button class="data-icon" type="button" :title="t('settings.storage.import')" :disabled="galleryImporting" @click="pickBackupFile('temp')">
+                <ph-upload-simple :size="15" />
+              </button>
             </div>
           </template>
         </div>
@@ -489,7 +696,8 @@ async function copyRepoUrl() {
         <span class="repo-value">{{ REPO_URL }}</span>
       </button>
     </section>
-    <input ref="favoritesInput" type="file" accept=".json,application/json" hidden @change="onFavoritesFile" />
+    <input ref="backupInput" type="file" hidden @change="onBackupFile" />
+    <input ref="folderInput" type="file" webkitdirectory multiple hidden @change="onFolderFiles" />
   </section>
 </template>
 

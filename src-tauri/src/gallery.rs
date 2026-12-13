@@ -2,13 +2,15 @@
 //! 预留 gallery_id：当前只有 default，后续加多画廊时不需要改文件结构。
 
 use std::{
+    collections::HashMap,
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::PathBuf,
     sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use eyre::{eyre, WrapErr};
 use parking_lot::Mutex;
@@ -279,6 +281,229 @@ pub fn zip_archive(app: &AppHandle) -> eyre::Result<Vec<u8>> {
 }
 
 
+
+#[derive(Debug, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImportFile {
+    pub path: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryImportResult {
+    pub imported: u32,
+    pub skipped: u32,
+}
+
+fn clean_import_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+/// 校验并合并画廊条目；任何一条索引或图片不合法都整批拒绝
+fn import_entries(app: &AppHandle, mut entries: Vec<(String, Vec<u8>)>) -> eyre::Result<GalleryImportResult> {
+    if entries.is_empty() {
+        return Err(eyre!("压缩包 / 文件夹是空的"));
+    }
+    for (path, _) in &mut entries {
+        *path = clean_import_path(path);
+    }
+    let index_pos = entries
+        .iter()
+        .position(|(path, _)| path == "index.json" || path.ends_with("/index.json"))
+        .ok_or_else(|| eyre!("缺少 index.json，不是画廊备份"))?;
+    let index_path = entries[index_pos].0.clone();
+    let prefix = index_path.trim_end_matches("index.json").to_string();
+    if !prefix.is_empty() {
+        for (path, _) in &mut entries {
+            let stripped = path
+                .strip_prefix(&prefix)
+                .ok_or_else(|| eyre!("备份文件层级不一致"))?;
+            *path = stripped.to_string();
+        }
+    }
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    for (path, data) in entries {
+        if files.insert(path.clone(), data).is_some() {
+            return Err(eyre!("备份里有重复文件：{path}"));
+        }
+    }
+    let index_bytes = files
+        .remove("index.json")
+        .ok_or_else(|| eyre!("缺少 index.json"))?;
+    let index: GalleryIndex =
+        serde_json::from_slice(&index_bytes).wrap_err("index.json 格式不正确")?;
+    if index.version != INDEX_VERSION {
+        return Err(eyre!("不支持的画廊备份版本：{}", index.version));
+    }
+    let mut items = Vec::new();
+    for item in index.items {
+        if item.id.is_empty()
+            || !item.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(eyre!("画廊条目 id 不合法"));
+        }
+        if item.gallery_id != DEFAULT_GALLERY {
+            return Err(eyre!("不支持的画廊分组：{}", item.gallery_id));
+        }
+        let image_name = files
+            .keys()
+            .find(|name| {
+                name.strip_prefix("images/")
+                    .is_some_and(|file| file.starts_with(&format!("{}.", item.id)))
+            })
+            .cloned()
+            .ok_or_else(|| eyre!("条目 {} 缺少图片", item.id))?;
+        let image = image::load_from_memory(
+            files.get(&image_name).ok_or_else(|| eyre!("图片读取失败"))?,
+        )
+        .wrap_err_with(|| format!("条目 {} 的图片无法解码", item.id))?;
+        if image.width() == 0 || image.height() == 0 {
+            return Err(eyre!("条目 {} 的图片尺寸异常", item.id));
+        }
+        if item.width != image.width() || item.height != image.height() {
+            return Err(eyre!(
+                "条目 {} 的图片尺寸与索引不一致（索引 {}x{}，图片 {}x{}）",
+                item.id,
+                item.width,
+                item.height,
+                image.width(),
+                image.height()
+            ));
+        }
+        items.push((item, image_name));
+    }
+
+    let _guard = GALLERY_LOCK.lock();
+    let mut current = load_index(app)?;
+    let mut imported = 0_u32;
+    let mut skipped = 0_u32;
+    let dir = gallery_dir(app)?;
+    for (item, image_name) in items {
+        let duplicate = current.items.iter().any(|existing| {
+            existing.id == item.id
+                || (existing.gallery_id == item.gallery_id
+                    && existing.comic_id == item.comic_id
+                    && existing.chapter_id == item.chapter_id
+                    && existing.page_index == item.page_index)
+        });
+        if duplicate {
+            skipped += 1;
+            continue;
+        }
+        let file_name = image_name
+            .strip_prefix("images/")
+            .ok_or_else(|| eyre!("图片路径不合法"))?;
+        if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+            return Err(eyre!("图片文件名不合法"));
+        }
+        let data = files.get(&image_name).ok_or_else(|| eyre!("图片读取失败"))?;
+        fs::write(dir.join("images").join(file_name), data).wrap_err("写入导入图片失败")?;
+        current.items.push(item);
+        imported += 1;
+    }
+    current.items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    save_index(app, &current)?;
+    Ok(GalleryImportResult { imported, skipped })
+}
+
+fn import_zip_bytes(app: &AppHandle, bytes: Vec<u8>) -> CommandResult<GalleryImportResult> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|err| CommandError::from("导入画廊失败", eyre!("ZIP 格式错误：{err}")))?;
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|err| CommandError::from("导入画廊失败", err))?;
+        if file.is_dir() {
+            continue;
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|err| CommandError::from("导入画廊失败", err))?;
+        entries.push((file.name().to_string(), data));
+    }
+    import_entries(app, entries).map_err(|err| CommandError::from("导入画廊失败", err))
+}
+
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub fn gallery_import_zip(app: AppHandle, data: String) -> CommandResult<GalleryImportResult> {
+    let bytes = general_purpose::STANDARD
+        .decode(data)
+        .map_err(|err| CommandError::from("导入画廊失败", eyre!("ZIP 数据无效：{err}")))?;
+    import_zip_bytes(&app, bytes)
+}
+
+/// 原生文件选择器把 ZIP 复制到 cache 后，按路径导入
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(path = path))]
+pub fn gallery_import_zip_path(app: AppHandle, path: String) -> CommandResult<GalleryImportResult> {
+    let file = PathBuf::from(&path);
+    let bytes = fs::read(&file)
+        .map_err(|err| CommandError::from("导入画廊失败", eyre!("ZIP 文件不可读取：{err}")))?;
+    let result = import_zip_bytes(&app, bytes);
+    if let Ok(cache) = app.path().app_cache_dir() {
+        if file.parent() == Some(cache.as_path())
+            && file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("gallery-import"))
+        {
+            let _ = fs::remove_file(&file);
+        }
+    }
+    result
+}
+
+
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(path = path))]
+pub fn gallery_import_path(app: AppHandle, path: String) -> CommandResult<GalleryImportResult> {
+    let root = PathBuf::from(&path);
+    if !root.is_dir() {
+        return Err(CommandError::from("导入画廊失败", eyre!("所选文件夹不可读取")));
+    }
+    let mut entries = Vec::new();
+    for entry in walkdir::WalkDir::new(&root).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&root)
+            .map_err(|err| CommandError::from("导入画廊失败", err))?
+            .to_string_lossy()
+            .to_string();
+        let data = fs::read(entry.path()).map_err(|err| CommandError::from("导入画廊失败", err))?;
+        entries.push((relative, data));
+    }
+    let result = import_entries(&app, entries).map_err(|err| CommandError::from("导入画廊失败", err));
+    // 只清理 Native 复制到 cache 的临时目录，不碰用户原始文件夹
+    if let Ok(cache) = app.path().app_cache_dir() {
+        let temp = cache.join("gallery-import");
+        if root.starts_with(&temp) {
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+    result
+}
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub fn gallery_import_folder(app: AppHandle, files: Vec<GalleryImportFile>) -> CommandResult<GalleryImportResult> {
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let data = general_purpose::STANDARD
+            .decode(file.data)
+            .map_err(|err| CommandError::from("导入画廊失败", eyre!("文件数据无效：{err}")))?;
+        entries.push((file.path, data));
+    }
+    import_entries(&app, entries).map_err(|err| CommandError::from("导入画廊失败", err))
+}
 /// 裁剪画廊原图：坐标基于原图像素，成功后直接替换文件并更新宽高
 #[tauri::command]
 #[specta::specta]

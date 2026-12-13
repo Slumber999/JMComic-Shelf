@@ -6,17 +6,21 @@
 package com.slumber999.jmcomic_shelf
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.ComponentCallbacks2
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
@@ -34,6 +38,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
     // 阅读器是否打开：只有阅读页里音量键才翻页，其余时候音量键照常调系统音量（JS 通过 JMGallery.setReaderActive 设置）
@@ -87,6 +92,97 @@ class MainActivity : TauriActivity() {
         )
     }
 
+    // 文件导入：SAF 选文件后复制到 cache，再交给 Rust 校验（收藏 / 临时收藏 / 画廊 ZIP 共用）
+    private fun pickImportFile(mime: String) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            if (mime != "application/json") {
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"),
+                )
+            }
+        }
+        startActivityForResult(intent, IMPORT_FILE_REQUEST)
+    }
+
+    private fun copyGalleryZip(uri: Uri): File {
+        val target = File(cacheDir, "gallery-import.zip")
+        contentResolver.openInputStream(uri)?.use { input ->
+            target.outputStream().use { output -> input.copyTo(output) }
+        } ?: throw IOException("无法读取 ZIP 文件")
+        return target
+    }
+    // 文件夹导入：Android WebView 不认 webkitdirectory，改用 SAF 选择目录，复制到 cache 后交给 Rust 校验
+    private fun pickGalleryFolder() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        startActivityForResult(intent, GALLERY_FOLDER_REQUEST)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != GALLERY_FOLDER_REQUEST && requestCode != IMPORT_FILE_REQUEST) return
+        val result = if (resultCode == Activity.RESULT_OK && data?.data != null) {
+            runCatching {
+                if (requestCode == GALLERY_FOLDER_REQUEST) {
+                    copyGalleryTree(data.data!!).absolutePath
+                } else {
+                    copyGalleryZip(data.data!!).absolutePath
+                }
+            }.getOrElse { "ERR:" + (it.message ?: "复制文件失败") }
+        } else {
+            "CANCEL"
+        }
+        val callback = if (requestCode == GALLERY_FOLDER_REQUEST) "__jmGalleryFolderPicked" else "__jmImportFilePicked"
+        val webView = findWebView(window.decorView) ?: return
+        webView.post {
+            webView.evaluateJavascript(
+                "window.$callback && window.$callback(" + JSONObject.quote(result) + ")",
+                null,
+            )
+        }
+    }
+
+    private fun copyGalleryTree(uri: Uri): File {
+        val root = File(cacheDir, "gallery-import")
+        root.deleteRecursively()
+        root.mkdirs()
+        val treeId = DocumentsContract.getTreeDocumentId(uri)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, treeId)
+        copyGalleryChildren(children, uri, root)
+        return root
+    }
+
+    private fun copyGalleryChildren(childrenUri: Uri, treeUri: Uri, dest: File) {
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2) ?: ""
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val child = File(dest, name)
+                    child.mkdirs()
+                    copyGalleryChildren(
+                        DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, id),
+                        treeUri,
+                        child,
+                    )
+                } else if (name.endsWith(".json") || mime.startsWith("image/")) {
+                    val target = File(dest, name)
+                    contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(treeUri, id))
+                        ?.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                }
+            }
+        }
+    }
     // WryActivity 的 onKeyDown 会先看 canGoBack，这里改成统一走返回桥
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
@@ -521,6 +617,16 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
+        fun pickGalleryFolder() {
+            host.runOnUiThread { host.pickGalleryFolder() }
+        }
+
+        @JavascriptInterface
+        fun pickImportFile(mime: String) {
+            host.runOnUiThread { host.pickImportFile(mime) }
+        }
+
+        @JavascriptInterface
         fun isAvailable(): Boolean = true
 
         // 同步返回 "ok" 或错误原因（permission / insert / write），JS 侧据此提示
@@ -545,5 +651,8 @@ class MainActivity : TauriActivity() {
         private const val SAVE_OK = "ok"
         // requestPermissions 请求码，发起和回调两边对上就行
         private const val LEGACY_WRITE_REQUEST = 4801
+        // SAF 选择导入文件夹 / 文件
+        private const val GALLERY_FOLDER_REQUEST = 4802
+        private const val IMPORT_FILE_REQUEST = 4803
     }
 }

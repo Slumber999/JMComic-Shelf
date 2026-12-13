@@ -33,6 +33,27 @@ pub struct TempFavoriteInput {
     pub author: String,
 }
 
+
+/// 导出用：只保留 id / 名称 / 作者，和收藏索引备份同构
+pub fn backup_entries(app: &AppHandle) -> eyre::Result<Vec<TempFavoriteInput>> {
+    let file = load(app);
+    Ok(file
+        .comics
+        .iter()
+        .map(|comic| TempFavoriteInput {
+            id: comic.id,
+            name: if comic.name.is_empty() { format!("JM{}", comic.id) } else { comic.name.clone() },
+            author: comic.author.join("、"),
+        })
+        .collect())
+}
+
+/// 数据页统计：文件字节数 + 条目数
+pub fn stats(app: &AppHandle) -> (u64, u32) {
+    let bytes = path(app).ok().and_then(|path| fs::metadata(path).ok()).map_or(0, |meta| meta.len());
+    let count = u32::try_from(load(app).comics.len()).unwrap_or(u32::MAX);
+    (bytes, count)
+}
 static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn path(app: &AppHandle) -> eyre::Result<PathBuf> {

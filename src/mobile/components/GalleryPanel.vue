@@ -639,6 +639,7 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
+
 .gallery {
   display: flex;
   flex-direction: column;

@@ -23,6 +23,8 @@ pub struct DataStats {
     pub tags_count: u32,
     pub gallery_bytes: u64,
     pub gallery_count: u32,
+    pub temp_favorites_bytes: u64,
+    pub temp_favorites_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +124,7 @@ pub fn get_data_stats(app: AppHandle) -> CommandResult<DataStats> {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.as_object().map(|map| u32::try_from(map.len()).unwrap_or(u32::MAX)))
         .unwrap_or(0);
+    let temp_favorites = temp_favorites::stats(&app);
     Ok(DataStats {
         favorites_bytes,
         favorites_count,
@@ -129,6 +132,8 @@ pub fn get_data_stats(app: AppHandle) -> CommandResult<DataStats> {
         tags_count,
         gallery_bytes: gallery_stats.0,
         gallery_count: gallery_stats.1,
+        temp_favorites_bytes: temp_favorites.0,
+        temp_favorites_count: temp_favorites.1,
     })
 }
 
@@ -161,6 +166,91 @@ pub fn export_gallery_backup(app: AppHandle) -> CommandResult<String> {
     publish(&app, "gallery-backup.zip", &bytes).map_err(|err| CommandError::from("导出画廊失败", err))
 }
 
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TempFavoritesBackup {
+    version: u32,
+    comics: Vec<BackupComic>,
+}
+
+
+#[tauri::command]
+#[specta::specta]
+pub fn export_favorite_groups_backup(app: AppHandle, text: String) -> CommandResult<String> {
+    publish(&app, "favorite-groups-backup.json", text.as_bytes())
+        .map_err(|err| CommandError::from("导出收藏分组失败", err))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn read_text_file(app: AppHandle, path: String) -> CommandResult<String> {
+    read_import_file(&app, &path).map_err(|err| CommandError::from("读取备份文件失败", err))
+}
+#[tauri::command]
+#[specta::specta]
+pub fn export_temp_favorites_backup(app: AppHandle) -> CommandResult<String> {
+    let entries = temp_favorites::backup_entries(&app)
+        .map_err(|err| CommandError::from("导出临时收藏夹失败", err))?;
+    let backup = TempFavoritesBackup {
+        version: 1,
+        comics: entries
+            .into_iter()
+            .map(|entry| BackupComic { id: entry.id, name: entry.name, author: entry.author })
+            .collect(),
+    };
+    let text = serde_json::to_string_pretty(&backup)
+        .map_err(|err| CommandError::from("导出临时收藏夹失败", err))?;
+    publish(&app, "temp-favorites-backup.json", text.as_bytes())
+        .map_err(|err| CommandError::from("导出临时收藏夹失败", err))
+}
+
+fn parse_temp_favorites(text: &str) -> eyre::Result<Vec<TempFavoriteInput>> {
+    let backup: TempFavoritesBackup = serde_json::from_str(text).wrap_err("备份格式不正确")?;
+    if backup.version != 1 {
+        return Err(eyre!("不支持的备份版本"));
+    }
+    Ok(backup
+        .comics
+        .into_iter()
+        .filter(|comic| comic.id > 0)
+        .map(|comic| TempFavoriteInput { id: comic.id, name: comic.name, author: comic.author })
+        .collect())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn import_temp_favorites_backup(app: AppHandle, text: String) -> CommandResult<usize> {
+    let entries = parse_temp_favorites(&text).map_err(|err| CommandError::from("导入临时收藏夹失败", err))?;
+    temp_favorites::merge_entries(&app, entries).map_err(|err| CommandError::from("导入临时收藏夹失败", err))
+}
+
+fn read_import_file(app: &AppHandle, path: &str) -> eyre::Result<String> {
+    let file = PathBuf::from(path);
+    let text = fs::read_to_string(&file).wrap_err("读取备份文件失败")?;
+    if let Ok(cache) = app.path().app_cache_dir() {
+        if file.starts_with(&cache) {
+            let _ = fs::remove_file(&file);
+        }
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn import_favorites_backup_path(app: AppHandle, path: String) -> CommandResult<usize> {
+    let text = read_import_file(&app, &path).map_err(|err| CommandError::from("导入收藏索引失败", err))?;
+    let entries = parse_favorites(&text).map_err(|err| CommandError::from("导入收藏索引失败", err))?;
+    temp_favorites::merge_entries(&app, entries).map_err(|err| CommandError::from("导入收藏索引失败", err))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn import_temp_favorites_backup_path(app: AppHandle, path: String) -> CommandResult<usize> {
+    let text = read_import_file(&app, &path).map_err(|err| CommandError::from("导入临时收藏夹失败", err))?;
+    let entries = parse_temp_favorites(&text).map_err(|err| CommandError::from("导入临时收藏夹失败", err))?;
+    temp_favorites::merge_entries(&app, entries).map_err(|err| CommandError::from("导入临时收藏夹失败", err))
+}
 fn parse_favorites(text: &str) -> eyre::Result<Vec<TempFavoriteInput>> {
     let backup: FavoritesBackup = serde_json::from_str(text).wrap_err("备份格式不正确")?;
     if backup.version != 1 {

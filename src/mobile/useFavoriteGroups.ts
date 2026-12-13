@@ -98,6 +98,61 @@ function persist() {
   }
 }
 
+
+export function serializeFavoriteGroups(): string {
+  return JSON.stringify({ version: 1, groups: groups.value })
+}
+
+/// 导入收藏分组：格式不对整份拒绝；同 id 的已有分组跳过
+export function importFavoriteGroupsBackup(raw: string): { imported: number; skipped: number } {
+  const parsed: unknown = JSON.parse(raw)
+  if (parsed === null || typeof parsed !== 'object') {
+    throw new Error('备份格式不正确')
+  }
+  const envelope = parsed as Record<string, unknown>
+  if (envelope.version !== 1 || !Array.isArray(envelope.groups)) {
+    throw new Error('不支持的备份版本')
+  }
+  const existing = new Set(groups.value.map((group) => group.id))
+  const incoming: FavoriteGroup[] = []
+  let skipped = 0
+  for (const item of envelope.groups) {
+    if (item === null || typeof item !== 'object') {
+      throw new Error('分组条目格式不正确')
+    }
+    const record = item as Record<string, unknown>
+    const id = record.id
+    const name = record.name
+    if (typeof id !== 'string' || id.trim() === '' || typeof name !== 'string' || name.trim() === '') {
+      throw new Error('分组条目缺少 id 或名称')
+    }
+    if (existing.has(id)) {
+      skipped += 1
+      continue
+    }
+    const comicIds: number[] = []
+    if (Array.isArray(record.comicIds)) {
+      for (const value of record.comicIds) {
+        if (typeof value === 'number' && Number.isFinite(value)) comicIds.push(value)
+      }
+    }
+    const meta: Record<string, FavoriteGroupMeta> = {}
+    if (record.meta !== null && typeof record.meta === 'object') {
+      for (const [key, value] of Object.entries(record.meta as Record<string, unknown>)) {
+        if (value === null || typeof value !== 'object') continue
+        const entry = value as Record<string, unknown>
+        if (typeof entry.name !== 'string') continue
+        meta[key] = { name: entry.name, author: typeof entry.author === 'string' ? entry.author : '' }
+      }
+    }
+    const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) ? record.createdAt : 0
+    existing.add(id)
+    incoming.push({ id, name: name.trim(), comicIds: uniqueIds(comicIds), createdAt, meta })
+  }
+  groups.value = [...groups.value, ...incoming]
+  persist()
+  return { imported: incoming.length, skipped }
+}
 export function useFavoriteGroups() {
   function findFavoriteGroup(id: string): FavoriteGroup | undefined {
     return groups.value.find((group) => group.id === id)

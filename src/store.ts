@@ -14,7 +14,6 @@ import { CategoryResp, Comic, commands, Config, GetFavoriteResult, GetUserProfil
 
 /// 本地库存读哪个目录：这是"看哪个目录"的视图偏好，存 localStorage，
 /// 不写进 config.json（切一下目录不该触发保存配置，也不该弹"保存配置成功"）
-const LOCAL_LIBRARY_SOURCE_KEY = 'local:librarySource'
 /// 漫画列表布局与封面悬停预览也是视图偏好，同样不写进 config.json
 const COMIC_LAYOUT_KEY = 'view:comicLayout'
 const GRID_SIZE_KEY = 'view:gridSize'
@@ -172,14 +171,6 @@ export const useStore = defineStore('store', () => {
 
   function setLocalLibrarySource(source: LocalLibrarySource) {
     localLibrarySource.value = source
-    writePreference(LOCAL_LIBRARY_SOURCE_KEY, source)
-  }
-
-  function loadLocalLibrarySource() {
-    const saved = readPreference(LOCAL_LIBRARY_SOURCE_KEY)
-    if (saved === 'DownloadDir' || saved === 'ExportDir') {
-      localLibrarySource.value = saved
-    }
   }
 
   function setComicLayout(layout: ComicLayout) {
@@ -228,7 +219,6 @@ export const useStore = defineStore('store', () => {
     }
   }
 
-  loadLocalLibrarySource()
   loadViewPreferences()
 
   return {

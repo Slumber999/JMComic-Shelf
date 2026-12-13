@@ -591,6 +591,41 @@ async galleryAddPage(token: number, index: number, comicId: number, comicTitle: 
     else return { status: "error", error: e  as any };
 }
 },
+async galleryImportZipPath(path: string) : Promise<Result<GalleryImportResult, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_import_zip_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async galleryImportZip(data: string) : Promise<Result<GalleryImportResult, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_import_zip", { data }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async galleryImportPath(path: string) : Promise<Result<GalleryImportResult, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_import_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async galleryImportFolder(files: GalleryImportFile[]) : Promise<Result<GalleryImportResult, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_import_folder", { files }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async galleryCrop(id: string, x: number, y: number, width: number, height: number) : Promise<Result<GalleryItem, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("gallery_crop", { id, x, y, width, height }) };
@@ -791,6 +826,58 @@ async exportTagsBackup() : Promise<Result<string, CommandError>> {
 async exportGalleryBackup() : Promise<Result<string, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("export_gallery_backup") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async exportFavoriteGroupsBackup(text: string) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_favorite_groups_backup", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async readTextFile(path: string) : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_text_file", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async exportTempFavoritesBackup() : Promise<Result<string, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_temp_favorites_backup") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async importFavoritesBackupPath(path: string) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_favorites_backup_path", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async importTempFavoritesBackup(text: string) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_temp_favorites_backup", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async importTempFavoritesBackupPath(path: string) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("import_temp_favorites_backup_path", { path }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1196,9 +1283,11 @@ export type Language = "zh-CN" | "zh-TW"
  * - 注意：这只是"看哪个目录"的视图偏好，由前端存在 localStorage 里，
  * 不再是 Config 的一部分（切一下目录不该触发保存配置）
  */
-export type DataStats = { favoritesBytes: number; favoritesCount: number; tagsBytes: number; tagsCount: number; galleryBytes: number; galleryCount: number }
+export type DataStats = { favoritesBytes: number; favoritesCount: number; tagsBytes: number; tagsCount: number; galleryBytes: number; galleryCount: number; tempFavoritesBytes: number; tempFavoritesCount: number }
 
 export type TempFavoriteInput = { id: number; name: string; author: string }
+export type GalleryImportFile = { path: string; data: string }
+export type GalleryImportResult = { imported: number; skipped: number }
 export type GalleryItem = { id: string; galleryId: string; comicId: number; comicTitle: string; chapterId: number; chapterTitle: string; pageIndex: number; width: number; height: number; createdAt: number; updatedAt: number }
 export type LocalLibrarySource = 
 /**
