@@ -25,4 +25,5 @@ dist-ssr
 
 # 临时构建与测试截图
 .tmp*
+*.timestamp-*
 src/mobile/*.test.mjs.tmp

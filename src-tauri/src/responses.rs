@@ -50,6 +50,48 @@ pub struct CategorySubRespData {
     pub title: Option<String>,
 }
 
+
+/// 官方部分字段会从数字变字符串，或从 null/缺失变默认值
+pub fn lenient_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value: Value = serde::Deserialize::deserialize(d)?;
+    Ok(match value {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    })
+}
+
+pub fn lenient_f64<'de, D>(d: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value: Value = serde::Deserialize::deserialize(d)?;
+    Ok(match value {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.parse().unwrap_or(0.0),
+        _ => 0.0,
+    })
+}
+
+pub fn lenient_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value: Value = serde::Deserialize::deserialize(d)?;
+    Ok(match value {
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"),
+        _ => false,
+    })
+}
 pub fn string_to_i64<'de, D>(d: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -61,6 +103,7 @@ where
         #[allow(clippy::cast_possible_truncation)]
         Value::Number(n) => Ok(n.as_i64().unwrap_or(0)),
         Value::String(s) => Ok(s.parse().unwrap_or(0)),
+        Value::Null => Ok(0),
         _ => Err(serde::de::Error::custom(
             "`string_to_i64` 失败，value类型不是 `Number` 或 `String`",
         )),

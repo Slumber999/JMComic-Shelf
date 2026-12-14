@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use super::{CategoryRespData, CategorySubRespData};
+use super::{lenient_string, CategoryRespData, CategorySubRespData};
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -33,9 +33,9 @@ pub struct ComicInFavoriteRespData {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FavoriteFolderRespData {
-    #[serde(rename = "FID")]
+    #[serde(rename = "FID", deserialize_with = "lenient_string")]
     pub fid: String,
-    #[serde(rename = "UID")]
+    #[serde(rename = "UID", deserialize_with = "lenient_string")]
     pub uid: String,
     pub name: String,
 }
