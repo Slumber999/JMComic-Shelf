@@ -238,6 +238,7 @@ const store = useStore()
 const message = useMessage()
 const { scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
+const props = defineProps<{ initialKeyword?: string }>()
 const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarget | NovelTarget] }>()
 
 /// 同步读缓存并在首次渲染前塞进 store：标签第一次画出来就有内容，不用等接口
@@ -1136,6 +1137,17 @@ function applySavedState(state: NonNullable<typeof savedState>): boolean {
   return false
 }
 
+function applySearchSeed(pending: string) {
+  handledPendingSearch = true
+  clearListMemory(MEMORY_KEY)
+  enterMode('search')
+  activeQuery.value = pending
+  keyword.value = pending
+  pushHistory(pending)
+  void load(1)
+  scrollToTop()
+}
+
 // 详情页点标签：填进搜索框并直接搜（挂载前就带进来的也算）
 watch(
   () => store.pendingSearch,
@@ -1144,14 +1156,14 @@ watch(
       return
     }
     store.pendingSearch = undefined
-    handledPendingSearch = true
-    clearListMemory(MEMORY_KEY)
-    enterMode('search')
-    activeQuery.value = pending
-    keyword.value = pending
-    pushHistory(pending)
-    void load(1)
-    scrollToTop()
+    applySearchSeed(pending)
+  },
+  { immediate: true },
+)
+watch(
+  () => props.initialKeyword,
+  (pending) => {
+    if (pending !== undefined) applySearchSeed(pending)
   },
   { immediate: true },
 )

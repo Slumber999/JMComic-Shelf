@@ -28,11 +28,13 @@ import MobilePager from '../components/MobilePager.vue'
 import { retryResult } from '../netRetry.ts'
 import { LIST_PAGE_SIZE, pageCountOf, slicePage } from '../paging.ts'
 import type { DetailTarget } from '../useNavStack.ts'
+import { useScreenScroll } from '../useScrollHost.ts'
 
 const props = defineProps<{ detail?: DetailTarget }>()
 const emit = defineEmits<{ search: [keyword: string] }>()
 
 const { t } = useI18n()
+const { host: scrollHost } = useScreenScroll()
 const store = useStore()
 const message = useMessage()
 
@@ -379,7 +381,12 @@ async function exportAs() {
 async function changePage(next: number) {
   page.value = next
   await nextTick()
-  chaptersRef.value?.scrollIntoView({ block: 'start' })
+  // 只滚当前这一屏的滚动容器；scrollIntoView 可能改到外层/祖先滚动，第二页内容变短时容易卡住
+  const host = scrollHost?.value
+  const chapters = chaptersRef.value
+  if (host === undefined || chapters === undefined) return
+  const top = chapters.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop
+  host.scrollTo({ top: Math.max(0, top - 8) })
 }
 </script>
 

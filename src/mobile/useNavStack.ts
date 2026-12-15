@@ -30,10 +30,18 @@ export interface NovelTarget {
   novel: NovelMeta
 }
 
-export type ScreenTarget = DetailTarget | NovelTarget
+export interface SearchTarget {
+  keyword: string
+}
+
+export type ScreenTarget = DetailTarget | NovelTarget | SearchTarget
 
 export function isNovelTarget(target: ScreenTarget | undefined): target is NovelTarget {
   return target !== undefined && 'novel' in target
+}
+
+export function isSearchTarget(target: ScreenTarget | undefined): target is SearchTarget {
+  return target !== undefined && 'keyword' in target
 }
 
 export interface NavEntry {
@@ -106,7 +114,7 @@ export function useNavStack(root: MobileScreen = 'search') {
   const currentTarget = computed(() => stack.value[stack.value.length - 1].target)
   const currentDetail = computed(() => {
     const target = currentTarget.value
-    return target !== undefined && !isNovelTarget(target) ? target : undefined
+    return target !== undefined && !isNovelTarget(target) && !isSearchTarget(target) ? target : undefined
   })
   const canPop = computed(() => stack.value.length > 1)
 

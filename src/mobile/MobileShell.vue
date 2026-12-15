@@ -21,13 +21,14 @@ import LinePanel from './components/LinePanel.vue'
 import ScreenPage from './components/ScreenPage.vue'
 import MobileComicReader from './MobileComicReader.vue'
 import DetailScreen from './screens/DetailScreen.vue'
+import SearchScreen from './screens/SearchScreen.vue'
 import NovelDetailScreen from './screens/NovelDetailScreen.vue'
 import TasksScreen from './screens/TasksScreen.vue'
 import HistoryScreen from './screens/HistoryScreen.vue'
 import NovelScreen from './screens/NovelScreen.vue'
 import RankingScreen from './screens/RankingScreen.vue'
-import { isNovelTarget, useNavStack } from './useNavStack.ts'
-import type { ScreenTarget, MobileScreen } from './useNavStack.ts'
+import { isNovelTarget, isSearchTarget, useNavStack } from './useNavStack.ts'
+import type { NavEntry, ScreenTarget, MobileScreen } from './useNavStack.ts'
 import { retryResult } from './netRetry.ts'
 import { useTaskProgress } from './useTaskProgress.ts'
 import { refreshFavoriteFolders } from '../favoriteFolders.ts'
@@ -52,10 +53,6 @@ const novelTarget = computed(() => {
   const target = currentTarget.value
   return isNovelTarget(target) ? target.novel : undefined
 })
-const comicTarget = computed(() => {
-  const target = currentTarget.value
-  return target === undefined || isNovelTarget(target) ? undefined : target
-})
 
 /// 根屏分页器：5 屏横向排列，顺序来自 SHELL_SCREENS（滑动 / 扇形菜单 / 高亮共用）
 const pagerEl = ref<HTMLElement>()
@@ -78,19 +75,37 @@ const PUSHED_VIEWS: Partial<Record<MobileScreen, Component>> = {
   history: HistoryScreen,
   novel: NovelScreen,
   ranking: RankingScreen,
+  search: SearchScreen,
 }
-const pushedView = computed<Component | undefined>(() => {
-  if (current.value === 'detail') {
-    return novelTarget.value !== undefined ? NovelDetailScreen : DetailScreen
+interface PushedLayer {
+  key: number
+  view: Component
+  props: Record<string, unknown>
+}
+function layerFromEntry(entry: NavEntry, index: number): PushedLayer | undefined {
+  if (entry.screen === 'detail') {
+    if (isNovelTarget(entry.target)) {
+      return { key: index, view: NovelDetailScreen, props: { novel: entry.target.novel } }
+    }
+    if (isSearchTarget(entry.target) || entry.target === undefined) {
+      return { key: index, view: DetailScreen, props: { detail: undefined } }
+    }
+    return { key: index, view: DetailScreen, props: { detail: entry.target } }
   }
-  return PUSHED_VIEWS[current.value]
-})
-const pushedProps = computed<Record<string, unknown>>(() => {
-  if (current.value !== 'detail') {
-    return {}
+  if (entry.screen === 'search') {
+    const keyword = isSearchTarget(entry.target) ? entry.target.keyword : undefined
+    return { key: index, view: SearchScreen, props: keyword === undefined ? {} : { initialKeyword: keyword } }
   }
-  return novelTarget.value !== undefined ? { novel: novelTarget.value } : { detail: comicTarget.value }
-})
+  const view = PUSHED_VIEWS[entry.screen]
+  return view === undefined ? undefined : { key: index, view, props: {} }
+}
+const pushedLayers = computed<PushedLayer[]>(() =>
+  stack.value
+    .slice(1)
+    .map((entry, index) => layerFromEntry(entry, index))
+    .filter((layer): layer is PushedLayer => layer !== undefined),
+)
+const hasPushed = computed(() => pushedLayers.value.length > 0)
 
 function onPushedSearch(keyword: string) {
   if (novelTarget.value !== undefined) {
@@ -131,7 +146,7 @@ const { dragX, dragging, settleMs } = usePagerSwipe({
   element: pagerEl,
   count: SHELL_SCREENS.length,
   index: activeIndex,
-  enabled: () => !fanOpen.value && pushedView.value === undefined,
+  enabled: () => !fanOpen.value && !hasPushed.value,
   onCommit: (next) => switchTo(SHELL_SCREENS[next]),
 })
 
@@ -495,8 +510,7 @@ function navigate(screen: MobileScreen, target?: ScreenTarget) {
 
 /// 详情里点标签：填进搜索框后回到搜索根屏，由搜索屏自己发起搜索
 function searchComicTag(keyword: string) {
-  store.pendingSearch = keyword
-  replace('search')
+  push('search', { keyword })
 }
 
 /// 小说详情里点标签：压一层小说屏，由它接住关键词搜小说
@@ -600,12 +614,18 @@ function onFanNavigate(screen: MobileScreen) {
       </div>
 
       <!-- 详情 / 任务 / 历史 / 小说 / 排行榜压在上面：下面的分页器不卸载，返回就是原样 -->
-      <div v-if="pushedView !== undefined" class="pushed">
-        <screen-page
-          :view="pushedView"
-          :view-props="pushedProps"
-          @navigate="navigate"
-          @search="onPushedSearch" />
+      <div v-if="pushedLayers.length > 0" class="pushed-stack">
+        <div
+          v-for="(layer, index) in pushedLayers"
+          :key="layer.key"
+          v-show="index === pushedLayers.length - 1"
+          class="pushed">
+          <screen-page
+            :view="layer.view"
+            :view-props="layer.props"
+            @navigate="navigate"
+            @search="onPushedSearch" />
+        </div>
       </div>
     </main>
 
@@ -902,10 +922,15 @@ function onFanNavigate(screen: MobileScreen) {
 }
 
 /* 详情 / 任务：盖住分页器，返回时下面原样保留 */
-.pushed {
+.pushed-stack {
   position: absolute;
   inset: 0;
   z-index: 2;
+}
+
+.pushed {
+  position: absolute;
+  inset: 0;
   background: #f5f5f6;
 }
 
