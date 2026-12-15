@@ -150,7 +150,7 @@ useOverlayLayer(methodsOpen)
   padding: 2px 4px;
   border: none;
   background: none;
-  font: inherit;
+  font-size: 12px;
   line-height: 1.2;
 }
 
