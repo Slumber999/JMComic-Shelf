@@ -23,7 +23,7 @@ pub(crate) mod zip_export;
 pub use zip_export::*;
 
 pub use crate::gallery::{
-    gallery_add_page, gallery_crop, gallery_import_folder, gallery_import_path,
+    gallery_add_page, gallery_add_page_png, gallery_crop, gallery_import_folder, gallery_import_path,
     gallery_import_zip, gallery_import_zip_path,
     gallery_list,
     gallery_remove,

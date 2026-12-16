@@ -423,6 +423,14 @@ async fn open_reader_by_id_inner(app: AppHandle, comic_id: i64) -> CommandResult
     Ok(reader_comic)
 }
 
+/// 章节每页的切图块数：>1 时前端用 canvas 还原
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(token = token))]
+pub fn reader_page_block_nums(app: AppHandle, token: u32) -> CommandResult<Vec<u32>> {
+    let state = app.state::<ReaderState>();
+    Ok(crate::reader::page_block_nums(&state, token))
+}
 /// 准备在线章节（请求图片地址），返回页数
 #[tauri::command(async)]
 #[specta::specta]

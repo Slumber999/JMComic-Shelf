@@ -549,6 +549,23 @@ async openReaderById(comicId: number) : Promise<Result<ReaderComic, CommandError
 /**
  * 准备在线章节（请求图片地址），返回页数
  */
+async readerPageBlockNums(token: number) : Promise<Result<number[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("reader_page_block_nums", { token }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+
+async galleryAddPagePng(token: number, index: number, comicId: number, comicTitle: string, chapterId: number, chapterTitle: string, pageIndex: number, png: string) : Promise<Result<GalleryItem, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("gallery_add_page_png", { token, index, comicId, comicTitle, chapterId, chapterTitle, pageIndex, png }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async prepareReaderChapter(token: number) : Promise<Result<number, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("prepare_reader_chapter", { token }) };

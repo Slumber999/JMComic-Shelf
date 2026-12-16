@@ -56,7 +56,7 @@ watch(chapterSheetShowing, (showing) => {
 })
 
 const scrollContainer = ref<HTMLElement>()
-const preloaded: HTMLImageElement[] = []
+// const preloaded: HTMLImageElement[] = []
 /// 在线打开 / 章节加载偶发失败（线路抖动）：自动重试一次再报错
 const OPEN_RETRY_DELAY_MS = 400
 const CHAPTER_RETRY_DELAY_MS = 350
@@ -93,7 +93,7 @@ function scheduleSeekSettle(): void {
   seekSettleTimer = window.setTimeout(() => {
     seekSettleTimer = 0
     seekSettled.value = true
-    preloadAround()
+    // preloadAround()
   }, 150)
 }
 /// 当前视口附近（IO 提前 1.8 屏）需要显示禁漫娘动画的页
@@ -138,6 +138,7 @@ const pageUrls = computed<string[]>(() => {
   return Array.from({ length: chapter.pageCount }, (_, index) => pageUrl(chapter.token, index))
 })
 
+/* 旧加载策略已停用，保留代码备查：
 /// 挂载窗口：当前页前后各 6 页（13 页）都挂 src，连翻几页不用现下载
 const PAGE_MOUNT_WINDOW = 6
 /// 系统内存吃紧后收窄的窗口：图片解码是内存大头，宁可翻回已缓存页也别被系统杀掉
@@ -151,7 +152,7 @@ const PAGE_HOT_AHEAD = 2
 const PAGE_PREFETCH_AHEAD = 2
 const PAGE_PREFETCH_BEHIND = 1
 /// 低内存后关掉预取，重新打开阅读器时恢复
-let prefetchEnabled = true
+let // prefetchEnabled = true
 function shouldMountPage(index: number): boolean {
   // 加载过的页常驻：几百页的章节体量可控，来回滑不会再有空白页；
   // 系统报低内存后仍退回窗口模式，避免极端情况下撑爆内存
@@ -168,6 +169,7 @@ function isHotPage(index: number): boolean {
   return index >= pageIndex.value - PAGE_HOT_BEHIND && index <= pageIndex.value + PAGE_HOT_AHEAD
 }
 
+*/
 /// 每页的加载状态：没有记录就是加载中
 const pageStates = ref<Record<number, 'ok' | 'failed'>>({})
 const currentPageState = computed(() => pageStates.value[pageIndex.value])
@@ -255,9 +257,13 @@ function pageHeight(index: number): number {
 }
 
 /// 图片加载后记下真实比例；上方页高度变化时把 scrollTop 补回来，滚动条与画面都不跳
-function onScrollPageLoad(index: number, event: Event) {
+async function onScrollPageLoad(index: number, event: Event) {
   const image = event.currentTarget as HTMLImageElement | null
   if (image !== null && image.naturalWidth > 0) {
+    if (!(await drawScrambledPage(index, image))) {
+      setPageState(index, 'failed')
+      return
+    }
     const ratio = image.naturalHeight / image.naturalWidth
     const key = ratioKey(index)
     const before = pageRatios.get(key) ?? PLACEHOLDER_RATIO
@@ -364,8 +370,8 @@ async function open() {
   readingMode.value = 'scroll'
   
   // 每次打开都从正常窗口起步，低内存压小只影响当次阅读
-  mountWindow.value = PAGE_MOUNT_WINDOW
-  prefetchEnabled = true
+  // mountWindow.value = PAGE_MOUNT_WINDOW
+  // prefetchEnabled = true
   pageStates.value = {}
   pageRetries.value = {}
   pageRatios.clear()
@@ -409,7 +415,7 @@ async function open() {
   await nextTick()
   measureViewport()
   syncGifObserver()
-  preloadAround()
+  // preloadAround()
   scrollToCurrentPage()
   showBar()
   markCurrentChapterRead()
@@ -451,7 +457,7 @@ async function close() {
   gifObserver?.disconnect()
   gifObserver = undefined
   readerComic.value = undefined
-  preloaded.length = 0
+  // preloaded.length = 0
   chapterIndex.value = 0
   pageIndex.value = 0
   pageStates.value = {}
@@ -503,6 +509,7 @@ async function ensureChapterReady(index: number): Promise<boolean> {
     return false
   }
   if (!chapter.online || chapter.pageCount > 0) {
+    await loadBlockNums(chapter.token)
     return true
   }
 
@@ -520,6 +527,7 @@ async function ensureChapterReady(index: number): Promise<boolean> {
   }
 
   chapter.pageCount = pages
+  await loadBlockNums(chapter.token)
   return true
 }
 
@@ -531,7 +539,7 @@ async function retryChapter() {
   await nextTick()
   pageStates.value = {}
   pageRetries.value = {}
-  preloadAround()
+  // preloadAround()
   scrollToCurrentPage()
   markCurrentChapterRead()
 }
@@ -548,7 +556,7 @@ function goToPage(index: number) {
     return
   }
   pageIndex.value = next
-  preloadAround()
+  // preloadAround()
   void nextTick(scrollToCurrentPage)
 }
 
@@ -573,7 +581,7 @@ async function goToChapter(index: number, page = 0) {
   }
 
   saveProgress()
-  preloadAround()
+  // preloadAround()
   await nextTick()
   syncGifObserver()
   scrollToCurrentPage()
@@ -726,17 +734,18 @@ function onScroll() {
   })
 }
 
+/* 旧预取/低内存窗口逻辑已停用，保留代码备查：
 /// 主动预取：翻页模式取相邻 3 页；滚动模式取挂载窗口外的 ±1~2 页。
 /// 引用要留在 preloaded 里，换引用前不回收，否则正在下的图会被中断。
 function preloadAround() {
   // 拖动途中不预取，避免几十页抢带宽
   if (seeking.value && !seekSettled.value) {
-    preloaded.length = 0
+    // preloaded.length = 0
     return
   }
   // 低内存过就不再预取：预取的图也会被解码，省下来的是真内存
   if (!prefetchEnabled) {
-    preloaded.length = 0
+    // preloaded.length = 0
     return
   }
 
@@ -769,7 +778,7 @@ function preloadAround() {
     image.src = pageUrl(chapter.token, index)
     images.push(image)
   }
-  preloaded.length = 0
+  // preloaded.length = 0
   preloaded.push(...images)
 }
 
@@ -777,12 +786,13 @@ function preloadAround() {
 /// 让已解码但离视口远的图立刻被释放；不退回一张一张加载，只是把窗口从 ±6 压到 ±2
 function onLowMemory(): void {
   prefetchEnabled = false
-  preloaded.length = 0
+  // preloaded.length = 0
   if (mountWindow.value > PAGE_MOUNT_WINDOW_LOW) {
     mountWindow.value = PAGE_MOUNT_WINDOW_LOW
   }
 }
 
+*/
 function setPageState(index: number, state: 'ok' | 'failed') {
   pageStates.value[index] = state
 }
@@ -795,6 +805,17 @@ function setPageStateByUrl(url: string, state: 'ok' | 'failed') {
   }
 }
 
+async function onPagedImageLoad(event: Event) {
+  const image = event.currentTarget as HTMLImageElement | null
+  if (image !== null) {
+    if (!(await drawScrambledPage(pageIndex.value, image))) {
+      setPageStateByUrl(pageUrls.value[pageIndex.value] ?? '', 'failed')
+      return
+    }
+  }
+  setPageStateByUrl(pageUrls.value[pageIndex.value] ?? '', 'ok')
+}
+
 function setMode(mode: ReadingMode) {
   if (readingMode.value === mode) {
     return
@@ -802,7 +823,7 @@ function setMode(mode: ReadingMode) {
   readingMode.value = mode
   
   // 换模式后预取窗口也跟着换（翻页模式预取相邻 3 页）
-  preloadAround()
+  // preloadAround()
   void nextTick(() => {
     scrollToCurrentPage()
     syncGifObserver()
@@ -874,7 +895,7 @@ function onSeek(ratio: number) {
     goToPage(page)
   }
   // 松手后恢复邻页预取（拖动期间被跳过）
-  preloadAround()
+  // preloadAround()
   showBar()
 }
 
@@ -1313,6 +1334,105 @@ function startLongPress(x: number, y: number) {
   }, LONG_PRESS_MS)
 }
 
+// ---------- 切图还原（官方 H5 canvas 方案） ----------
+const blockNums = ref<number[]>([])
+
+async function loadBlockNums(token: number) {
+  const result = await commands.readerPageBlockNums(token)
+  if (result.status === 'ok') blockNums.value = result.data
+}
+
+function blockNumAt(index: number): number {
+  return blockNums.value[index] ?? 0
+}
+
+function findPageCanvas(index: number): HTMLCanvasElement | undefined {
+  if (readingMode.value === 'paged') {
+    return document.querySelector<HTMLCanvasElement>('.paged-canvas') ?? undefined
+  }
+  const page = scrollContainer.value?.querySelector<HTMLElement>(`[data-page-index="${index}"]`)
+  return page?.querySelector<HTMLCanvasElement>('.scroll-canvas') ?? undefined
+}
+
+/// 与官方 utils/Function.ts 的 scramble_image 相同：按块数把原图重新画到 canvas。
+/// 用 fetch 重新取原图再 createImageBitmap，避免把 custom protocol 图片直接画进 canvas 导致 toBlob 被安全策略拒绝。
+async function drawScrambledPage(index: number, image: HTMLImageElement): Promise<boolean> {
+  const num = blockNumAt(index)
+  if (num <= 1) return true
+  const canvas = findPageCanvas(index)
+  if (canvas === undefined) return false
+  let bitmap: ImageBitmap | undefined
+  try {
+    const response = await fetch(image.currentSrc || image.src)
+    if (!response.ok) return false
+    const blob = await response.blob()
+    bitmap = await createImageBitmap(blob)
+  } catch (error) {
+    console.error(error)
+    return false
+  }
+  const width = bitmap.width
+  const height = bitmap.height
+  if (width === 0 || height === 0) {
+    bitmap.close()
+    return false
+  }
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (context === null) {
+    bitmap.close()
+    return false
+  }
+  const remainder = height % num
+  const baseHeight = Math.floor(height / num)
+  for (let i = 0; i < num; i += 1) {
+    let copyHeight = baseHeight
+    let py = baseHeight * i
+    const y = height - baseHeight * (i + 1) - remainder
+    if (i === 0) {
+      copyHeight += remainder
+    } else {
+      py += remainder
+    }
+    context.drawImage(bitmap, 0, y, width, copyHeight, 0, py, width, copyHeight)
+  }
+  bitmap.close()
+  return true
+}
+
+async function redrawScrambledPages() {
+  if (readingMode.value === 'paged') {
+    const image = pagedImage.value
+    if (image !== undefined && image !== null && image.naturalWidth > 0) {
+      await drawScrambledPage(pageIndex.value, image)
+    }
+    return
+  }
+  const pages = scrollContainer.value?.querySelectorAll<HTMLElement>('.scroll-page')
+  if (pages === undefined) return
+  await Promise.all(
+    Array.from(pages).map(async (page) => {
+      const index = Number(page.dataset.pageIndex)
+      const image = page.querySelector<HTMLImageElement>('img.scroll-image')
+      if (image !== undefined && image !== null && image.naturalWidth > 0) {
+        await drawScrambledPage(index, image)
+      }
+    }),
+  )
+}
+
+watch(blockNums, async () => {
+  await nextTick()
+  await redrawScrambledPages()
+})
+async function canvasPngBase64(index: number): Promise<string | undefined> {
+  const canvas = findPageCanvas(index)
+  if (canvas === undefined) return undefined
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+  if (blob === null) return undefined
+  return await readAsBase64(blob)
+}
 function readAsBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -1334,15 +1454,33 @@ async function collectCurrentPage() {
     return
   }
   try {
-    const result = await commands.galleryAddPage(
-      chapter.token,
-      index,
-      comicId.value,
-      comicTitle.value,
-      chapter.chapterId,
-      chapter.title,
-      index,
-    )
+    const result =
+      blockNumAt(index) > 1
+        ? await (async () => {
+            const png = await canvasPngBase64(index)
+            if (png === undefined) {
+              return { status: 'error' as const, error: { err_title: '收藏到画廊失败', message: 'canvas 还原图不存在', code: 'unknown' } }
+            }
+            return await commands.galleryAddPagePng(
+              chapter.token,
+              index,
+              comicId.value,
+              comicTitle.value,
+              chapter.chapterId,
+              chapter.title,
+              index,
+              png,
+            )
+          })()
+        : await commands.galleryAddPage(
+            chapter.token,
+            index,
+            comicId.value,
+            comicTitle.value,
+            chapter.chapterId,
+            chapter.title,
+            index,
+          )
     if (result.status === 'error') {
       showError(result.error)
       return
@@ -1369,11 +1507,25 @@ async function savePageToGallery() {
     return
   }
   try {
-    const response = await fetch(pageSrc(index, url))
-    const blob = await response.blob()
-    const base64 = await readAsBase64(blob)
-    const mime = blob.type === '' ? 'image/jpeg' : blob.type
-    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
+    let base64: string
+    let mime: string
+    let ext: string
+    if (blockNumAt(index) > 1) {
+      const png = await canvasPngBase64(index)
+      if (png === undefined) {
+        message.error(t('mobile.saveFailed'))
+        return
+      }
+      base64 = png
+      mime = 'image/png'
+      ext = 'png'
+    } else {
+      const response = await fetch(pageSrc(index, url))
+      const blob = await response.blob()
+      base64 = await readAsBase64(blob)
+      mime = blob.type === '' ? 'image/jpeg' : blob.type
+      ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
+    }
     const title = (currentChapter.value?.title ?? comicTitle.value ?? 'page').replace(/[\\/:*?"<>|]/g, '_')
     const name = title + '_' + (index + 1) + '.' + ext
     const result = bridge.saveImage(base64, mime, name)
@@ -1492,7 +1644,7 @@ watch(pageIndex, () => {
   if (closed || loadingChapter.value) {
     return
   }
-  preloadAround()
+  // preloadAround()
 })
 
 watch(
@@ -1519,7 +1671,7 @@ onMounted(() => {
     __jmVolumeKey?: (direction: number) => void
     JMGallery?: { setReaderActive?: (active: boolean) => void }
   }
-  host.__jmOnLowMemory = onLowMemory
+  // host.__jmOnLowMemory = onLowMemory
   host.__jmVolumeKey = onVolumeKey
 })
 
@@ -1591,13 +1743,18 @@ onBeforeUnmount(() => {
           :key="pageUrls[pageIndex]"
           :src="pageSrc(pageIndex, pageUrls[pageIndex] ?? '')"
           class="paged-image"
-          :style="zoomStyle"
+          :style="blockNumAt(pageIndex) > 1 ? { ...zoomStyle, position: 'absolute', opacity: 0 } : zoomStyle"
           alt=""
           :draggable="false"
           fetchpriority="high"
+          loading="lazy"
           decoding="async"
-          @load="setPageStateByUrl(pageUrls[pageIndex] ?? '', 'ok')"
+          @load="onPagedImageLoad"
           @error="onPageError(pageIndex)" />
+        <canvas
+          v-if="blockNumAt(pageIndex) > 1"
+          class="paged-image paged-canvas"
+          :style="zoomStyle" />
         <div v-if="currentPageState !== 'ok'" class="page-placeholder">
           <div v-if="showGif(pageIndex) && currentPageState !== 'failed'" class="page-gif" :style="gifStyle" />
           <span v-if="currentPageState === 'failed'" class="page-fail">{{ t('reader.imageFailed') }}</span>
@@ -1615,19 +1772,22 @@ onBeforeUnmount(() => {
           :data-page-index="index"
           class="scroll-page"
           :style="{ height: pageHeight(index) + 'px' }">
-          <!-- 挂载窗口内才挂 src：近处 7 页 eager（连翻不等待），窗口其余页 lazy -->
+          <!-- 旧挂载窗口 v-if="shouldMountPage(index)" 已停用，改为原生 lazy -->
           <img
-            v-if="shouldMountPage(index)"
             :src="pageSrc(index, url)"
             class="scroll-image"
             alt=""
+            :style="{ opacity: blockNumAt(index) > 1 ? 0 : 1 }"
             :fetchpriority="index === pageIndex ? 'high' : 'low'"
             :draggable="false"
-            :loading="pageStates[index] === 'ok' || isHotPage(index) ? 'eager' : 'lazy'"
+            loading="lazy"
             decoding="async"
             @load="onScrollPageLoad(index, $event)"
             @error="onPageError(index)" />
-          <div v-if="pageStates[index] !== 'ok' || !shouldMountPage(index)" class="page-placeholder">
+          <canvas
+            v-if="blockNumAt(index) > 1"
+            class="scroll-image scroll-canvas" />
+          <div v-if="pageStates[index] !== 'ok'" class="page-placeholder">
             <div v-if="showGif(index) && pageStates[index] !== 'failed'" class="page-gif" :style="gifStyle" />
             <span v-if="pageStates[index] === 'failed'" class="page-fail">{{ t('reader.imageFailed') }}</span>
             <span class="page-no">{{ index + 1 }}</span>

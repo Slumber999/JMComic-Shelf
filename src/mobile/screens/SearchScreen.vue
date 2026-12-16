@@ -316,6 +316,7 @@ const monthSelected = ref(0)
 const rankingCategory = ref(LATEST_CATEGORY_SLUG)
 const rankingOrder = ref(DEFAULT_RANKING_ORDER)
 const history = ref<string[]>([])
+loadHistory()
 /// 焦点在搜索框（或历史面板）里时，历史面板展开在搜索框正下方
 const historyOpen = ref(false)
 const searchBox = ref<HTMLElement>()
@@ -773,6 +774,7 @@ function selectTag(tag: string) {
   activeTag.value = tag
   activeQuery.value = tag
   keyword.value = tag
+  pushHistory(tag)
   selectedTags.value = [tag]
   void load(1)
   scrollToTop()
@@ -935,17 +937,21 @@ const statusEmpty = computed(
 
 // ---------- 搜索历史 ----------
 
-function loadHistory() {
+function readStoredHistory(): string[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY)
     const parsed: unknown = raw === null ? [] : JSON.parse(raw)
-    history.value = Array.isArray(parsed)
+    return Array.isArray(parsed)
       ? parsed.filter((item): item is string => typeof item === 'string').slice(0, MAX_HISTORY)
       : []
   } catch {
     // localStorage 不可用（隐私模式）时按没有历史处理
-    history.value = []
+    return []
   }
+}
+
+function loadHistory() {
+  history.value = readStoredHistory()
 }
 
 function saveHistory() {
@@ -961,7 +967,9 @@ function pushHistory(value: string) {
   if (trimmed === '') {
     return
   }
-  history.value = [trimmed, ...history.value.filter((item) => item !== trimmed)].slice(0, MAX_HISTORY)
+  // 读最新存储再合并：隐藏的旧搜索页不能拿过期内存数组把其它页写入的历史盖掉
+  const latest = readStoredHistory()
+  history.value = [trimmed, ...latest.filter((item) => item !== trimmed)].slice(0, MAX_HISTORY)
   saveHistory()
 }
 
@@ -971,7 +979,7 @@ function clearHistory() {
 }
 
 function removeHistory(value: string) {
-  history.value = history.value.filter((item) => item !== value)
+  history.value = readStoredHistory().filter((item) => item !== value)
   saveHistory()
 }
 

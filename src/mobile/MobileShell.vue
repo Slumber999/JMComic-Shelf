@@ -159,7 +159,9 @@ const trackStyle = computed(() => ({
 watch(
   current,
   (screen) => {
-    if (!isShellScreen(screen)) {
+    // 只有栈底根屏才驱动五屏分页器；压入的搜索页也会叫 search，
+    // 不能让它把底下的根屏滚到搜索页
+    if (stack.value.length !== 1 || !isShellScreen(screen)) {
       return
     }
     activeIndex.value = SHELL_SCREENS.indexOf(screen)
@@ -510,6 +512,17 @@ function navigate(screen: MobileScreen, target?: ScreenTarget) {
 
 /// 详情里点标签：填进搜索框后回到搜索根屏，由搜索屏自己发起搜索
 function searchComicTag(keyword: string) {
+  // 搜索是单任务：已有搜索层就退回去并替换关键词，不再叠第二层搜索
+  const searchIndex = stack.value.findIndex((entry) => entry.screen === 'search')
+  if (searchIndex > 0) {
+    stack.value = [...stack.value.slice(0, searchIndex), { screen: 'search', target: { keyword } }]
+    return
+  }
+  if (searchIndex === 0) {
+    store.pendingSearch = keyword
+    stack.value = stack.value.slice(0, 1)
+    return
+  }
   push('search', { keyword })
 }
 

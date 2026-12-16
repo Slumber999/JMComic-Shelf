@@ -212,25 +212,10 @@ async fn fetch_remote_page(
     let jm_client = app.get_jm_client();
     let (img_data, src_format) = jm_client.get_img_data_and_format(url).await?;
 
-    // 没切图的页直接交给 WebView 原生解码：webp/gif 都支持，省掉解码 + 逐像素拼接 + 重编码
-    if block_num == 0 {
-        return Ok((img_data, content_type_of_format(src_format)));
-    }
-
-    // 转码是 CPU 密集操作，放到 blocking 线程池，避免多页并发时把协议线程串行卡死
-    let encoded = tauri::async_runtime::spawn_blocking(move || {
-        decode_and_encode_img(&img_data, src_format, block_num, download_format)
-    })
-    .await
-    .map_err(|err| eyre!("图片转码任务异常: {err}"))??;
-
-    let content_type = if src_format == image::ImageFormat::Gif {
-        "image/gif"
-    } else {
-        content_type_of(download_format.extension())
-    };
-
-    Ok((Bytes::from(encoded), content_type))
+    // 切图还原交给前端 canvas（和官方 H5 一致），这里始终返回原始图片字节；
+    // 不再重新编码成 JPEG，避免额外的有损压缩
+    let _ = (block_num, download_format);
+    Ok((img_data, content_type_of_format(src_format)))
 }
 
 /// 自然排序：让 第2话 < 第10话、0009.jpg < 0010.jpg
@@ -607,6 +592,15 @@ fn has_chapter_cbz(export_dir: Option<&Path>, key: &str) -> bool {
     export_dir.is_some_and(|dir| dir.join("cbz").join(format!("{key}.cbz")).is_file())
 }
 /// 准备在线章节：请求图片地址和混淆参数，返回页数
+/// 当前章节每页是否需要前端 canvas 还原（0/1 表示不用还原）
+pub fn page_block_nums(catalog: &ReaderState, token: u32) -> Vec<u32> {
+    let registry = catalog.chapters.read();
+    match registry.get(&token) {
+        Some(ChapterSource::Remote { prepared: Some(pages), .. }) => pages.block_nums.clone(),
+        Some(source) => vec![0; source.page_count()],
+        None => Vec::new(),
+    }
+}
 /// - 本地章节直接返回已有页数
 /// - 必须是 async：调用方是 async 命令，已经在 tokio runtime 上，不能再用 block_on
 pub async fn prepare_chapter(

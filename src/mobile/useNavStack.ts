@@ -130,6 +130,21 @@ export function useNavStack(root: MobileScreen = 'search') {
 
   function push(screen: MobileScreen, target?: ScreenTarget) {
     clearExitHint()
+    // 同一本漫画已在栈里：直接退到原来那层，不重复压栈
+    if (screen === 'detail' && target !== undefined && !isNovelTarget(target) && !isSearchTarget(target)) {
+      const index = stack.value.findIndex(
+        (entry) =>
+          entry.screen === 'detail' &&
+          entry.target !== undefined &&
+          !isNovelTarget(entry.target) &&
+          !isSearchTarget(entry.target) &&
+          entry.target.comicId === target.comicId,
+      )
+      if (index >= 0) {
+        stack.value = stack.value.slice(0, index + 1)
+        return
+      }
+    }
     stack.value = [...stack.value, { screen, target }]
   }
 

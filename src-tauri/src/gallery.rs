@@ -239,6 +239,47 @@ pub fn gallery_remove(app: AppHandle, id: String) -> CommandResult<()> {
 }
 
 
+/// 前端 canvas 还原后的 PNG 直接入画廊
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all, fields(token = token, index = index))]
+pub async fn gallery_add_page_png(
+    app: AppHandle,
+    token: u32,
+    index: usize,
+    comic_id: i64,
+    comic_title: String,
+    chapter_id: i64,
+    chapter_title: String,
+    page_index: i64,
+    png: String,
+) -> CommandResult<GalleryItem> {
+    let _ = (token, index);
+    let bytes = general_purpose::STANDARD
+        .decode(png)
+        .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 数据无效：{err}")))?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 解码失败：{err}")))?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err(CommandError::from("收藏到画廊失败", eyre!("PNG 尺寸异常")));
+    }
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        add_image(
+            &app_for_task,
+            Bytes::from(bytes),
+            "image/png",
+            comic_id,
+            comic_title,
+            chapter_id,
+            chapter_title,
+            page_index,
+        )
+    })
+    .await
+    .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("写入任务异常: {err}")))?
+    .map_err(|err| CommandError::from("收藏到画廊失败", err))
+}
 /// 画廊占用：整个 gallery 目录字节数，页数只数 images 下的原图
 pub fn stats(app: &AppHandle) -> eyre::Result<(u64, u32)> {
     let dir = gallery_dir(app)?;
