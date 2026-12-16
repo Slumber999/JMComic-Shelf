@@ -15,7 +15,6 @@ const MAX_PULL = 96
 export const PULL_REFRESH_OFFSET = 48
 /// 回弹 / 收起时长，与 PullRefreshBar 的 transition 对齐
 export const PULL_SETTLE_MS = 180
-/// 起手判定：竖向至少 8px、且大于横向 1.5 倍才算下拉；横向一旦占先，本次触摸锁死不再刷新
 const DIRECTION_SLOP = 8
 const VERTICAL_RATIO = 1.5
 
@@ -176,7 +175,6 @@ export function usePullRefresh(refresh: () => void | Promise<void>) {
   }
 
   watch(() => host?.value, (el) => attach(el), { immediate: true })
-  // 缓存屏被 keep-alive 移出时解绑，否则几个屏会同时响应同一次下拉
   onDeactivated(() => {
     detach()
     reset()

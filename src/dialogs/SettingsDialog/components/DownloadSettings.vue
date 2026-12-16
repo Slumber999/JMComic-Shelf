@@ -14,7 +14,6 @@ const { t } = useI18n()
 
 const message = useMessage()
 
-/// 下载目录只能在这里改（进度抽屉、本地库存页都改成只读展示了）
 async function selectDownloadDir() {
   if (store.config === undefined) {
     return

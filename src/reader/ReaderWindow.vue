@@ -11,7 +11,6 @@ import { clearPendingNovelTarget, readPendingNovelTarget } from './novelTarget.t
 /// 主窗口指定的阅读目标
 const target = ref<{ comic?: Comic; comicId?: number }>()
 /// 小说阅读目标：和漫画共用这个窗口，同一时间只显示一个。
-/// 后端只会推漫画目标，小说的目标由主窗口写进 localStorage，这里自己取。
 const novelTarget = ref<NovelReaderTarget>()
 const showing = ref<boolean>(true)
 
@@ -57,7 +56,6 @@ function applyTarget(next: { comic: Comic | null; comicId: number | null }) {
     return
   }
 
-  // 换成漫画时清掉待读的小说，否则下次空目标又会把它翻出来
   clearPendingNovelTarget()
   novelTarget.value = undefined
   target.value = { comic, comicId }

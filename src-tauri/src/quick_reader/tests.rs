@@ -227,7 +227,6 @@
         assert!(!html.contains("0001.jpg\""), "不应残留相对路径");
     }
 
-    /// 同名文件要加后缀，避免互相覆盖
     #[test]
     fn unique_file_path_should_add_suffix() {
         let root = temp_dir("file");

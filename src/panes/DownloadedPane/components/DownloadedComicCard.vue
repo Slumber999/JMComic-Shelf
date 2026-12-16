@@ -169,7 +169,6 @@ function onCoverClick(event: MouseEvent) {
           <PhFolderOpen :size="20" />
         </IconButton>
 
-        <!-- 删除整本：和「打开目录」同一组，避免放在阅读按钮旁边误点 -->
         <IconButton
           :title="t('downloaded.delete')"
           :disabled="deleting"

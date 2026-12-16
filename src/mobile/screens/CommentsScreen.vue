@@ -30,7 +30,6 @@ const CACHE_KEY = 'comments'
 /// 每轮「加载更多」至少补足这么多条可见评论：后端一页约 30 条，屏蔽词多时一页只剩两三条，
 /// 所以和桌面端一样连续翻页，过滤后凑够一批再一起显示（桌面端一批 40 条，手机屏幕小取 15 条）
 const BATCH_VISIBLE = 15
-/// 一轮最多连续拉 5 个后端页（约 150 条）：关键词太狠时不会无限请求
 const MAX_SCAN_PAGES = 5
 
 const { t } = useI18n()
@@ -198,7 +197,6 @@ async function refresh() {
   scanNotice.value = undefined
   scrollToTop()
   if (loading.value) {
-    // 正在补页：这一轮结束后再重建，旧响应不会写回刚清空的列表
     rebuildPending.value = true
     return
   }

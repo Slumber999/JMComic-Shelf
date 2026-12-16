@@ -60,7 +60,6 @@ const historyLimitOptions = computed(() =>
   })),
 )
 
-/// 切到本地历史前说明：本地历史不会跨端同步
 function onLocalHistoryLimitChange(value: number) {
   setLocalHistoryLimit(value)
 }
@@ -79,7 +78,6 @@ function onHistorySourceChange(value: HistorySource) {
   })
 }
 
-/// 手机端设置一页四段：账号 → 界面 → 空间 → 关于，不再做横向分组
 const REPO_URL = 'https://github.com/Slumber999/JMComic-Shelf'
 const version = ref('')
 
@@ -93,7 +91,6 @@ const dataExpanded = ref(false)
 const dataLoading = ref(false)
 const galleryImporting = ref(false)
 const loading = ref(true)
-/// 正在清理哪一项（用来显示 loading，同时避免重复点击）
 const cleaning = ref<string>()
 
 const rebuildingIndex = ref(false)
@@ -711,7 +708,6 @@ async function copyRepoUrl() {
   background: #f5f5f6;
 }
 
-/* 段与段之间靠留白 + 各自的白底卡片区分，不再用 tabs */
 .block {
   padding: 14px;
   border-radius: 14px;
@@ -986,7 +982,6 @@ async function copyRepoUrl() {
   line-height: 1.5;
 }
 
-/* 窄屏下单选组排不进一行：允许换行，避免整页横向滚动 */
 .block :deep(.n-radio-group) {
   display: flex;
   flex-wrap: wrap;

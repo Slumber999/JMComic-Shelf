@@ -39,7 +39,6 @@ pub struct DownloadTaskRecord {
     pub state: DownloadTaskState,
     pub downloaded_img_count: u32,
     pub total_img_count: u32,
-    /// 漫画下载目录：恢复时从这里读 元数据.json 重建 Comic
     pub comic_download_dir: PathBuf,
     pub updated_at: u64,
 }
@@ -82,7 +81,6 @@ impl DownloadManager {
     }
 
     /// 批量创建下载任务：逐话走单个创建那一套逻辑，失败只记日志（批量版不向上返回 Result）
-    /// - 写盘放在循环外，避免一话写一次
     #[instrument(
         level = "error",
         skip_all,

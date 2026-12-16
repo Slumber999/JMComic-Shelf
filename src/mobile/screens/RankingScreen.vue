@@ -227,7 +227,6 @@ function openComic(comicId: number, name: string) {
   emit('navigate', 'detail', { comicId, title: name })
 }
 
-/// 位置记忆的上下文：页签 / 榜单顺序 / 分类变了，旧页码就不再适用
 function memoryContext(): string {
   return JSON.stringify({
     view: view.value,

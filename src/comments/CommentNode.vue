@@ -5,7 +5,6 @@ import { userNameOf } from './useComments.ts'
 import { useI18n } from '../i18n.ts'
 
 /// 一条评论 + 它的回复（递归渲染）：官方 /forum 把回复放在 replys 里，层级由数据决定
-/// 抽屉里最多缩进 5 级，避免异常数据把缩进撑破
 const props = defineProps<{ comment: Comment; depth?: number }>()
 const emit = defineEmits<{ select: [comment: Comment] }>()
 

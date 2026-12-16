@@ -49,7 +49,6 @@ pub async fn get_favorite_folders(app: AppHandle) -> CommandResult<Vec<FavoriteF
         .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
 
-    // 收藏夹列表里就有账号 uid，顺手记给索引用，省掉一次请求
     favorites_index::remember_account_uid(&favorites.folder_list);
     if let Err(err) = favorites_index::prune_folders(&app, &favorites.folder_list).await {
         tracing::warn!(message = %err, "清理失效收藏夹索引失败");

@@ -15,7 +15,6 @@ const { t } = useI18n()
 const downloadSpeed = ref<string>('')
 
 let unListenDownloadEvent: (() => void) | undefined
-/// 导出进度的事件监听：提到这里统一注册，「未完成 / 已完成」两个页签共用
 let stopExportProgressListeners: (() => void) | undefined
 onMounted(async () => {
   stopExportProgressListeners = startExportProgressListeners()
@@ -83,7 +82,6 @@ onMounted(async () => {
     .then((unListenFn) => {
       unListenDownloadEvent = unListenFn
     })
-  // 启动时恢复的任务对应的下载事件前端收不到，这里主动拉一次
   await commands.syncDownloadTasks()
 })
 
@@ -139,7 +137,6 @@ async function showDownloadDirInFileManager() {
     <div class="flex gap-1 box-border px-2 pt-2.5">
       <n-input-group class="">
         <n-input-group-label size="small">{{ t('settings.download.dir') }}</n-input-group-label>
-        <!-- 只读展示：改目录请去设置页 -->
         <n-input :value="store.config.downloadDir" size="small" readonly />
         <n-button class="w-10" size="small" @click="showDownloadDirInFileManager">
           <template #icon>

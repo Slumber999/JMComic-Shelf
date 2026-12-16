@@ -55,7 +55,6 @@ document.addEventListener(
 /// 移动外壳也要有一层 naive-ui 提供器：设置面板、登录弹窗与错误通知都依赖它们
 const naiveLocale = computed(() => ({ 'zh-CN': zhCN, 'zh-TW': zhTW })[locale.value])
 
-/// 与桌面共用同一套主色，避免设置面板在手机上变色
 const themeOverrides: GlobalThemeOverrides = {
   common: {
     primaryColor: '#FF7A00',

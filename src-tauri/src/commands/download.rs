@@ -357,7 +357,6 @@ pub async fn update_downloaded_comics(app: AppHandle) -> CommandResult<()> {
 
 /// 读取本地库存
 /// - `source` 由前端显式传入，而不是从后端配置里读：切换「下载目录/导出目录」时，
-///   前端会同时发起 `save_config` 和这个命令，如果在这里读配置就会和写配置竞争，
 ///   经常读到旧的来源，表现为「点了没切换，再点一次才行」
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command(async)]
@@ -429,7 +428,6 @@ pub fn get_exported_comics(app: AppHandle) -> Vec<Comic> {
 
 
 /// 根据导出目录里**真实存在**的 pdf / cbz 文件，重算每个章节的导出状态
-/// - 元数据里的标记可能是旧的（导出之后又把文件删了，标记不会自己消失）
 /// - reset=true：以文件为准（本地下载的漫画能拿到章节下载目录名，匹配可靠）
 /// - reset=false：只用文件**补上**标记、不清除（导出目录里的漫画拿不到下载目录名，
 ///   文件名可能对不上，清掉会误伤）
@@ -483,7 +481,6 @@ pub(crate) fn mark_exported_chapters(comic: &mut Comic, comic_export_dir: &Path,
 #[instrument(level = "error", skip_all)]
 pub fn get_downloaded_comics(app: AppHandle) -> Vec<Comic> {
     // 元数据文件列表（路径 + 修改时间，已按修改时间倒序）直接从 local_index 的快照里取，
-    // 省掉一次全量 WalkDir
     let metadata_path_with_modify_time = local_index::download_metadata_files(&app);
 
     let mut downloaded_comics = Vec::new();

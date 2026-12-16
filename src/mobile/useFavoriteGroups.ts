@@ -1,7 +1,6 @@
 import { ref } from 'vue'
 
 /// 收藏分组：纯本地 localStorage，只引用 comicId，不参与收藏夹本身的排序与分页
-/// 组内漫画的标题/作者快照：分组视图不再为了拿名字去拉整个收藏夹
 export interface FavoriteGroupMeta {
   name: string
   author: string

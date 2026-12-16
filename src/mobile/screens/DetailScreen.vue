@@ -170,7 +170,6 @@ async function load() {
   }
 }
 
-/// 直接把起始章节交给阅读器；进度由阅读器自己写，不再先存进度再靠恢复
 /// 和桌面详情页共用同一套本地优先判断：下载过 / 导出过 cbz 就先本地读
 async function readChapter(index: number) {
   const data = comic.value
@@ -318,7 +317,6 @@ function openDownloadFormatSheet() {
   downloadSheetShowing.value = true
 }
 
-/// 选定格式后才真正建任务：download_comic 不接受格式，后端只读 config.download_format，先写配置再下载
 async function downloadWithFormat(value: string) {
   const data = comic.value
   if (data === undefined || downloading.value || !isDownloadFormat(value)) {
@@ -356,7 +354,6 @@ async function downloadWithFormat(value: string) {
   }
 }
 
-/// 导出：先选格式（PDF / cbz），确认后直接开始，不跳页
 async function exportAs() {
   const data = comic.value
   const ids = pickedChapterIds.value
@@ -608,7 +605,6 @@ async function changePage(next: number) {
   min-width: 0;
 }
 
-/* 标题完整显示（可多行），不再单行 / 三行截断 */
 .hero-meta h2 {
   margin: 0;
   font-size: 17px;
@@ -868,7 +864,6 @@ async function changePage(next: number) {
   background: #ff7a00;
 }
 
-/* 已读：序号和勾用禁漫橙，标题也跟着变橙但不再加粗，避免整列太扎眼 */
 .chapter-read {
   flex: 0 0 auto;
   color: theme('colors.jm.orange');

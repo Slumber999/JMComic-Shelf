@@ -153,7 +153,6 @@ watch(groupViewOpen, (open) => {
   exit()
 })
 
-// 选择模式下按返回键只退出选择模式（外壳按当前屏来问，别的屏不会顶掉这块登记）
 onMounted(() => registerSelection('favorite', { active: () => selecting.value, exit }))
 onBeforeUnmount(() => registerSelection('favorite'))
 
@@ -253,7 +252,6 @@ const tagFetchCancelled = ref(false)
 const tagCheckFailed = ref(0)
 /// 本会话里已经确认过核对代价的收藏夹：再点标签不重复弹提示
 const tagCheckConfirmed = new Set<number>()
-/// 本会话里已经明确取消过建立索引的收藏夹：点搜索框不再反复弹
 const indexPromptDismissed = new Set<number>()
 /// 下拉刷新自动更新索引的轻量进度：total 是这次要补标签的新收藏数，0 表示还在扫索引
 const indexRefreshing = ref(false)
@@ -281,7 +279,6 @@ const {
 
 const tagFilterActive = computed(() => selectedTags.value.length > 0)
 const searchActive = computed(() => activeKeyword.value.trim() !== '')
-/// 搜索或标签任一非空就算在筛选：显示索引结果，不再显示服务端那一页
 const filterActive = computed(() => searchActive.value || tagFilterActive.value)
 const tagIndexComics = computed(() => tagIndex.value?.comics ?? [])
 const tagUnknownCount = computed(() => Math.max(0, tagTotal.value - tagCached.value))
@@ -473,7 +470,6 @@ async function load(nextPage: number) {
     if (firstPage === undefined) {
       return
     }
-    // 越界页码会被服务端当成最后一页返回，按 id 去重，避免同一本重复出现
     const seen = new Set<number>()
     comics.value = pages
       .flatMap((data) => data.list)
@@ -574,7 +570,6 @@ async function applySearch() {
     }
   }
   activeKeyword.value = query
-  // 搜索态清掉标签筛选，避免两套条件叠在一起看不出原因
   selectedTags.value = []
   page.value = 1
   scrollToTop()
@@ -633,7 +628,6 @@ async function refreshTagData() {
 }
 
 /// 下拉刷新时自动增量更新索引：只对「索引已建过 + 标签已建立」的收藏夹生效，
-/// 没建过索引的保持原来的首次建索引提示流程，不在这里自动建
 async function autoRefreshIndex() {
   if (indexRefreshing.value || store.userProfile === undefined) {
     return
@@ -645,7 +639,6 @@ async function autoRefreshIndex() {
   }
   tagIndex.value = index
   await loadFavoriteTags()
-  // 标签还没建立过（一本都没核对）：不自动补，避免一次请求太多本
   if (tagCached.value === 0) {
     return
   }
@@ -886,7 +879,6 @@ function onCardLongPress(comic: { id: number }) {
 
 /// 打开分组：取一次收藏夹全量数据，只显示组内的那几本；列表本身的顺序不动
 async function openGroup(groupId: string) {
-  // 多选 / 批量操作进行中不切视图，避免把选中项丢掉
   if (busy.value || selecting.value) {
     return
   }
@@ -1015,7 +1007,6 @@ function createGroupFromSelection() {
 
 /// 没有分组时「添加到分组」只提示一句，不弹空列表
 function showNoGroupHint() {
-  // 没有分组时直接进「创建分组」，省掉一句说明
   createGroupFromSelection()
 }
 
@@ -1138,7 +1129,6 @@ function removeSelectedFromGroup() {
   message.success(t('favorite.groups.removeDone', { count }))
 }
 
-/// 全选/反选的范围：分组视图是组内，标签筛选时是命中集，否则是整个收藏夹（和桌面「全选」一致）
 async function loadSelectionScope(): Promise<number[] | undefined> {
   if (groupViewOpen.value) {
     return groupComics.value.map((comic) => comic.id)
@@ -1733,7 +1723,6 @@ watch(
       return
     }
 
-    // 同一收藏夹就取回原来那一页，否则从第一页开始
     const restorePage =
       saved !== undefined && savedState?.folderId === folderId.value ? saved.page : 1
     await load(restorePage)

@@ -35,7 +35,6 @@ const THUMB_MAX_WIDTH: u32 = 720;
 // 目录名带版本：封面来源规则变了就换名字，旧缩略图整体作废一次
 const THUMB_CACHE_DIR: &str = "cover-cache-v2";
 const THUMB_DISK_BUDGET: u64 = 200 * 1024 * 1024;
-/// 小图并发放宽：一屏二十多张，避免排队
 const THUMB_FETCH_CONCURRENCY: usize = 16;
 static THUMB_FETCH_SEM: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(THUMB_FETCH_CONCURRENCY));
@@ -49,7 +48,6 @@ const CBZ_COVER_MAX_BYTES: u64 = 8 * 1024 * 1024;
 static COVER_CACHE: LazyLock<Mutex<CoverCache>> = LazyLock::new(|| Mutex::new(CoverCache::default()));
 
 /// 同时只允许这么多张封面在下载：一页列表可能有几十上百张，
-/// 不限并发容易被 CDN 限速（前端也做了 loading="lazy"，正常不会打到上限）
 const COVER_FETCH_CONCURRENCY: usize = 8;
 static COVER_FETCH_SEM: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(COVER_FETCH_CONCURRENCY));
@@ -118,7 +116,6 @@ pub fn handle_cover_request(
     path: &str,
     query: Option<&str>,
 ) -> Option<tauri::http::Response<Vec<u8>>> {
-    // 临时测量：前端把每张封面的 Resource Timing 回传到这里，落盘供 adb pull
     if path == "/cover-measure" {
         if let Some(data) = query.and_then(|query| query.strip_prefix("d=")) {
             measure(format!("js {}", percent_decode(data)));
@@ -366,8 +363,6 @@ fn write_thumb_disk(app: &AppHandle, comic_id: i64, width: u32, bytes: &[u8]) {
     let Some(path) = thumb_disk_path(app, comic_id, width) else {
         return;
     };
-    // 先写临时文件再改名：并发读时不会读到半个文件。
-    // 临时名带进程 + 序号：同一张封面的并发请求各写各的，不会互相截断后 rename 出半个 JPEG
     static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let unique = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("jpg.{}.{}.tmp", std::process::id(), unique));
@@ -379,7 +374,6 @@ fn write_thumb_disk(app: &AppHandle, comic_id: i64, width: u32, bytes: &[u8]) {
     }
 }
 
-/// 超过 200MB 就把最旧的一半清掉（按修改时间），避免缓存无限长
 fn cleanup_thumb_disk(app: &AppHandle) {
     let Some(dir) = thumb_cache_dir(app) else {
         return;
@@ -427,7 +421,6 @@ fn fetch_cover(
     } else {
         &COVER_FETCH_SEM
     };
-    // 这里是自定义协议的独立线程（不在 tokio runtime 里），所以可以 block_on
     let (bytes, wait_ms) = tauri::async_runtime::block_on(async {
         let started = now_ms();
         let _permit = semaphore
@@ -443,7 +436,6 @@ fn fetch_cover(
     Ok((bytes, "image/jpeg", wait_ms))
 }
 
-/// 本地封面路径：只允许下载目录/导出目录里的 cover.jpg，避免自定义协议变成任意文件读取
 fn local_cover_path(app: &AppHandle, dir: &str) -> Option<PathBuf> {
     // 下载目录封面在根目录；导出目录的封面由导出流程放在 cbz/ 里，两个位置都认
     let candidates = [Path::new(dir).join("cover.jpg"), Path::new(dir).join("cbz").join("cover.jpg")];
@@ -459,7 +451,6 @@ fn local_cover_path(app: &AppHandle, dir: &str) -> Option<PathBuf> {
     None
 }
 
-/// 只允许下载目录/导出目录内的路径，避免自定义协议变成任意文件读取
 fn is_allowed_local_path(app: &AppHandle, path: &Path) -> bool {
     let config = app.get_config();
     let config = config.read();
@@ -470,7 +461,6 @@ fn is_allowed_local_path(app: &AppHandle, path: &Path) -> bool {
         .any(|root| path.starts_with(root))
 }
 
-/// 下载目录的兜底封面：章节目录里自然序第一张图片
 /// - 下载目录结构是「漫画/章节/图片」，只多扫一层；图片直接放在漫画目录里的也照顾到
 /// - 只检查目录里自然序第一张，读不到（空文件 / 超过上限）就当没有，继续回落在线封面
 fn local_chapter_cover(app: &AppHandle, dir: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -494,7 +484,6 @@ fn local_chapter_cover(app: &AppHandle, dir: &str) -> Option<(Vec<u8>, &'static 
         .find_map(|chapter_dir| first_image_in_dir(chapter_dir))
 }
 
-/// 目录里自然序第一张图片（png/jpg/jpeg/webp）；只读一张，超过上限就放弃
 fn first_image_in_dir(dir: &Path) -> Option<(Vec<u8>, &'static str)> {
     let mut images: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -520,7 +509,6 @@ fn file_name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 导出目录的兜底封面：cbz/ 下自然序第一本 cbz 里自然序第一张图片
 /// - 只按需读一个 entry，不解压整本、不落临时文件；单张超过 CBZ_COVER_MAX_BYTES 就放弃
 fn local_cbz_cover(app: &AppHandle, dir: &str) -> Option<(Vec<u8>, &'static str)> {
     let cbz_dir = Path::new(dir).join("cbz");
@@ -540,7 +528,6 @@ fn local_cbz_cover(app: &AppHandle, dir: &str) -> Option<(Vec<u8>, &'static str)
 
     let file = std::fs::File::open(&cbz_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    // 只收集 entry 名（不读数据）再挑图，避免依赖 zip 内部顺序
     let names: Vec<String> = archive.file_names().map(str::to_string).collect();
     let name = first_image_entry(names.iter().map(String::as_str))?;
 
@@ -549,7 +536,6 @@ fn local_cbz_cover(app: &AppHandle, dir: &str) -> Option<(Vec<u8>, &'static str)
         return None;
     }
     let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-    // 多读 1 字节：entry 头里的 size 不可信时也不会无限读
     entry
         .take(CBZ_COVER_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -600,7 +586,6 @@ fn query_value_of_dir(query: &str) -> Option<String> {
 }
 
 /// 通用查询参数取值（不处理 '+'：
-/// 前端用的是 encodeURIComponent，不会产出它）
 fn query_value_of(query: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     let raw = query.split('&').find_map(|pair| pair.strip_prefix(&prefix))?;
@@ -616,7 +601,6 @@ fn thumb_width_of(query: Option<&str>) -> u32 {
     }
 }
 
-/// 只做 percent 解码：前端用的是 encodeURIComponent，不会产出 '+'
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());

@@ -134,23 +134,44 @@ fn add_image(
 ) -> eyre::Result<GalleryItem> {
     let _guard = GALLERY_LOCK.lock();
     let mut index = load_index(app)?;
-    if let Some(existing) = index.items.iter().find(|item| {
+    // 同页重复保存时替换并置顶
+    let existing_index = index.items.iter().position(|item| {
         item.gallery_id == DEFAULT_GALLERY
             && item.comic_id == comic_id
             && item.chapter_id == chapter_id
             && item.page_index == page_index
-    }) {
-        return Ok(existing.clone());
-    }
+    });
+    let id = existing_index
+        .map(|position| index.items[position].id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let dir = gallery_dir(app)?;
-    let id = Uuid::new_v4().to_string();
     let ext = extension_of(content_type);
     let name = format!("{id}.{ext}");
-    fs::write(dir.join("images").join(&name), &bytes).wrap_err("写入画廊图片失败")?;
-    let (width, height) = image::image_dimensions(dir.join("images").join(&name))
+    let image_path = dir.join("images").join(&name);
+    fs::write(&image_path, &bytes).wrap_err("写入画廊图片失败")?;
+    // 清理同 id 的旧文件
+    if let Ok(entries) = fs::read_dir(dir.join("images")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path != image_path
+                && entry.file_name().to_string_lossy().starts_with(&id)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let (width, height) = image::image_dimensions(&image_path)
         .wrap_err("读取画廊图片尺寸失败")?;
-
+    let created_at = now_ms().max(
+        index
+            .items
+            .iter()
+            .map(|item| item.created_at)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
     let item = GalleryItem {
         id,
         gallery_id: DEFAULT_GALLERY.to_string(),
@@ -161,10 +182,14 @@ fn add_image(
         page_index,
         width,
         height,
-        created_at: now_ms(),
+        created_at,
         updated_at: now_ms(),
     };
-    index.items.push(item.clone());
+    if let Some(position) = existing_index {
+        index.items[position] = item.clone();
+    } else {
+        index.items.push(item.clone());
+    }
     index.items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     save_index(app, &index)?;
     Ok(item)
@@ -255,16 +280,20 @@ pub async fn gallery_add_page_png(
     png: String,
 ) -> CommandResult<GalleryItem> {
     let _ = (token, index);
-    let bytes = general_purpose::STANDARD
-        .decode(png)
-        .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 数据无效：{err}")))?;
-    let image = image::load_from_memory(&bytes)
-        .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 解码失败：{err}")))?;
-    if image.width() == 0 || image.height() == 0 {
-        return Err(CommandError::from("收藏到画廊失败", eyre!("PNG 尺寸异常")));
-    }
     let app_for_task = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let bytes = general_purpose::STANDARD
+            .decode(png)
+            .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 数据无效：{err}")))?;
+        // 仅读取 PNG 尺寸
+        let (width, height) = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 读取失败：{err}")))?
+            .into_dimensions()
+            .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("PNG 尺寸读取失败：{err}")))?;
+        if width == 0 || height == 0 {
+            return Err(CommandError::from("收藏到画廊失败", eyre!("PNG 尺寸异常")));
+        }
         add_image(
             &app_for_task,
             Bytes::from(bytes),
@@ -275,10 +304,10 @@ pub async fn gallery_add_page_png(
             chapter_title,
             page_index,
         )
+        .map_err(|err| CommandError::from("收藏到画廊失败", err))
     })
     .await
     .map_err(|err| CommandError::from("收藏到画廊失败", eyre!("写入任务异常: {err}")))?
-    .map_err(|err| CommandError::from("收藏到画廊失败", err))
 }
 /// 画廊占用：整个 gallery 目录字节数，页数只数 images 下的原图
 pub fn stats(app: &AppHandle) -> eyre::Result<(u64, u32)> {

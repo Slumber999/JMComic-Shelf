@@ -10,7 +10,6 @@ export interface CoverPreviewTarget {
 export const coverPreviewTarget = ref<CoverPreviewTarget | undefined>()
 export const coverPreviewVisible = ref<boolean>(false)
 
-/// 悬停多久才弹出预览，避免鼠标划过时闪一下
 const SHOW_DELAY_MS = 150
 /// 离开封面后多久收起，给「移到相邻封面」留出切换时间
 const HIDE_DELAY_MS = 120
@@ -33,7 +32,6 @@ function toTarget(element: HTMLElement): CoverPreviewTarget | undefined {
   return { comicId, comicDownloadDir: element.dataset.coverDir ?? '', element }
 }
 
-/// 鼠标进入封面：预览已经显示时直接换图，否则延迟弹出
 export function hoverCover(element: HTMLElement) {
   const target = toTarget(element)
   if (target === undefined) {

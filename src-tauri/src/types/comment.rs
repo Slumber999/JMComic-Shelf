@@ -9,7 +9,6 @@ pub struct Comment {
     /// 评论 id
     #[serde(rename = "CID")]
     pub cid: String,
-    /// 所属漫画 id（全站评论靠它定位来源）；小说的评论这里给的是 null
     #[serde(rename = "AID", default, deserialize_with = "null_to_string")]
     pub aid: String,
     #[serde(default)]
@@ -24,7 +23,6 @@ pub struct Comment {
     /// 形如 "Aug 30, 2026"
     #[serde(default)]
     pub addtime: String,
-    /// 父评论 id，"0" 表示主评论；小说的评论这里是 null
     #[serde(rename = "parent_CID", default, deserialize_with = "null_to_string")]
     pub parent_cid: String,
     /// "1" 表示剧透

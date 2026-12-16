@@ -80,7 +80,6 @@ function onScroll() {
     return
   }
 
-  // 滚动时浏览器不会补发鼠标事件，只能自己找鼠标底下现在是哪张封面
   const under = document.elementFromPoint(pointerX, pointerY)?.closest<HTMLElement>('[data-cover-id]')
   if (under === undefined || under === null) {
     hideCoverPreviewNow()

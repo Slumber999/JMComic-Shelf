@@ -5,11 +5,9 @@ import type { ComputedRef, Ref } from 'vue'
 export const TAG_CLOUD_INITIAL_COUNT = 30
 export const TAG_CLOUD_PAGE_SIZE = 50
 
-/// i18n 的 t（只用到这一种签名），避免为了一份文案把 i18n 模块拖进来
 export type Translate = (key: string, params?: Record<string, string | number>) => string
 
 export interface TagCloudPaging<T> {
-  /// 当前该显示的切片（顺序、内容都由 source 决定，这里只切数量）
   visible: ComputedRef<T[]>
   visibleCount: ComputedRef<number>
   /// 还没显示出来的数量
@@ -42,7 +40,6 @@ export function useTagCloudPaging<T>(source: Ref<readonly T[]>): TagCloudPaging<
   return { visible, visibleCount, remaining, hasMore, canCollapse, loadMore, collapse }
 }
 
-/// 「展开更多」按钮文案：剩余不超过一页时直接说「展开全部（剩 N 个）」，否则说「还有 N 个」
 export function tagExpandLabel(t: Translate, remaining: number): string {
   return remaining <= TAG_CLOUD_PAGE_SIZE
     ? t('common.expandAllRemaining', { count: remaining })

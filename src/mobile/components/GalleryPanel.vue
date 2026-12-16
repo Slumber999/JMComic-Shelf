@@ -417,7 +417,6 @@ function onTouchStart(event: TouchEvent) {
   settleSwipe()
   if (event.touches.length === 2) {
     pinchDistance = distanceOf(event.touches)
-    // 双指开始时至少放大到左右贴边，避免图片两侧留黑
     pinchStartScale = Math.max(scale.value, minZoomScale())
     scale.value = pinchStartScale
     clampOffsets()
@@ -704,7 +703,6 @@ onMounted(() => void load())
   display: block;
   width: 100%;
   height: auto;
-  /* 超长韩漫页只展示顶部一段，完整内容点开看，避免一屏一根 */
   max-height: 62vh;
   object-fit: cover;
   object-position: top;

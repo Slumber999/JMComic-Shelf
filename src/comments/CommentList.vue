@@ -2,7 +2,6 @@
 import { Comment } from '../bindings.ts'
 
 /// 平铺的评论列表：全站评论页用它，只渲染一级、点击跳到来源漫画。
-/// 漫画 / 小说详情抽屉里的多级评论走 CommentThread，别在这里加嵌套。
 defineProps<{
   comments: Comment[]
   /// 列表容器的类：滚动区域、条目间距由调用方决定
@@ -19,7 +18,6 @@ defineProps<{
 
 const emit = defineEmits<{ openComic: [aid: string | undefined] }>()
 
-/// 用户正在选中文字（比如挑广告关键词）时不跳转，否则一松手就跳到详情页
 function onCommentClick(comment: Comment) {
   const selection = window.getSelection()?.toString() ?? ''
   if (selection.trim() !== '') {

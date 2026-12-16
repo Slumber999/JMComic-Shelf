@@ -5,7 +5,6 @@ import { t } from './i18n.ts'
 /// 导出任务的事件监听：把 cbz / pdf 的导出进度写进 store.exportProgresses
 ///
 /// 这套监听原来是写在「导出进度」组件里的。现在导出项要和下载项一起
-/// 放进「未完成 / 已完成」两个页签，监听必须提到全局——否则两个页签
 /// 各自挂载会重复注册，进度事件被处理两遍。
 export function startExportProgressListeners(): () => void {
   const store = useStore()
@@ -98,7 +97,6 @@ export function startExportProgressListeners(): () => void {
       const percentage = total === 0 ? 100 : Math.min(100, (done / total) * 100)
 
       if (state === 'Exporting') {
-        // 进度细节由 ExportCbzEvent::Progress 上报，这里只在还没有这一行时补一行
         if (existing === undefined) {
           progresses.set(uuid, {
             uuid,
@@ -243,7 +241,6 @@ export function startExportProgressListeners(): () => void {
       unListenExportPdfEvent = unListenFn
     })
 
-  // 启动时恢复的任务对应的导出事件前端收不到，这里主动拉一次
   void commands.syncExportTasks()
 
   return () => {

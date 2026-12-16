@@ -6,7 +6,6 @@ withDefaults(defineProps<{ size?: number }>(), { size: 16 })
 
 <template>
   <div class="loader" :style="{ '--cell': `${size}px` }">
-    <!-- 8 个方块依次点亮，这里给每个方块错开一个周期 -->
     <div
       v-for="index in 8"
       :key="index"

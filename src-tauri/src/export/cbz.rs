@@ -140,7 +140,6 @@ fn cbz_internal(
     let current_span = tracing::Span::current();
     let downloaded_chapters = downloaded_chapters.into_par_iter();
     downloaded_chapters.try_for_each(|mut chapter_info| -> eyre::Result<()> {
-        // 暂停/删除检查点：暂停或删除后不再开始新的章节（当前章节会做完）
         if task.is_paused() || task.is_deleted() {
             return Ok(());
         }
@@ -187,7 +186,6 @@ fn cbz_internal(
         let comic_info_xml = yaserde::ser::to_string_with_config(&comic_info, &cfg)
             .map_err(|err_msg| eyre!("序列化`ComicInfo.xml`失败: {err_msg}"))?;
 
-        // 先写 `*.tmp`，全部写完并关闭成功后再改名：中途失败不会留下半个 cbz
         let tmp_path = zip_path.with_extension("cbz.tmp");
         let write_result = (|| -> eyre::Result<()> {
             let zip_file = std::fs::File::create(&tmp_path)
@@ -280,7 +278,6 @@ fn cbz_internal(
 
         Ok(())
     })?;
-    // 标记为成功，后面drop时就不会发送Error事件
     error_event_guard.success = true;
 
     // 被暂停或被删除：不发完成事件

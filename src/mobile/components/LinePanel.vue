@@ -99,9 +99,6 @@ function selectLine(mode: ApiDomainMode) {
           @click="selectLine(item.mode)">
           <span class="line-label">{{ item.label }}</span>
           <span class="line-latency">{{ latencyText(item.mode) }}</span>
-          <span v-if="currentLine === item.mode" class="line-badge">
-            {{ t('settings.network.inUse') }}
-          </span>
         </button>
       </li>
     </ul>
@@ -111,7 +108,6 @@ function selectLine(mode: ApiDomainMode) {
 </template>
 
 <style scoped>
-/* 从顶栏向下弹出：父级 header 是 relative，这里贴着右边缘展开 */
 .line-panel {
   position: absolute;
   top: calc(100% + 6px);

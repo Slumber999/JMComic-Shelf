@@ -117,7 +117,6 @@ function clearSearch() {
       </n-button>
     </div>
 
-    <!-- 点一本书：详情交给「详情」页签显示，这里只留下列表 -->
     <div v-if="loading" class="flex flex-col items-center gap-3 py-16 text-orange">
       <loading-spinner :size="14" />
       <span class="text-sm text-gray-500">{{ t('novel.loading') }}</span>

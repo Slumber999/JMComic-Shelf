@@ -59,7 +59,6 @@ pub fn path_dir_name(path: &Path) -> eyre::Result<String> {
 /// 漫画ID -> 漫画下载目录
 /// - 走 `local_index` 的缓存快照：这个函数被每次搜索 / 收藏翻页 / 每周必看 / 打开章节调用，
 ///   以前每次都全量扫盘并把每个元数据解析成 `serde_json::Value`，库大了会很慢
-/// - 保留返回 `Result` 是为了不改动已有的调用点
 #[instrument(level = "error", skip_all)]
 pub fn create_id_to_dir_map(app: &AppHandle) -> eyre::Result<HashMap<i64, PathBuf>> {
     Ok(local_index::id_to_dir_map(app))

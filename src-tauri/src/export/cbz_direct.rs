@@ -201,7 +201,6 @@ pub async fn resume_comic_cbz(
 }
 
 /// 直接导出指定章节的 cbz（免下载，不落下载目录）
-/// - 章节详情页导出未下载的章节走这里
 /// - 输出和整本直出一致：导出目录/{漫画名}/cbz/{章节标题}.cbz
 #[instrument(
     level = "error",
@@ -340,7 +339,6 @@ async fn export_comic_cbz(
     let mut failed_chapters = 0usize;
 
     for (index, chapter_info) in chapters.into_iter().enumerate() {
-        // 暂停/删除检查点：不再开始新的章节
         if task.is_paused() || task.is_deleted() {
             break;
         }
@@ -390,7 +388,6 @@ async fn export_comic_cbz(
             }
         }
 
-        // 暂停/删除后不再开始新的章节
         if task.is_paused() || task.is_deleted() {
             break;
         }
@@ -399,7 +396,6 @@ async fn export_comic_cbz(
     }
 
     // 每一章都失败（多半是断网或图片 CDN 不通）就不算完成，
-    // 否则任务显示「已完成」、导出目录却是空的
     if attempted_chapters > 0 && failed_chapters == attempted_chapters {
         return Err(eyre!("所有章节都没能导出，请检查网络连接后重试").into());
     }
@@ -504,7 +500,6 @@ async fn export_chapter_cbz(
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.map_err(eyre::Report::from)?;
 
-            // 暂停/删除检查点：这一章剩下的图片不再下载
             if task.is_paused() || task.is_deleted() {
                 return Err(eyre!("导出已暂停"));
             }
@@ -618,7 +613,6 @@ async fn download_cover(app: &AppHandle, comic: &Comic, cbz_dir: &Path) -> eyre:
     Ok(())
 }
 
-/// 先写临时文件，成功后再替换，避免留下半成品
 fn write_cbz(
     tmp_path: &Path,
     cbz_path: &Path,

@@ -17,7 +17,6 @@ function writeNames(list: string[]): void {
 }
 
 /// 读收藏：一律按归一化后的作者名去重（同一作者只留最早的一条）。
-/// 旧数据里同一作者被重复收藏过、或者整串作者名被当成一个存进去过，这里顺手拆开、落盘修好
 function load(): string[] {
   let saved: unknown
   try {

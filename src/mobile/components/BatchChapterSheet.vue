@@ -67,7 +67,6 @@ function choose(choice: 'skip' | 'pick' | 'all') {
   line-height: 1.5;
 }
 
-/* 一本一行、超出省略：长标题不会把弹层撑高 */
 .batch-names {
   display: flex;
   flex-direction: column;

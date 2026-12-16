@@ -19,7 +19,6 @@ pub struct NovelMeta {
     pub image: String,
     #[serde(default)]
     pub liked: bool,
-    /// 未登录时官方给的是 null，所以这里保留三态
     #[serde(default)]
     pub is_favorite: Option<bool>,
     #[serde(default, deserialize_with = "string_to_i64")]
@@ -100,7 +99,6 @@ pub struct NovelDetail {
     pub likes: i64,
     #[serde(default)]
     pub is_favorite: bool,
-    /// 官方有时给条数、有时直接给评论数组，这里统一折成条数
     #[serde(default, deserialize_with = "count_or_len_to_i64")]
     pub comment_total: i64,
     #[serde(default)]

@@ -79,7 +79,6 @@ pub struct SignRecordDay {
 }
 
 /// 今天在当月是第几天，两位数字符串（与官方 record 里的 date 对齐）
-/// - 官方按服务端时间（东八区）算日期，这里固定 +8 小时，不看系统时区
 fn today_day_of_month() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -90,7 +89,6 @@ fn today_day_of_month() -> String {
 
 /// 1970-01-01 起的天数 → 当月第几天（Howard Hinnant 的 civil_from_days，输入恒为正）
 fn day_of_month(days_since_epoch: u64) -> u64 {
-    // 只要「当月第几天」，所以不算年份，era 那一步省掉
     let doe = (days_since_epoch + 719_468) % 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);

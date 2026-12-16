@@ -41,7 +41,6 @@ const checkedIds = ref<Set<number>>(new Set())
 const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } = useDropdown()
 
 // 标签云：本地标签（下载目录 + 导出目录共用一份）和收藏的作者是两类 facet，分开取、分开筛
-// 选中的筛选项用前缀区分（tag: / author:），同名也不会串
 const selectedFilters = ref<string[]>([])
 const tagsExpanded = ref<boolean>(false)
 const { tags: tagStats, authors: favoriteAuthorItems, tagPaging, loadLocalTags: reloadTags } =
@@ -169,7 +168,6 @@ const loading = ref<boolean>(false)
 /// resetPage：换来源/切页签要回第一页；只是删掉一本时保持当前页码，免得跳回开头
 async function reloadComics(resetPage: boolean = true) {
   const seq = ++reloadSeq
-  // 显式把当前来源传给后端：后端配置是异步写的，这里再去读会读到旧的
   const source = store.localLibrarySource
   loading.value = true
   const comics = await commands.getLocalComics(source)
@@ -213,7 +211,6 @@ watch(
   },
 )
 
-/// 当前来源对应的目录：只读展示，要改去设置页改
 const currentDir = computed(() => {
   if (store.config === undefined) {
     return ''
@@ -369,7 +366,6 @@ function useDropdown() {
         <n-input-group-label size="small">
           {{ fromExportDir ? t('settings.export.dir') : t('settings.download.dir') }}
         </n-input-group-label>
-        <!-- 只读展示：改目录请去设置页 -->
         <n-input :value="currentDir" size="small" readonly />
         <n-button class="w-10" size="small" @click="showCurrentDirInFileManager">
           <template #icon>

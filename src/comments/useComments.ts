@@ -19,11 +19,9 @@ export type CommentTarget = { kind: 'comic' | 'novel'; id: number }
 /// 评论抽屉里可切换的章节：详情页有完整章节表（带 id），阅读器只有标题
 export type CommentChapterOption = { title: string; id?: number }
 
-/// 当前查看的章节：id 已知就直接用，否则拿标题 / 下标去漫画详情里换 chapterId。
 /// total 是调用方手上的章节数：和整本章节数一致时下标才能直接对齐。
 export type CommentChapter = { title: string; index: number; total: number; id?: number }
 
-/// 漫画详情缓存：只为了把章节标题换成 chapterId，一部漫画一次会话只拉一次
 const comicCache = new Map<number, Comic>()
 
 async function loadComic(albumId: number): Promise<Comic | undefined> {
@@ -42,7 +40,6 @@ async function loadComic(albumId: number): Promise<Comic | undefined> {
 }
 
 /// 下载目录名会过一遍 filename_filter（Windows 非法字符换成全角）：
-/// 这里按同一套映射归一化标题，避免冒号、问号之类让本地章节对不上接口章节。
 /// 映射与 src-tauri/src/utils.rs 的 filename_filter 保持一致。
 function normalizeChapterTitle(title: string): string {
   return title

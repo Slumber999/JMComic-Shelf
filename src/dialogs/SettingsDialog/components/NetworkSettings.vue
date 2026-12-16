@@ -37,7 +37,6 @@ const probingImage = ref<boolean>(false)
 const probing = computed(() => probingApi.value || probingImage.value)
 const apiLineResults = ref<ApiLineProbeResult[]>([])
 const imageLineResults = ref<ImageLineProbeResult[]>([])
-// 图片线路是自动 fallback 的，这里只显示当前在用哪条
 const activeImageDomain = ref<string>('')
 
 const fastestApiLine = computed(() => apiLineResults.value.find((item) => item.ok))

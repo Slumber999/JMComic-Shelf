@@ -65,7 +65,6 @@ watch(
 )
 
 
-/// 收藏状态等变了以后重取一次详情：仍走唯一入口 openComicDetail，不再维护第二套取详情逻辑
 async function reloadPickedComic() {
   if (store.pickedComic === undefined) {
     return

@@ -17,7 +17,6 @@ const dialog = useDialog()
 
 const loginDialogShowing = ref<boolean>(false)
 
-/// 通知状态由全局单例持有，这里只展示和触发标记已读（拉取在 AppContent 登录/打开配置页时做）
 const { notification, markingRead, hasUnreadNotification, markNotificationRead } = useNotifications()
 
 /// 正文是 HTML，按小说正文同样的方式剥标签分段，模板插值渲染，不用 v-html
@@ -48,7 +47,6 @@ async function markReadNow() {
   }
 }
 
-/// 退出登录：只丢登录态，不再清配置里记住的账号密码（下次启动仍可自动登录）
 async function logout() {
   const result = await commands.logout()
   if (result.status === 'error') {

@@ -22,7 +22,6 @@ pub(super) fn safe_name(name: &str) -> String {
 }
 
 /// 阅读器文件夹名：只把系统不允许的字符换成下划线，尽量保持用户输入的原样
-/// （不能复用下载目录那套命名规则，否则 / 会变空格、* 会变 ⭐，用户会一脸问号）
 pub(super) fn safe_dir_name(name: &str) -> String {
     let sanitized: String = name
         .chars()
@@ -41,7 +40,6 @@ pub(super) fn safe_dir_name(name: &str) -> String {
     }
 }
 
-/// 目录 / cbz 的扫描与 reader.rs 是同一份实现，这里只沿用导出侧习惯的名字
 pub(super) use crate::{
     reader::{
         file_name_string, list_cbz_files, list_images, list_subdirs,
@@ -54,7 +52,6 @@ pub(super) fn cbz_image_count(path: &Path) -> Option<usize> {
     cbz_image_names(path).ok().map(|names| names.len())
 }
 
-/// 扫描侧把「目录读不出来」当空目录（阅读器那边是报错），所以这里吞掉错误
 pub(super) fn subdirs(dir: &Path) -> Vec<PathBuf> {
     list_subdirs(dir).unwrap_or_default()
 }
@@ -100,7 +97,6 @@ pub(super) fn scan_comic(dir: &Path, key: String) -> Option<ComicJob> {
         }
     }
 
-    // 3) 兜底：目录本身就是一堆图片（没有子目录的情况）
     if chapters.is_empty() && subdirs(dir).is_empty() {
         let images = list_images(dir);
         if !images.is_empty() {

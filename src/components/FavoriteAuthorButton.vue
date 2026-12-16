@@ -41,7 +41,6 @@ function onAuthorSelect(key: string | number): void {
 </script>
 
 <template>
-  <!-- 文字按钮（text 按钮没有边框和固定高度），不会把作者那一行撑高 -->
   <span v-if="authors.length > 0" class="inline-flex shrink-0 items-center gap-2">
     <!-- 只有一个作者：直接切换，不弹选择 -->
     <n-button

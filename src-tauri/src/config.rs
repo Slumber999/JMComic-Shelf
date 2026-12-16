@@ -151,7 +151,6 @@ impl Config {
             ApiDomainMode::Domain4 => API_DOMAIN_4.to_string(),
             ApiDomainMode::Domain5 => API_DOMAIN_5.to_string(),
             ApiDomainMode::Domain6 => API_DOMAIN_6.to_string(),
-            // 自定义线路留空时退回第一条，避免拿空域名去拼 URL
             ApiDomainMode::Custom => {
                 let custom = self.custom_api_domain.trim();
                 if custom.is_empty() {
@@ -218,7 +217,6 @@ impl Config {
     }
 }
 
-/// 先写 `*.tmp` 再改名：写到一半崩溃不会把原文件截成半个 JSON
 fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
     let tmp_path = path.with_extension("json.tmp");
     {
@@ -226,7 +224,6 @@ fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
             .wrap_err(format!("创建文件`{}`失败", tmp_path.display()))?;
         file.write_all(contents.as_bytes())
             .wrap_err(format!("写入`{}`失败", tmp_path.display()))?;
-        // 先刷盘再改名，否则断电后可能留下一个空文件
         file.sync_all()
             .wrap_err(format!("同步`{}`失败", tmp_path.display()))?;
     }
@@ -300,7 +297,6 @@ impl ApiDomainMode {
 
 /// 本地库存读取的目录
 /// - 注意：这只是"看哪个目录"的视图偏好，由前端存在 localStorage 里，
-///   不再是 Config 的一部分（切一下目录不该触发保存配置）
 #[derive(Default, Debug, Copy, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub enum LocalLibrarySource {
     /// 下载目录（正常下载的漫画）
@@ -325,7 +321,6 @@ pub enum ExportSkipMode {
 mod tests {
     use super::*;
 
-    /// 用例独立的临时目录：用完删掉，避免污染别的测试
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "jmcomic-shelf-config-test-{}",

@@ -61,7 +61,6 @@ const activeIndex = ref(0)
 const visitedScreens = ref<Set<string>>(new Set([SHELL_SCREENS[0]]))
 /// 扇形菜单展开时禁用滑动切页（遮罩在挡点击）
 const fanOpen = ref(false)
-// 关掉悬浮按钮时顺手收起菜单，避免分页手势一直被它锁住
 watch(fanMenuEnabled, (enabled) => {
   if (!enabled) {
     fanOpen.value = false
@@ -116,7 +115,6 @@ function onPushedSearch(keyword: string) {
 }
 
 /// 实际挂载的屏：已访问的 + 当前屏左右相邻各一屏。
-/// 相邻屏提前挂好，滑动过程中看到的是真实内容，不会夹出一张空白页。
 const mountedScreens = computed(() => {
   const set = new Set(visitedScreens.value)
   const addAt = (index: number) => {
@@ -155,7 +153,6 @@ const trackStyle = computed(() => ({
   transition: dragging.value ? 'none' : `transform ${settleMs}ms cubic-bezier(0.22, 0.8, 0.36, 1)`,
 }))
 
-// 当前屏变了就同步分页位置（点菜单、返回、详情里点标签都走这里）
 watch(
   current,
   (screen) => {
@@ -217,7 +214,6 @@ type BarPanel = 'sign' | 'line'
 const barPanel = ref<BarPanel>()
 const signPanelOpen = computed(() => barPanel.value === 'sign')
 const linePanelOpen = computed(() => barPanel.value === 'line')
-/// 任务页是压栈页：开没开只看当前屏，不另存状态（否则会和真实栈不同步）
 const tasksOpen = computed(() => current.value === 'tasks')
 
 function closeBarPanel() {
@@ -246,7 +242,6 @@ function goBarScreen(screen: 'history' | 'tasks') {
     stack.value = [...stack.value.slice(0, -1), { screen }]
     return
   }
-  // 栈里已经有同一屏（例如从详情退回来再点）：不再压一层
   if (stack.value.some((entry) => entry.screen === screen)) {
     return
   }
@@ -291,7 +286,6 @@ async function refreshSignStatus() {
 
   const result = await retryResult(() => commands.getSignStatus())
   if (result.status === 'error') {
-    // 查不到就放行按钮兜底：点下去若其实已签过，后端会回 already_signed
     signedToday.value = false
     showError(result.error)
     return
@@ -436,7 +430,6 @@ function previewConfig(): Config {
   }
 }
 
-// 设置面板直接改 store.config，这里合并短时间内的连续修改后写盘
 let saveTimer: number | undefined
 let lastSavedConfig = ''
 
@@ -488,7 +481,6 @@ onMounted(async () => {
       store.userProfile = restored.data
       return
     }
-    // 闲置超过七天：这次强制退出，不再自动登录
     const expired = await commands.takeSessionExpired()
     if (expired.status === 'ok' && expired.data) {
       return
@@ -512,7 +504,6 @@ function navigate(screen: MobileScreen, target?: ScreenTarget) {
 
 /// 详情里点标签：填进搜索框后回到搜索根屏，由搜索屏自己发起搜索
 function searchComicTag(keyword: string) {
-  // 搜索是单任务：已有搜索层就退回去并替换关键词，不再叠第二层搜索
   const searchIndex = stack.value.findIndex((entry) => entry.screen === 'search')
   if (searchIndex > 0) {
     stack.value = [...stack.value.slice(0, searchIndex), { screen: 'search', target: { keyword } }]

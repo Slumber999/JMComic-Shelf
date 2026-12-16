@@ -1,4 +1,3 @@
-//! 本地临时收藏夹：纯本地、不跟账号走，导入收藏索引也只进这里。
 
 use std::{fs, path::PathBuf, sync::LazyLock};
 

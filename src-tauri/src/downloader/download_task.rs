@@ -244,7 +244,6 @@ impl DownloadTask {
         self.set_state(DownloadTaskState::Completed);
         self.emit_download_task_update_event();
 
-        // 新的漫画目录/章节内容出现了，本地库索引要重建（否则"已下载"标记会等到 TTL 过期）
         crate::local_index::invalidate();
     }
 

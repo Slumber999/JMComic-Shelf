@@ -130,7 +130,6 @@ interface SpineTexture {
 }
 const spineTextures = new Map<number, SpineTexture>()
 
-/// 书脊纹理只做一次：文字每帧重画是这里最贵的一项
 function spineTexture(book: ShelfBook, index: number, spine: number, bodyH: number): HTMLCanvasElement {
   // 序号画在纹理里：排序变了序号也变，缓存键必须带上名次
   const key = index + 'x' + Math.round(spine) + 'x' + Math.round(bodyH)
@@ -193,7 +192,6 @@ function ensureImage(book: ShelfBook, onSettled?: () => void) {
     }
     onSettled?.()
   }
-  // 加载失败也要释放并发名额，否则后面的封面永远排不上
   img.onerror = () => onSettled?.()
   images.set(book.id, img)
 }
@@ -444,7 +442,6 @@ function drawBook(book: ShelfBook, slot: number, bookIndex: number) {
   ctx.lineWidth = 0.6
   ctx.stroke()
 
-  // 书脊：纹理预渲染，这里只贴一次图
   const texture = spineTexture(book, bookIndex, spine, bodyH)
   ctx.save()
   ctx.transform(1, 0.1, 0, 1, x, topY)
@@ -560,7 +557,6 @@ function glideTo(target: number, duration = 0) {
   const from = focus
   const delta = target - from
   if (Math.abs(delta) < 0.001) return
-  // 跨度越大滑得越久，远距离跳转才不会像瞬移
   const span = duration > 0 ? duration : clamp(Math.abs(delta) * 95 + 260, 320, 900)
   const token = ++glideToken
   const started = performance.now()
@@ -673,7 +669,6 @@ function onPointerMove(event: PointerEvent) {
   schedule()
 }
 
-/// 松手速度（槽位/帧）：取最近 120ms 的采样，避免最后一帧位移为 0 时误判
 function flingVelocity(): number {
   if (samples.length < 2) {
     return 0
@@ -763,7 +758,6 @@ onMounted(() => {
   focus = props.startIndex ?? 0
   startAt = performance.now()
   scheduleCovers()
-  // 列表是异步加载的：书到了才补图，否则首屏全白
   watch(
     () => props.books,
     () => {

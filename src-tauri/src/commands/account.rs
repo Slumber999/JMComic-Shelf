@@ -84,7 +84,6 @@ pub async fn sign_in(app: AppHandle) -> CommandResult<SignInResult> {
     Ok(result)
 }
 
-/// 浏览记录（只读）：page 从 1 开始，需要登录态
 #[tauri::command]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(page = page))]
@@ -110,7 +109,6 @@ pub async fn delete_watch_history(app: AppHandle, id: String) -> CommandResult<(
         .map_err(|err| CommandError::from("删除浏览记录失败", err))
 }
 
-/// 官方通知（官方 App 的信箱）：只读列表，已读状态由 mark_notification_read 改
 #[tauri::command]
 #[specta::specta]
 #[instrument(level = "error", skip_all)]

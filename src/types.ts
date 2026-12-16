@@ -31,7 +31,6 @@ export interface ExportProgressData {
 export interface NovelChapterItem {
   ncid: string
   title: string
-  /// 官方 sort 是字符串，这里统一成数字，升序排列用
   sort: number
   /// 章节时间，详情目录里显示（yyyy-mm-dd）
   time: string

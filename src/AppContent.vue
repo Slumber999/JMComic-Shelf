@@ -33,11 +33,9 @@ import { refreshFavoriteFolders } from './favoriteFolders.ts'
 const store = useStore()
 const { t, locale, setLocale } = useI18n()
 
-/// 顶部这排页签按钮的间距：naive-ui 线型页签默认 36px（tabGapSmallLine），这里减掉 1/3 改成 24px
 const mainTabsThemeOverrides = { tabGapSmallLine: '24px' }
 
 const message = useMessage()
-// 错误通知统一走右下角，实例在这里注册一次
 setErrorNotifier(useNotification())
 listenLogErrors()
 
@@ -78,7 +76,6 @@ watch(novelReaderShowing, (value) => {
     store.novelReaderTarget = undefined
   }
 })
-/// 浏览历史：顶部按钮下的下拉面板（只读展示，点条目走 openComicDetail）
 const historyPanelShowing = ref<boolean>(false)
 
 /// 顶栏下拉面板一次只能开一个：点按钮切换；点面板外关闭
@@ -141,7 +138,6 @@ watch(settingsDialogShowing, (showing) => {
   }
 })
 
-// 配置保存：合并短时间内的连续修改（输入框是边打字边改的），避免每个按键都写一次盘
 let saveTimer: number | undefined
 // 上一次成功保存的内容，用来跳过"其实没变"的保存（比如刚启动把配置读进来那一次）
 let lastSavedConfig = ''
@@ -209,7 +205,6 @@ async function refreshSignStatus() {
 
   const result = await commands.getSignStatus()
   if (result.status === 'error') {
-    // 查不到就放行按钮兜底：点下去若其实已签过，后端会回 already_signed，一样能收起来
     signedToday.value = false
     showError(result.error)
     return
@@ -235,7 +230,6 @@ async function signInNow() {
       message.success(t('sign.alreadySigned'))
       return
     }
-    // 优先用官方返回的文案（如「签到成功」），没有就用本地文案兜底
     message.success(result.data.msg ?? t('sign.success'))
   } finally {
     signingIn.value = false
@@ -268,7 +262,6 @@ onMounted(async () => {
   if (config === undefined) {
     return
   }
-  // 记下这份配置，避免这次赋值又触发一次"没变化"的保存
   store.config = config
   lastSavedConfig = JSON.stringify(config)
   // 界面语言跟着配置走
@@ -289,7 +282,6 @@ onMounted(async () => {
       store.userProfile = restored.data
       return
     }
-    // 闲置超过七天：这次强制退出，不再自动登录，等用户手动登
     const expired = await commands.takeSessionExpired()
     if (expired.status === 'ok' && expired.data) {
       return

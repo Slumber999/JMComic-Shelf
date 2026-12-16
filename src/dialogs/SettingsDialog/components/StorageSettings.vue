@@ -12,7 +12,6 @@ const message = useMessage()
 
 const stats = ref<StorageStats>()
 const loading = ref(false)
-/// 正在清理哪一项（用来显示 loading，同时避免重复点击）
 const cleaning = ref<string>()
 const selectedQuickReaders = ref<string[]>([])
 

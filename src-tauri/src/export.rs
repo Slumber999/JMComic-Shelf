@@ -70,7 +70,6 @@ impl Drop for ComicExportLockGuard {
 }
 
 /// 导出失败时补发一个 cbz Error 事件：Drop 时 success 仍为 false 就触发
-/// - 打包下载目录的 cbz 和免下载直出两条路径共用，不再各写一份 guard
 pub(crate) struct CbzErrorEventGuard {
     pub(crate) uuid: String,
     pub(crate) app: AppHandle,

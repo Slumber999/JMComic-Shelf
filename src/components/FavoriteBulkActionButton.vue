@@ -54,7 +54,6 @@ const popConfirmShowing = ref<boolean>(false)
 const rejectCooldown = ref<number>(0)
 const rejectButtonDisabled = computed(() => rejectCooldown.value > 0)
 
-// 倒计时只在点开确认框后存在，没有倒计时时为 undefined，组件卸载时清掉，避免留下空转的定时器
 const countdownInterval = ref<ReturnType<typeof setInterval>>()
 
 const progresses = ref<Map<number, ProgressData>>(new Map())

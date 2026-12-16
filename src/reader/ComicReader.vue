@@ -39,7 +39,6 @@ const opening = ref<boolean>(false)
 const preparing = ref<boolean>(false)
 /// 阅读器的收藏按钮只用来取初始状态，后续状态由 FavoriteButton 自己维护
 const isFavorite = ref<boolean>(false)
-/// 喜欢按钮同理：这里只给初始值
 /// 评论抽屉
 const commentDrawerShowing = ref<boolean>(false)
 /// 评论用的漫画 id：本地库存走 comic.id，在线阅读走 comicId
@@ -53,7 +52,6 @@ let closed = true
 
 const scrollContainer = ref<HTMLElement>()
 // 滚动模式才接管滚轮：翻页模式的滚轮要留给翻页
-// 预加载的图片对象要留着引用，否则浏览器会立刻回收解码结果
 let preloaded: HTMLImageElement[] = []
 let lastFlipAt = 0
 let scrollRaf = 0
@@ -198,7 +196,6 @@ async function close() {
   }
 }
 
-/// 在线章节：打开时才去请求图片地址，避免打开阅读器时一次性请求所有章节
 async function ensureChapterReady(index: number): Promise<boolean> {
   const chapter = chapters.value[index]
   if (chapter === undefined) {
@@ -535,7 +532,6 @@ const { readerWidth, rulerLeft, rulerRight, syncHandleLeft, startWidthDrag } = u
 )
 
 // 拖刻度尺改宽度：每页跟着变矮，总高度变短，scrollTop 不动内容却换了位置。
-// 在重排前拍下锚点，nextTick 后按比例还原，用户正在看的那一处就不会上下跳。
 // watch 默认 pre flush：回调执行时 DOM 还是旧宽度，量的正是变化前的值
 watch(readerWidth, () => {
   void keepScrollAnchor(captureScrollAnchor())
@@ -548,7 +544,6 @@ function setPageState(index: number, state: 'ok' | 'failed') {
   pageStates.value[index] = state
 }
 
-// 调整宽度后的重新测量由 useReaderWidthRuler 自己管，这里只管另外两种
 watch(readingMode, () => void nextTick(syncHandleLeft))
 // 章节切换后图片才渲染出来，宽度这时才量得准
 watch(pageUrls, () => {

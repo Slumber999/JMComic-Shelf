@@ -1,5 +1,3 @@
-//! panic 兜底：把 panic 信息与 backtrace 直接追加写到日志目录的 crash-rust.log。
-//! release 是 panic=abort，tracing 的异步文件日志可能来不及落盘，所以这里同步写文件。
 
 use std::{
     backtrace::Backtrace,

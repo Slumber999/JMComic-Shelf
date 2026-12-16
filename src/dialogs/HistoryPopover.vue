@@ -116,7 +116,6 @@ const filteredLocalItems = computed(() =>
   }),
 )
 const displayCount = computed(() => (isLocal.value ? filteredLocalItems.value.length : items.value.length))
-/// 一次只渲染这么多，避免 500 行 + 500 张封面一起挂上
 const PAGE_STEP = 20
 const visibleCount = ref<number>(PAGE_STEP)
 const shownLocalItems = computed(() => filteredLocalItems.value.slice(0, visibleCount.value))
@@ -128,7 +127,6 @@ function showMore() {
 const loading = ref(false)
 const failed = ref(false)
 
-/// 正在加载时忽略重复触发：连点刷新不会发两条请求，loading 也不会卡死
 async function load() {
   if (loading.value) {
     return
@@ -174,7 +172,6 @@ watch(historySource, () => {
 
 async function open(item: WatchHistoryItem) {
   emit('close')
-  // 与卡片一致：先取完整详情再切页签，否则详情页没有章节和标签
   await openComicDetail(item.id)
 }
 
@@ -274,7 +271,6 @@ async function openLocal(entry: LocalHistoryEntry) {
       <n-button v-if="hasMore" size="tiny" quaternary @click="showMore">{{ t('common.loadMore') }}</n-button>
     </div>
 
-    <!-- 行高固定 48px（封面 36×48），标题/作者各占一行的截断，列表滚动时行距不会跳 -->
     <div v-else class="max-h-[420px] flex flex-col gap-0.5 overflow-auto p-1">
       <button
         v-for="item in shownItems"

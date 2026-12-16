@@ -49,7 +49,6 @@ pub struct QuickReaderCandidate {
     pub name: String,
     pub chapter_count: usize,
     pub page_count: usize,
-    /// 估算体积（字节），用于提示单文件会不会太大
     pub estimated_bytes: u64,
     /// 图片来源：图片目录 / cbz
     pub kind: String,
@@ -113,7 +112,6 @@ impl ChapterSource {
         }
     }
 
-    /// 估算解压/复制后的体积（用于前端提示"单文件会不会太大"）
     fn estimated_bytes(&self) -> u64 {
         match self {
             ChapterSource::Images(paths) => paths

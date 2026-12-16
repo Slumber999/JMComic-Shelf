@@ -72,7 +72,6 @@ const timeActive = computed(() => props.year !== 0 || props.month !== 0)
   </div>
 
   <div v-if="timeOpen" class="time-panel">
-    <!-- 年月只有关键词搜索吃：分类/排行榜下给一句说明，避免点了没反应 -->
     <p v-if="!timeEnabled" class="time-hint">{{ t('mobile.timeFilterHint') }}</p>
     <div class="time-row">
       <button

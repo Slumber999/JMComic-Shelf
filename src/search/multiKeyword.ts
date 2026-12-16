@@ -3,7 +3,6 @@ import type { ComicInSearch, CommandError, Result, SearchResultVariant } from '.
 /// 多关键词严格 AND 搜索的纯逻辑：切词、选主检索词、逐条过滤、分页扫描。
 /// 官方搜索把多个关键词当 OR 处理，而且**搜索结果条目里没有标签**
 /// （只有 id / 标题 / 作者 / 分类 / 子分类），标签只存在于 /album 详情里。
-/// 所以多关键词必须对候选逐本拉详情核对标签，标题作者分类能全命中的才省掉这次请求。
 
 /// 扫描上限：最多往后翻 15 页就停下（有的关键词有几万条，不能一直扫）
 export const MAX_SCAN_PAGES = 15
@@ -14,7 +13,6 @@ export const HIT_BATCH_SIZE = 40
 export const MAX_TAG_LOOKUPS = 240
 /// 同时进行的详情请求数：再高容易被官方限流
 const TAG_LOOKUP_CONCURRENCY = 10
-/// 详情标签缓存上限：超了就整块丢掉重来，避免长会话里无限涨
 const TAG_CACHE_MAX = 4000
 
 /// 一页结果：列表 + 官方 total
@@ -58,7 +56,6 @@ export function splitKeywords(input: string): string[] {
 
 /// 一条结果自带的匹配文本：标题 + 作者 + 分类 + 子分类（搜索结果里没有别的标签信息）
 export function matchText(comic: ComicInSearch): string {
-  // 分类在官方返回里可能是 {"id":null,"title":null}，这里都按缺省处理
   return [
     comic.name,
     comic.author,
@@ -108,7 +105,6 @@ export function pageOf(result: SearchResultVariant): PageSlice {
     : { content: [], total: 0 }
 }
 
-/// 探 total 用：直返单本的关键词没有分页，给个无穷大让它不会被选成主检索词
 export function probeTotal(result: SearchResultVariant): number {
   return 'SearchResult' in result ? result.SearchResult.total : Number.POSITIVE_INFINITY
 }

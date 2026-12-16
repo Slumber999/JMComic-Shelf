@@ -67,10 +67,8 @@ pub struct UpdateFavoritesIndexResult {
     pub total: usize,
 }
 
-/// 当前账号 uid：进程内缓存，省掉每次读写索引都请求一次收藏夹列表
 static ACCOUNT_UID: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
 
-/// 索引是「读文件-改内存-写文件」，并发改会丢更新，这里把整段串行化
 static INDEX_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -131,7 +129,6 @@ pub async fn build(
         .filter_map(index_comic)
         .collect();
 
-    // 锁住整个「读-改-写」，拿不到别的写者就不会覆盖掉它刚写进去的内容
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
     let mut index_file = load_index_file(app, &uid);
@@ -271,7 +268,6 @@ pub async fn update(
 /// 从该账号所有收藏夹层里删掉这本漫画（本地取消收藏后调用）
 pub async fn remove_comic(app: &AppHandle, comic_id: i64) -> eyre::Result<()> {
     let uid = account_uid(app).await?;
-    // 与 build / update 用同一把锁，避免和它们的「读-改-写」互相覆盖
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
     let mut index_file = load_index_file(app, &uid);
@@ -334,7 +330,6 @@ async fn account_uid(app: &AppHandle) -> eyre::Result<String> {
     Ok(uid)
 }
 
-/// 本地索引目录：app_data_dir/收藏索引（不存在就建）；漫画标签缓存也放这里
 pub(crate) fn index_dir(app: &AppHandle) -> eyre::Result<PathBuf> {
     let dir = app.path().app_data_dir()?.join("收藏索引");
     if !dir.exists() {

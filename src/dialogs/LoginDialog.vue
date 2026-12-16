@@ -17,7 +17,6 @@ const showing = defineModel<boolean>('showing', { required: true })
 const username = ref<string>(store.config?.username ?? '')
 const password = ref<string>(store.config?.password ?? '')
 const remember = ref<boolean>(username.value !== '' && password.value !== '')
-/// 正在登录：回车与「确定」可能同时触发，这里只放一次请求过去
 const submitting = ref<boolean>(false)
 
 async function onLogin() {

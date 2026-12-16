@@ -120,7 +120,6 @@ const monthSelected = ref<number>(0)
 // 搜索历史
 const history = ref<string[]>([])
 
-// 本地标签云：只跟后端要「标签 + 次数」，不再为了标签云把整库漫画都拉下来
 // （以前进搜索页会触发一次全库扫描 + 全量反序列化）
 // 下载目录和导出目录共用同一份，切换来源时不变；收藏的作者是另一组，由 localTags 一起给出
 const { tags: localTags, authors: localAuthors, tagPaging: localTagPaging, loadLocalTags } =
@@ -214,7 +213,6 @@ const multiCanLoadMore = computed(
   () => multiState.value !== undefined && !multiState.value.exhausted && !multiState.value.limitReached,
 )
 
-/// 官方分类接口的全部漫画（「最新A漫」这个空节点的等价物）
 const ALL_CATEGORY_SLUG = '0'
 
 // 分类条目：每项有唯一 key（同名子分类如「汉化」在多个主分类下重复，不能拿名字当 value）
@@ -377,7 +375,6 @@ async function search(keyword: string, page: number, sort: SearchSort) {
   setTagsExpanded(false)
   multiState.value = undefined
 
-  // 只有开了多标签开关、且切出 2 个以上关键词才走本地严格 AND；否则一律官方路径（多关键词官方按 OR）
   const keywords = splitKeywords(trimmed)
   if (multiTagSearchEnabled.value && keywords.length > 1) {
     if (page === 1) {
@@ -449,7 +446,6 @@ function fetchPageFor(sort: SearchSort): PageFetcher {
 }
 
 /// 逐本取标签：搜索结果条目本身没有 tags 字段，标签只在 /album 详情里
-/// - 后端有一份全局标签缓存（收藏夹的标签筛选共用这一份），取过的不会再请求
 async function fetchTagsOf(comicId: number) {
   return await commands.getComicTags(comicId)
 }
@@ -642,7 +638,6 @@ const keywordTokens = computed(() => new Set(splitKeywords(searchInput.value)))
 
 /// 点击标签：累加到当前搜索词后面（空格分隔，禁漫支持多标签搜索）
 /// - 再点一次同一个标签 = 从搜索词里去掉
-/// - 这里不触发搜索、也不收起标签区，方便连着点好几个标签
 /// - 收起标签区的时机改成"真正触发搜索时"（见 search()）
 function onTagClick(tag: string) {
   const tokens = splitKeywords(searchInput.value)
@@ -855,7 +850,6 @@ function resetFilters() {
       <span v-if="multiState !== undefined" class="text-xs text-gray-400">{{ multiProgressText }}</span>
     </div>
 
-    <!-- 多关键词：扫描中就把已经核实的命中显示出来，不再空等整轮 -->
     <div
       ref="listRef"
       v-if="store.searchResult !== undefined && (!searching || multiState !== undefined)"
@@ -898,7 +892,6 @@ function resetFilters() {
     </div>
   </div>
 
-  <!-- 屏蔽标签：勾上的标签不会出现在搜索结果里 -->
   <n-modal v-model:show="blockedDialogShowing" preset="card" :title="t('search.blockTagsTitle')" class="w-90% max-w-lg">
     <div class="flex max-h-80 flex-col gap-3 overflow-auto">
       <div class="flex gap-1">
@@ -924,7 +917,6 @@ function resetFilters() {
           </n-tag>
         </div>
       </div>
-      <!-- 最后一组：手动词都记在这里，点一下只是启停屏蔽 -->
       <div class="flex flex-col gap-1">
         <div class="text-xs text-gray-500">{{ t('search.blockManual') }}</div>
         <div class="flex flex-wrap gap-1">

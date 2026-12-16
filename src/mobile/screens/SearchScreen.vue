@@ -77,7 +77,6 @@ const ENGLISH_MANGA_TAG = 'English Manga'
 /// idle = 空闲态（不预取任何列表）；其余都是结果态，结果区排在标签区下方
 type ListMode = 'idle' | 'latest' | 'category' | 'search' | 'novel' | 'ranking' | 'weekly'
 
-/// 列表数据缓存：同一份筛选条件回来时直接用，不再重拉第一页
 interface SearchCache {
   context: string
   page: number
@@ -273,7 +272,7 @@ function isOfficialCacheStale(): boolean {
   )
 }
 
-/// 请求成功才写缓存；空结果不覆盖旧缓存，避免接口抽风把标签清空
+/// 请求成功才写缓存
 function cacheOfficialTags(resp: CategoryResp): void {
   const tags = fitCachedTagBlocks(normalizeCachedTagBlocks(resp.blocks) ?? [])
   const categories = normalizeCachedCategories(resp.categories) ?? []
@@ -321,7 +320,6 @@ loadHistory()
 const historyOpen = ref(false)
 const searchBox = ref<HTMLElement>()
 const keywordInput = ref<HTMLInputElement>()
-/// 标签只做单选：点一下就是一次关键词搜索，这里只保留选中高亮
 const selectedTags = ref<string[]>([])
 const localTags = ref<LocalTag[]>([])
 const localTagsLoaded = ref(false)
@@ -567,7 +565,6 @@ async function load(nextPage: number) {
       }
       if (isComicVariant(result.data)) {
         // 直接按禁漫号命中：先回到空闲态（清关键词、展开标签），再进详情。
-        // 否则返回后仍是「搜索中」，刷新会再次命中详情，返回栈也会被顶掉。
         resetToInitial()
         emit('navigate', 'detail', { comicId: result.data.Comic.id, title: result.data.Comic.name })
         return
@@ -622,7 +619,7 @@ function changePage(next: number) {
   scrollToTop()
 }
 
-/// 位置记忆的上下文：搜索词 / 分类 / 榜单顺序变了，旧页码和滚动位置都不再用
+/// 位置记忆上下文
 function memoryContext(): string {
   return JSON.stringify({
     mode: mode.value,
@@ -768,7 +765,6 @@ function selectRankingOrder(value: string) {
   scrollToTop()
 }
 
-/// 直接按一个标签搜（去码 chip 也走这里）：标签是单选，点一下就是一次搜索
 function selectTag(tag: string) {
   enterMode('search')
   activeTag.value = tag
@@ -780,10 +776,25 @@ function selectTag(tag: string) {
   scrollToTop()
 }
 
-/// 输入框改字就取消标签选中态，避免旧标签继续高亮
-function onKeywordInput() {
+/// 输入时取消标签选中
+function onKeywordInput(event?: Event) {
+  // 同步输入值
+  const target = event?.target
+  if (target instanceof HTMLInputElement && keyword.value !== target.value) {
+    keyword.value = target.value
+  }
+  if (typeof keyword.value !== 'string') {
+    keyword.value = ''
+  }
   activeTag.value = undefined
   selectedTags.value = []
+}
+
+/// 清空搜索框
+function clearKeyword() {
+  keyword.value = ''
+  onKeywordInput()
+  keywordInput.value?.focus()
 }
 
 /// 焦点进入搜索框（或历史面板）时展开历史；离开时收起
@@ -806,7 +817,7 @@ function toggleTagDrawer() {
   if (drawerOpen.value) {
     void loadLocalTags()
     void loadFavoriteTags()
-    // 缓存陈旧才顺带后台刷新：新缓存直接用，展开标签不再发请求
+    // 缓存陈旧时后台刷新
     if (isOfficialCacheStale()) {
       void loadOfficialTags()
     }
@@ -1019,7 +1030,6 @@ function resetToInitial() {
   scrollToTop()
 }
 
-/// 官方标签/分类：缓存已同步渲染，这里只负责后台刷新。
 /// force = 下拉刷新，跳过缓存判断与在途请求合并，始终请求最新
 let officialRequest: Promise<void> | undefined
 let officialRequestSeq = 0
@@ -1088,7 +1098,6 @@ const savedState = (() => {
 
 /// 把记忆里的筛选条件放回输入框 / 分类 / 榜单；分类已经被删掉或记忆是空闲态就回空闲态
 function applySavedState(state: NonNullable<typeof savedState>): boolean {
-  // 筛选条件跟着列表一起恢复，否则回来时排序/年月和结果对不上
   if (
     state.sort === 'Latest' ||
     state.sort === 'View' ||
@@ -1201,7 +1210,6 @@ let searchResetToken = 0
 onMounted(async () => {
   searchResetToken = setSearchResetHandler(resetToInitial)
   loadHistory()
-  // 官方标签/分类：缓存已在 setup 里同步渲染，这里只在后台刷新（失败保留缓存）
   void loadOfficialTags()
   // 标签区默认展开，本地标签也要跟着读一次
   if (drawerOpen.value) {
@@ -1259,14 +1267,24 @@ onBeforeUnmount(() => {
     <div class="head pinned">
       <div ref="searchBox" class="search-box" @focusin="openHistory" @focusout="onSearchFocusOut">
         <form class="search-form" @submit.prevent="submitSearch">
-          <input
-            ref="keywordInput"
-            v-model="keyword"
-            class="search-input"
-            type="search"
-            enterkeyhint="search"
-            :placeholder="t('search.keywordLabel')"
-            @input="onKeywordInput" />
+          <div class="search-input-wrap">
+            <input
+              ref="keywordInput"
+              v-model="keyword"
+              class="search-input"
+              type="text"
+              enterkeyhint="search"
+              :placeholder="t('search.keywordLabel')"
+              @input="onKeywordInput" />
+            <button
+              v-if="keyword !== ''"
+              class="search-clear"
+              type="button"
+              :aria-label="t('common.cancel')"
+              @click="clearKeyword">
+              ×
+            </button>
+          </div>
           <button class="search-button" type="submit" :disabled="loading">
             <ph-magnifying-glass :size="18" />
             {{ t('tab.search') }}
@@ -1474,7 +1492,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 只支持单标签搜索：这里只保留清掉高亮，不再有多标签交集/批量搜索 -->
+        <!-- 单标签搜索 -->
         <div v-if="selectedTags.length > 0" class="tag-actions">
           <button class="tag-clear" type="button" @click="selectedTags = []">
             {{ t('search.resetFilters') }}
@@ -1561,7 +1579,6 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <!-- 最后一组：手动词都记在这里，点一下只是启停屏蔽，不会丢 -->
         <div class="block-group">
           <p class="block-group-title">{{ t('search.blockManual') }}</p>
           <div class="block-tags">
@@ -1682,7 +1699,6 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
-/* 搜索框固定在顶部（空闲态也不居中）；下沿留一条阴影，内容从它下面滚过去时不会糊在一起 */
 .head.pinned {
   position: sticky;
   top: 0;
@@ -1704,6 +1720,13 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.search-input-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
 .search-input {
   flex: 1;
   min-width: 0;
@@ -1719,6 +1742,30 @@ onBeforeUnmount(() => {
 
 .search-input:focus {
   border-color: #ffb152;
+}
+
+.search-input-wrap .search-input {
+  width: 100%;
+  padding-right: 34px;
+}
+
+.search-clear {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: #666;
+  font-size: 16px;
+  line-height: 1;
+  transform: translateY(-50%);
 }
 
 .search-button {

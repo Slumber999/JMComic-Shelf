@@ -101,7 +101,6 @@ export function useTaskProgress() {
       }
     })
 
-    // 启动时恢复的任务不会再补发事件，主动同步一次
     try {
       await commands.syncDownloadTasks()
       await commands.syncExportTasks()

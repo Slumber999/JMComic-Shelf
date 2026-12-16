@@ -46,7 +46,6 @@ function fanOffset(radius: number, angle: number, labelOffset: number) {
   }
 }
 
-/// 左手模式：按钮换到左下角，整个扇形水平镜像（展开方向跟着换，否则会甩出屏幕）
 const mirrored = computed(() => readerHand.value === 'left')
 const mirrorX = (value: number) => (mirrored.value ? -value : value)
 
@@ -76,7 +75,6 @@ const fabEl = ref<HTMLButtonElement>()
 const scrimBlocking = ref(false)
 let blockingTimer: ReturnType<typeof setTimeout> | undefined
 
-/// 按住多久才展开（避免误触）
 const HOLD_DELAY_MS = 150
 let pressTimer: number | undefined
 let activePointer: number | undefined
@@ -141,7 +139,6 @@ function hitTest(clientX: number, clientY: number): ShellScreen | undefined {
 }
 
 function onPointerDown(event: PointerEvent) {
-  // 已展开时单击由 click 收起，不再启动长按
   if (open.value) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
 

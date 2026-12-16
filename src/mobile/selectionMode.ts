@@ -1,7 +1,6 @@
 import type { MobileScreen } from './useNavStack.ts'
 
 /// 列表屏的「选择模式」。屏幕切换后各屏都还挂在分页器里，所以按屏登记：
-/// 返回键只问当前屏，不会被后挂载的屏顶掉（原来单槽位时谁最后挂载谁生效）。
 interface SelectionHandler {
   active: () => boolean
   exit: () => void

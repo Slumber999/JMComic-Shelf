@@ -2,7 +2,6 @@ import { commands } from '../bindings.ts'
 import type { Comic } from '../bindings.ts'
 import { useStore } from '../store.ts'
 
-/// 导出目录里的漫画：详情页只有 comicId、本地库存卡片自带目录，两种入口都先看这里，
 /// 短时间内缓存一下，连续打开同一本不重复扫盘（和以前的移动端实现是同一份）
 const EXPORT_CACHE_TTL_MS = 30_000
 
@@ -35,7 +34,6 @@ async function listExportedComics(): Promise<Comic[]> {
 }
 
 /// 按漫画ID找导出目录里的那本；没导出过返回 undefined
-/// （只导出过 PDF 的也返回，交给阅读器尝试本地、失败再回落到在线，不在这里靠标记猜）
 export async function findExportedComic(comicId: number): Promise<Comic | undefined> {
   if (comicId === 0) {
     return undefined
@@ -45,7 +43,6 @@ export async function findExportedComic(comicId: number): Promise<Comic | undefi
 }
 
 /// 本地优先：漫画对象自带目录（下载目录 / 导出目录卡片）就直接用，
-/// 否则再查导出目录里有没有这本的 cbz；都没有 = 只能在线读
 export async function resolveLocalComic(comic: Comic): Promise<Comic | undefined> {
   if (comic.comicDownloadDir !== null && comic.comicDownloadDir !== undefined) {
     return comic
@@ -54,7 +51,6 @@ export async function resolveLocalComic(comic: Comic): Promise<Comic | undefined
 }
 
 /// 正在打开的目标：连点卡片/详情页按钮时只走一次「查本地 + 发命令」，
-/// 否则每次点击都会重复扫一遍导出目录（封面加载慢的时候最容易被连点放大）
 const opening = new Map<string, Promise<void>>()
 
 /// 详情页与本地库存卡片共用的阅读入口：本地有（下载/导出 cbz）就先本地读，找不到再按 ID 在线读。

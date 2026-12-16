@@ -224,7 +224,6 @@ const progressPageLabel = computed(() =>
   pageCount.value > 0 ? t('mobile.readerPageOf', { page: pageIndex.value + 1, total: pageCount.value }) : '',
 )
 
-/// 拖动比例 -> 本章页码：两端停在首页 / 末页，不会跳到别的章节
 function pageAtRatio(ratio: number): number {
   const count = pageCount.value
   if (count <= 1) {
@@ -421,7 +420,6 @@ onBeforeUnmount(() => {
   -webkit-user-select: none;
 }
 
-/* 滚动区铺满整屏、盖在控件下面：控件显隐不再改变视口高度，滚动条因此稳定 */
 .reader-scroll {
   position: absolute;
   inset: 0;

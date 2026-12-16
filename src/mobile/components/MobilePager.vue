@@ -56,7 +56,6 @@ function choose(page: number) {
   goTo(page)
 }
 
-/// 滚到两端就再补 20 页；补完把滚动位置推回去，视线不跳
 let expanding = false
 
 function onListScroll() {
@@ -137,7 +136,6 @@ function onListScroll() {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  /* 下面还有屏幕容器的 84px：这里再留 48px，上一页/下一页不会被 FAB 压住 */
   padding: 12px 0 48px;
 }
 

@@ -70,7 +70,6 @@ fn restore_main_window_size(window: &tauri::WebviewWindow, width: u32, height: u
     if let Ok(Some(monitor)) = window.current_monitor() {
         let scale_factor = monitor.scale_factor();
         logical_width = logical_width.min(f64::from(monitor.size().width) / scale_factor);
-        // 给任务栏留一点，不然窗口会顶到屏幕外
         logical_height = logical_height.min(f64::from(monitor.size().height) / scale_factor - 80.0);
     }
 
@@ -239,7 +238,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // 阅读器用的自定义协议：comic://page/{token}/{index}
-        // 封面（/cover、/local-cover）也走这里，见 covers.rs
         .register_asynchronous_uri_scheme_protocol("comic", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let uri = request.uri().clone();
@@ -248,10 +246,8 @@ pub fn run() {
             let log_path = path.clone();
 
             // 这个回调在 Windows 上跑在 WebView2 的 UI 线程（窗口线程）里：
-            // 只要在这里等网络/磁盘，整个窗口就不刷新、点击和 invoke 也排不上号——
             // 「封面还没加载完就点阅读/详情会卡住、连点变未响应」就是这条路径。
             // 所以桌面端把活交给工作线程，算完由它自己 respond（wry 内部会 PostMessage
-            // 回 UI 线程再 SetResponse，工作线程不会反过来等 UI 线程）。
             #[cfg(desktop)]
             {
                 let entered = measure::enter("protocol", &format!("path={log_path}"));
@@ -281,13 +277,11 @@ pub fn run() {
                         responder.respond(reader::timeout_response());
                     }
                 }
-                // 到这里回调就返回了：UI 线程只花了这么点时间，封面/页图都在工作线程上跑
                 measure::finish("protocol-return", entered, &format!("path={log_path}"));
             }
 
             // Android 上 wry 只等 10s，超时把 Err(Timeout) unwrap 成 panic，release 的
             // panic=abort 再把整个进程带走（设备上 16:32 的 SIGABRT 就是这条路径）。
-            // 这里先按 PROTOCOL_RESPONSE_TIMEOUT 掐时间：超时回 504，取图/取封面继续在
             // 后台跑并把结果写进缓存，前端重试一次就能命中；这块只在 Android 上生效，
             // 桌面端绝不在这条回调里等。
             #[cfg(mobile)]
@@ -327,7 +321,6 @@ pub fn run() {
                 return;
             }
 
-            // 关掉主窗口就跟着关掉阅读窗口，避免只剩一个阅读窗口还开着
             #[cfg(desktop)]
             {
                 if window.label() == "main" {
@@ -411,7 +404,6 @@ pub fn run() {
 
             app.manage(config);
 
-            // logger 要在建客户端之前初始化：恢复登录态的日志才不会被丢掉
             logger::init(app.handle())?;
 
             let jm_client = JmClient::new(app.handle().clone());

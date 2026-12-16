@@ -14,7 +14,6 @@ import { filterComments, isBlocked, useCommentKeywords } from '../commentBlock.t
 const store = useStore()
 const { t } = useI18n()
 
-/// 全站评论的官方页码游标记在 store 里：切去看漫画再回来，已经拉过的评论还在，从这里继续往后拉
 const total = ref<number>(0)
 /// 我的评论：只替换数据源，渲染和屏蔽逻辑不变
 const myMode = ref<boolean>(false)
@@ -28,7 +27,6 @@ const seenIds = new Set<string>()
 
 /// 已拉到的全部一级评论（含已显示和缓冲）：「已屏蔽」按扫描过的官方条数统计，不只算可见的
 const scannedComments = ref<Comment[]>([])
-/// 已经取出来显示的原始评论：关键词变化时按新关键词即时重算，已显示的不再请求
 const displayedRaw = ref<Comment[]>([])
 /// 过滤后待显示的缓冲：每批从队首取 40 条，多出来的留给下一次；换关键词 / 刷新时清空
 const pending = ref<Comment[]>([])
@@ -37,7 +35,6 @@ const rebuildPending = ref<boolean>(false)
 
 /// 每批正好显示 40 条；只有到末尾时才可能不足
 const BATCH_SIZE = 40
-/// 一轮补页最多连续拉 10 个后端页（后端一页 30 条），关键词太狠或全是广告时不会无限请求
 const MAX_SCAN_PAGES = 10
 
 const { keywords, blockHighFreq, setBlockHighFreq, addKeyword, removeKeyword } = useCommentKeywords()
@@ -117,7 +114,6 @@ async function loadBatch(): Promise<void> {
       }
     }
 
-    // 只取走这一批的 40 条，剩下的留在缓冲里给下一次，不再多拿
     const take = pending.value.splice(0, BATCH_SIZE)
     displayedRaw.value.push(...take)
 

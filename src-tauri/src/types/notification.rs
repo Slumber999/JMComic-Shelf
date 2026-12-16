@@ -17,7 +17,6 @@ pub struct NotificationItem {
     pub read: bool,
     #[serde(default)]
     pub title: String,
-    /// 正文：站点通知是 HTML 字符串，追更通知可能给字符串数组，这里统一折成文本
     #[serde(default, deserialize_with = "text_or_empty")]
     pub content: String,
     /// 官方给的是 date（形如 "2026-04-26 12:00:00"），兼容 time 和数字时间戳
@@ -55,7 +54,6 @@ where
     })
 }
 
-/// read 官方给布尔；个别记录给 0/1 或 "1"/"true"，这里都认
 fn bool_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,

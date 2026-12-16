@@ -1,5 +1,4 @@
 /// 小说正文：官方给的是 HTML（形如 <p><span>…</span><br /></p>），
-/// 这里只做「标签剥掉 + 换行 + 分段」，交给模板按段落插值渲染，不走 v-html。
 
 const ENTITIES: Record<string, string> = {
   '&nbsp;': ' ',

@@ -32,7 +32,6 @@ pub fn get_config(app: AppHandle) -> Config {
 #[allow(clippy::needless_pass_by_value)]
 #[instrument(level = "error", skip_all)]
 pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
-    // 代理地址非法就直接拒绝，不写进配置文件：否则下次启动建客户端会失败
     jm_client::validate_proxy_settings(&config.proxy_mode, &config.proxy_host, config.proxy_port)
         .map_err(|err| CommandError::from("代理设置不合法", err))?;
 
@@ -168,7 +167,6 @@ pub async fn probe_api_lines(app: AppHandle) -> CommandResult<Vec<ApiLineProbeRe
     Ok(results)
 }
 
-/// 对图片线路做轻量测速（图片 CDN 没有可用性接口，这里只测连通性和延迟）
 #[tauri::command]
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
@@ -303,7 +301,6 @@ pub fn open_log_file(path: &str) -> CommandResult<Vec<LogMetadata>> {
         }
 
         // 日志是非阻塞写入的，被强杀时可能留下半行；坏行跳过，
-        // 不然一行解析失败整份日志都打不开
         match serde_json::from_str::<LogMetadata>(&line) {
             Ok(log) => logs.push(log),
             Err(err) => tracing::warn!("解析日志第`{line_num}`行失败，已跳过：{err}"),

@@ -59,7 +59,6 @@ impl CommentTarget {
     }
 }
 
-/// 选评论归属：章节 id 优先（官方只有 aid 一个字段，章节 id 也填这里），
 /// 其次漫画 id，都不传就是全站最新评论
 fn comment_target(aid: Option<i64>, chapter_id: Option<i64>) -> CommentTarget {
     match (aid, chapter_id) {
@@ -182,7 +181,6 @@ fn log_line_failed(domain: &str, elapsed_ms: u128, reason: &str, detail: &str) {
 }
 
 /// 冷启动抢跑：还没有已知可用线路时，候选线路并发发出同一个请求，
-/// 谁先成功用谁（省掉「逐条线路等超时」的那几秒）
 /// - `check_json` 为真时，body 解析不成 JmResp 也算这条线路没成功：抢跑不能把服务端的错误页当结果
 async fn race_cold_start(
     client: Arc<RwLock<ClientWithMiddleware>>,
@@ -244,7 +242,6 @@ async fn race_cold_start(
     None
 }
 impl JmClient {
-    /// 创建客户端。不会失败：代理配置不合法时退化为直连（并记错误日志），
     /// 保证应用永远能启动
     pub fn new(app: AppHandle) -> Self {
         // 带了 app，登录态才能落盘、下次启动直接恢复
@@ -267,7 +264,6 @@ impl JmClient {
     }
 
     /// 重新加载网络客户端（改了代理之后调用）
-    /// - 两个客户端都建成功了才替换，避免出现"一半新一半旧"
     pub fn reload_client(&self) -> eyre::Result<()> {
         let api_client = create_api_client(&self.app, &self.cookie_store)?;
         let img_client = create_img_client(&self.app)?;
@@ -277,7 +273,6 @@ impl JmClient {
         Ok(())
     }
 
-    /// 当前该用的 API 域名：运行时换过线就用换过的，否则用配置里选的
     fn api_domain(&self) -> String {
         let configured = self.app.get_config().read().get_api_domain();
         lines::active_api_domain(&configured)
@@ -309,7 +304,6 @@ impl JmClient {
         // 只有 GET 才把「不是 JSON」当成这次尝试失败：POST 重发可能造成重复提交
         let check_json = expect_json && method == reqwest::Method::GET;
 
-        // 冷启动还不知道哪条线路能用：候选并发抢跑，避免「第一条挂掉的线路先等 2s 超时」。
         // 只有 GET 能抢跑：同一条 POST 并发发到多条线路会被服务端执行两次
         // （收藏被反切回来、重复签到就是这条路径），POST 仍然按顺序换线
         if !lines::has_active_api_line()
@@ -551,7 +545,6 @@ impl JmClient {
         no_data_err: Option<&str>,
     ) -> eyre::Result<String> {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        // 重试 / 换线都在 jm_request 里做完了，这里拿到的已经是最后一次尝试的响应
         let (status, body) = self.jm_request(method, path, query, form, ts, true).await?;
         if let Some(message) = unauthorized_err {
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -565,7 +558,6 @@ impl JmClient {
                 "{err_title}，预料之外的状态码({status})，请稍后重试"
             ));
         }
-        // 尝试将body解析为JmResp：走到这里说明 body 不是 JSON（JSON 校验在重试层已经做过），
         // 原文只进日志，用户只看一句人话
         let jm_resp = match serde_json::from_str::<JmResp>(&body) {
             Ok(jm_resp) => jm_resp,
@@ -591,7 +583,6 @@ impl JmClient {
         decrypt_data(ts, data)
     }
 
-    /// 单线路、单次尝试：不快速重试、不换线。评论这类非幂等 POST 用它，避免重复提交。
     async fn jm_request_once(
         &self,
         method: reqwest::Method,
@@ -678,7 +669,6 @@ impl JmClient {
         *self.last_relogin_failure.write() = None;
     }
 
-    /// 在当前线路登录；登录态按域名保存，换线后不会把旧域名的 AVS 带过去
     #[instrument(level = "error", skip_all)]
     pub async fn login(
         &self,
@@ -700,7 +690,6 @@ impl JmClient {
             "username": username,
             "password": password,
         });
-        // 发送登录请求。这里绕开 jm_request：登录本身就回 401 时不能再触发重登
         let http_resp = self
             .send_on_domain(
                 domain,
@@ -949,13 +938,11 @@ impl JmClient {
     }
 
     /// 漫画评论：aid 传漫画 id 就是整本评论，不传就是全站最新评论
-    /// （官方 App 接口 /forum，只读；发评论走的是网页端接口，App 接口不支持）
     ///
     /// chapter_id 传某一话的章节 id 时取这一话的评论：官方没有章节参数，
     /// 评论本身按章节（photo）归档，章节 id 直接当 aid 用（实测同一本第 2/3/4 话
     /// 的总数各不相同，且与整本的不同）。chapter_id 优先于 aid。
     ///
-    /// 官方接口每页固定 10 条、且不接受页大小参数，这里并发拉 3 页合成 30 条一页
     #[instrument(level = "error", skip_all, fields(aid = ?aid, chapter_id = ?chapter_id, page = page))]
     pub async fn get_comments(
         &self,
@@ -1002,7 +989,6 @@ impl JmClient {
         let mut list = std::mem::take(&mut head.list);
 
         // 注意：请求超出最后一页时，官方会把同一页再返回一次，
-        // 所以这里按 CID 去重（评论很少时，第 2、3 个官方页就是第 1 页的重复）
         let mut seen: std::collections::HashSet<String> =
             list.iter().map(|comment| comment.cid.clone()).collect();
         for extra in [second, third] {
@@ -1535,7 +1521,6 @@ impl JmClient {
             }
         }
 
-        // 每条线路的失败原因上面已经逐条 warn 过了，这里只给用户一句能照着做的话
         Err(eyre!(
             "图片线路全部失败（已尝试{}条）：请到设置里换一条图片线路，或检查代理是否正常",
             candidates.len()
@@ -1551,7 +1536,6 @@ impl JmClient {
         let mut image_data = read_image_body(request.send().await?).await?;
 
         if image_data.is_empty() {
-            // 如果图片为空，说明jm那边缓存失效了，带上时间戳再次请求，以避免缓存
             let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let query = json!({"ts": ts});
             let request = self.img_client.read().get(url).query(&query);

@@ -188,7 +188,6 @@ export function isChapterRead(comicId: number, chapterIndex: number): boolean {
   return readChaptersMap.value[String(comicId)]?.[chapterIndex] !== undefined
 }
 
-/// 标记一章已读；已经记过的不重复写，避免每次打开都触发一次 storage 事件
 export function markChapterRead(comicId: number, chapterIndex: number) {
   if (!Number.isInteger(chapterIndex) || chapterIndex < 0) {
     return

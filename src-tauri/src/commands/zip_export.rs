@@ -227,7 +227,6 @@ fn export_comic_zip_inner(
     Ok(zip_path.to_string_lossy().to_string())
 }
 
-/// 收集章节：cbz/ 优先（导出目录），否则一级子目录（下载目录），最后是目录本身就是图片
 fn scan_chapters(comic_dir: &Path) -> eyre::Result<Vec<ZipChapter>> {
     let cbz_dir = comic_dir.join("cbz");
     let mut chapters = Vec::new();
@@ -269,7 +268,6 @@ fn scan_chapters(comic_dir: &Path) -> eyre::Result<Vec<ZipChapter>> {
     Ok(chapters)
 }
 
-/// 按章节写 zip，返回写入的图片数；图片本身已压缩，统一用 Stored 省掉无效压缩
 fn write_zip(tmp_path: &Path, chapters: &[ZipChapter]) -> eyre::Result<usize> {
     let file = std::fs::File::create(tmp_path)
         .wrap_err(format!("创建文件`{}`失败", tmp_path.display()))?;
@@ -281,7 +279,6 @@ fn write_zip(tmp_path: &Path, chapters: &[ZipChapter]) -> eyre::Result<usize> {
     let mut written = 0_usize;
 
     for (index, chapter) in chapters.iter().enumerate() {
-        // 章节标题重名 / 为空时补一个稳定后缀，解压时不会互相覆盖
         let folder = unique_folder(&mut used_folders, &chapter.title, index);
         match &chapter.source {
             ChapterSource::Images(paths) => {
@@ -347,7 +344,6 @@ fn unique_folder(used: &mut HashSet<String>, title: &str, index: usize) -> Strin
     base
 }
 
-/// 条目名：同名图片（cbz 里的子目录重名）加序号，避免解压时覆盖
 fn unique_entry(used: &mut HashSet<String>, folder: &str, name: &str) -> String {
     let base = if name.trim().is_empty() {
         "image.jpg"
@@ -371,7 +367,6 @@ fn unique_entry(used: &mut HashSet<String>, folder: &str, name: &str) -> String 
 mod tests {
     use super::*;
 
-    /// 章节文件夹名去重 / 空标题兜底
     #[test]
     fn unique_folder_should_dedupe_and_fallback() {
         let mut used = HashSet::new();

@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 
 /// 阅读进度条：横向可拖动，按整本的比例定位（漫画按章 + 页，小说按章 + 正文位置）。
-/// 拖动过程中只发 preview，松手才发 seek：避免一路拖过去把每一章都加载一遍。
 const props = defineProps<{
   value: number
   chapterCount: number
@@ -21,7 +20,6 @@ const ratio = ref<number>()
 const displayed = computed(() => Math.min(1, Math.max(0, ratio.value ?? props.value)))
 const percent = computed(() => `${(displayed.value * 100).toFixed(2)}%`)
 
-/// 章节分界刻度：章太多时按步长抽稀，避免几百个 DOM 点
 const ticks = computed(() => {
   const count = props.chapterCount
   if (count < 2) {

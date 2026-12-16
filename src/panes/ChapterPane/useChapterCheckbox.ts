@@ -33,7 +33,6 @@ export function useChapterCheckbox(options: {
   const { t } = useI18n()
 
   const chapterInfos = computed<ChapterInfo[]>(() => store.pickedComic?.chapterInfos ?? [])
-  /// 已读章节下标：共享的 reader 进度模块，阅读器标记后这里自动更新
   const readChapterIndexes = computed<Set<number>>(() => {
     const comic = store.pickedComic
     return comic === undefined ? new Set<number>() : getReadChapters(comic.id)

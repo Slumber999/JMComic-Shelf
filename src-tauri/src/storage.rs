@@ -6,7 +6,6 @@
 //! - **旧日志**：只保留最近 24 小时内的（正在写的那份永远保留）
 //! - **占用最大的漫画**：下载目录和导出目录分开列，可以单独删掉某一本
 //!
-//! 所有删除操作都会先确认目标确实在配置的下载/导出目录之内，避免误删。
 
 use std::{
     collections::HashMap,
@@ -423,7 +422,6 @@ pub(crate) fn is_quick_reader_dir(dir: &Path) -> bool {
     dir.join(READER_HTML_FILE).is_file() && dir.join(READER_GUIDE_FILE).is_file()
 }
 
-/// path 必须在 root 之内（两端都 canonicalize），否则拒绝删除
 fn is_inside(root: &Path, path: &Path) -> bool {
     let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else {
         return false;

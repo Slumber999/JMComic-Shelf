@@ -56,14 +56,12 @@ watch(chapterSheetShowing, (showing) => {
 })
 
 const scrollContainer = ref<HTMLElement>()
-// const preloaded: HTMLImageElement[] = []
 /// 在线打开 / 章节加载偶发失败（线路抖动）：自动重试一次再报错
 const OPEN_RETRY_DELAY_MS = 400
 const CHAPTER_RETRY_DELAY_MS = 350
 /// 还没量到图片真实比例时的占位高度（宽:高 = 3:4）
 const PLACEHOLDER_RATIO = 4 / 3
 /// 每页图片的真实高宽比（token:index -> ratio）：知道比例后页面高度固定，
-/// 图片加载完成不再把后面的页推走，滚动条也不会突然变长
 const pageRatios = reactive(new Map<string, number>())
 /// 滚动区宽度（像素）：按它算每页占位高度（缩放时一起翻倍）
 const viewportWidth = ref(0)
@@ -73,7 +71,6 @@ let closed = true
 let scrollRaf = 0
 let resizeObserver: ResizeObserver | undefined
 let gifObserver: IntersectionObserver | undefined
-/// 拖进度条期间不让滚动自己改页码，否则进度条跟着手抖
 const seeking = ref<boolean>(false)
 const seekRatio = ref<number>()
 /// 拖动期间只挂当前页，手指停住 150ms（或松手）后才恢复邻页与预取
@@ -93,7 +90,6 @@ function scheduleSeekSettle(): void {
   seekSettleTimer = window.setTimeout(() => {
     seekSettleTimer = 0
     seekSettled.value = true
-    // preloadAround()
   }, 150)
 }
 /// 当前视口附近（IO 提前 1.8 屏）需要显示禁漫娘动画的页
@@ -138,38 +134,7 @@ const pageUrls = computed<string[]>(() => {
   return Array.from({ length: chapter.pageCount }, (_, index) => pageUrl(chapter.token, index))
 })
 
-/* 旧加载策略已停用，保留代码备查：
-/// 挂载窗口：当前页前后各 6 页（13 页）都挂 src，连翻几页不用现下载
-const PAGE_MOUNT_WINDOW = 6
-/// 系统内存吃紧后收窄的窗口：图片解码是内存大头，宁可翻回已缓存页也别被系统杀掉
-const PAGE_MOUNT_WINDOW_LOW = 2
-/// 运行时挂载窗口：低内存回调会把它压到 PAGE_MOUNT_WINDOW_LOW
-const mountWindow = ref<number>(PAGE_MOUNT_WINDOW)
-/// 窗口内再挑这几页优先加载（当前页 + 后 2 页 + 前 1 页）：eager 页越少，开章瞬间的解码峰值越低
-const PAGE_HOT_BEHIND = 1
-const PAGE_HOT_AHEAD = 2
-/// 窗口外再主动预取：往后 2 页、往前 1 页，更远的等滚动靠近
-const PAGE_PREFETCH_AHEAD = 2
-const PAGE_PREFETCH_BEHIND = 1
-/// 低内存后关掉预取，重新打开阅读器时恢复
-let // prefetchEnabled = true
-function shouldMountPage(index: number): boolean {
-  // 加载过的页常驻：几百页的章节体量可控，来回滑不会再有空白页；
-  // 系统报低内存后仍退回窗口模式，避免极端情况下撑爆内存
-  if (pageStates.value[index] === 'ok' && prefetchEnabled) {
-    return true
-  }
-  // 拖动经过的未加载页不挂图：请求会把最终目标页堵在队列后面
-  if (seeking.value && !seekSettled.value) {
-    return false
-  }
-  return Math.abs(index - pageIndex.value) <= mountWindow.value
-}
-function isHotPage(index: number): boolean {
-  return index >= pageIndex.value - PAGE_HOT_BEHIND && index <= pageIndex.value + PAGE_HOT_AHEAD
-}
 
-*/
 /// 每页的加载状态：没有记录就是加载中
 const pageStates = ref<Record<number, 'ok' | 'failed'>>({})
 const currentPageState = computed(() => pageStates.value[pageIndex.value])
@@ -203,7 +168,6 @@ function onPageError(index: number): void {
 // ---------- 占位与禁漫娘动画 ----------
 
 /// 禁漫娘动画只给视口附近的页（IO 提前 1.8 屏挂上），当前页始终有：
-/// 快速下滑时新页进入视口前动画已经在跑，不会出现空白占位。
 function showGif(index: number): boolean {
   if (readingMode.value === 'paged') {
     return index === pageIndex.value
@@ -211,7 +175,6 @@ function showGif(index: number): boolean {
   return index === pageIndex.value || gifPages.value[index] === true
 }
 
-/// 一整块 CSS background 引用同一个 GIF 地址：浏览器只解码一次，切页不会重新从第一帧开始
 const gifStyle = { backgroundImage: 'url("' + readerLoadingGif + '")' }
 
 function syncGifObserver() {
@@ -256,11 +219,11 @@ function pageHeight(index: number): number {
   return Math.round(width * ratio)
 }
 
-/// 图片加载后记下真实比例；上方页高度变化时把 scrollTop 补回来，滚动条与画面都不跳
-async function onScrollPageLoad(index: number, event: Event) {
+/// 记录图片比例并保持滚动位置
+function onScrollPageLoad(index: number, event: Event) {
   const image = event.currentTarget as HTMLImageElement | null
   if (image !== null && image.naturalWidth > 0) {
-    if (!(await drawScrambledPage(index, image))) {
+    if (!drawScrambledPage(index, image)) {
       setPageState(index, 'failed')
       return
     }
@@ -342,7 +305,7 @@ async function openReaderLocalFirst(): Promise<ReaderComic | undefined> {
 
   let onlineResult = await commands.openReaderById(comicId.value)
   if (onlineResult.status === 'error') {
-    // 在线首开偶发失败（线路抖动 / 超时）：自动再试一次，避免「再点一次就好」
+    // 章节加载失败自动重试一次
     await new Promise((resolve) => window.setTimeout(resolve, OPEN_RETRY_DELAY_MS))
     if (closed) {
       return undefined
@@ -368,10 +331,6 @@ async function open() {
   opening.value = true
   closed = false
   readingMode.value = 'scroll'
-  
-  // 每次打开都从正常窗口起步，低内存压小只影响当次阅读
-  // mountWindow.value = PAGE_MOUNT_WINDOW
-  // prefetchEnabled = true
   pageStates.value = {}
   pageRetries.value = {}
   pageRatios.clear()
@@ -415,13 +374,11 @@ async function open() {
   await nextTick()
   measureViewport()
   syncGifObserver()
-  // preloadAround()
   scrollToCurrentPage()
   showBar()
   markCurrentChapterRead()
 }
 
-/// 起始章节：明确传了就用它，否则沿用原来的恢复进度逻辑
 function applyStartChapter() {
   const count = chapters.value.length
   if (count === 0) {
@@ -457,7 +414,6 @@ async function close() {
   gifObserver?.disconnect()
   gifObserver = undefined
   readerComic.value = undefined
-  // preloaded.length = 0
   chapterIndex.value = 0
   pageIndex.value = 0
   pageStates.value = {}
@@ -539,7 +495,6 @@ async function retryChapter() {
   await nextTick()
   pageStates.value = {}
   pageRetries.value = {}
-  // preloadAround()
   scrollToCurrentPage()
   markCurrentChapterRead()
 }
@@ -556,7 +511,6 @@ function goToPage(index: number) {
     return
   }
   pageIndex.value = next
-  // preloadAround()
   void nextTick(scrollToCurrentPage)
 }
 
@@ -581,7 +535,6 @@ async function goToChapter(index: number, page = 0) {
   }
 
   saveProgress()
-  // preloadAround()
   await nextTick()
   syncGifObserver()
   scrollToCurrentPage()
@@ -734,70 +687,11 @@ function onScroll() {
   })
 }
 
-/* 旧预取/低内存窗口逻辑已停用，保留代码备查：
-/// 主动预取：翻页模式取相邻 3 页；滚动模式取挂载窗口外的 ±1~2 页。
-/// 引用要留在 preloaded 里，换引用前不回收，否则正在下的图会被中断。
-function preloadAround() {
-  // 拖动途中不预取，避免几十页抢带宽
-  if (seeking.value && !seekSettled.value) {
-    // preloaded.length = 0
-    return
-  }
-  // 低内存过就不再预取：预取的图也会被解码，省下来的是真内存
-  if (!prefetchEnabled) {
-    // preloaded.length = 0
-    return
-  }
 
-  const chapter = currentChapter.value
-  if (chapter === undefined) {
-    return
-  }
-
-  const targets: number[] = []
-  if (readingMode.value === 'paged') {
-    for (const offset of [1, 2, 3, -1]) {
-      targets.push(pageIndex.value + offset)
-    }
-  } else {
-    for (let offset = 1; offset <= PAGE_PREFETCH_AHEAD; offset++) {
-      targets.push(pageIndex.value + mountWindow.value + offset)
-    }
-    for (let offset = 1; offset <= PAGE_PREFETCH_BEHIND; offset++) {
-      targets.push(pageIndex.value - mountWindow.value - offset)
-    }
-  }
-
-  const images: HTMLImageElement[] = []
-  for (const index of targets) {
-    if (index < 0 || index >= chapter.pageCount) {
-      continue
-    }
-    const image = new Image()
-    image.decoding = 'async'
-    image.src = pageUrl(chapter.token, index)
-    images.push(image)
-  }
-  // preloaded.length = 0
-  preloaded.push(...images)
-}
-
-/// 系统低内存（MainActivity.onTrimMemory 转发过来）：丢掉预取引用、收窄挂载窗口，
-/// 让已解码但离视口远的图立刻被释放；不退回一张一张加载，只是把窗口从 ±6 压到 ±2
-function onLowMemory(): void {
-  prefetchEnabled = false
-  // preloaded.length = 0
-  if (mountWindow.value > PAGE_MOUNT_WINDOW_LOW) {
-    mountWindow.value = PAGE_MOUNT_WINDOW_LOW
-  }
-}
-
-*/
 function setPageState(index: number, state: 'ok' | 'failed') {
   pageStates.value[index] = state
 }
 
-/// 翻页图按 URL 回查下标：慢图回调时即使已经翻到下一页也不会标错状态
 function setPageStateByUrl(url: string, state: 'ok' | 'failed') {
   const index = pageUrls.value.indexOf(url)
   if (index >= 0) {
@@ -805,10 +699,10 @@ function setPageStateByUrl(url: string, state: 'ok' | 'failed') {
   }
 }
 
-async function onPagedImageLoad(event: Event) {
+function onPagedImageLoad(event: Event) {
   const image = event.currentTarget as HTMLImageElement | null
   if (image !== null) {
-    if (!(await drawScrambledPage(pageIndex.value, image))) {
+    if (!drawScrambledPage(pageIndex.value, image)) {
       setPageStateByUrl(pageUrls.value[pageIndex.value] ?? '', 'failed')
       return
     }
@@ -821,9 +715,6 @@ function setMode(mode: ReadingMode) {
     return
   }
   readingMode.value = mode
-  
-  // 换模式后预取窗口也跟着换（翻页模式预取相邻 3 页）
-  // preloadAround()
   void nextTick(() => {
     scrollToCurrentPage()
     syncGifObserver()
@@ -866,7 +757,6 @@ const progressPageLabel = computed(() => {
   return count > 0 ? t('mobile.readerPageOf', { page: pageIndex.value + 1, total: count }) : ''
 })
 
-/// 拖动比例 -> 本章页码：两端停在首页 / 末页，不会跳到别的章节
 function pageAtRatio(ratio: number): number {
   const count = pageCount.value
   if (count <= 1) {
@@ -895,7 +785,6 @@ function onSeek(ratio: number) {
     goToPage(page)
   }
   // 松手后恢复邻页预取（拖动期间被跳过）
-  // preloadAround()
   showBar()
 }
 
@@ -1215,7 +1104,7 @@ function onPointerMove(event: PointerEvent) {
 function onPointerUp(event: PointerEvent) {
   cancelLongPress()
   pointers.delete(event.pointerId)
-  // 长按已经弹出保存菜单：这一次抬起不再当点击 / 翻页处理
+  // 长按后忽略抬起
   if (longPressFired) {
     longPressFired = false
     return
@@ -1354,36 +1243,28 @@ function findPageCanvas(index: number): HTMLCanvasElement | undefined {
   return page?.querySelector<HTMLCanvasElement>('.scroll-canvas') ?? undefined
 }
 
+/// 仅保留附近的 canvas
+const CANVAS_KEEP = 10
+const PAGE_LOAD_RADIUS = 2
+function canvasNeeded(index: number): boolean {
+  return Math.abs(index - pageIndex.value) <= CANVAS_KEEP
+}
+
 /// 与官方 utils/Function.ts 的 scramble_image 相同：按块数把原图重新画到 canvas。
-/// 用 fetch 重新取原图再 createImageBitmap，避免把 custom protocol 图片直接画进 canvas 导致 toBlob 被安全策略拒绝。
-async function drawScrambledPage(index: number, image: HTMLImageElement): Promise<boolean> {
+/// 从原图直接绘制 canvas
+function drawScrambledPage(index: number, image: HTMLImageElement): boolean {
   const num = blockNumAt(index)
   if (num <= 1) return true
   const canvas = findPageCanvas(index)
-  if (canvas === undefined) return false
-  let bitmap: ImageBitmap | undefined
-  try {
-    const response = await fetch(image.currentSrc || image.src)
-    if (!response.ok) return false
-    const blob = await response.blob()
-    bitmap = await createImageBitmap(blob)
-  } catch (error) {
-    console.error(error)
-    return false
-  }
-  const width = bitmap.width
-  const height = bitmap.height
-  if (width === 0 || height === 0) {
-    bitmap.close()
-    return false
-  }
+  // 窗口外暂不绘制
+  if (canvas === undefined) return true
+  if (image.naturalWidth === 0 || image.naturalHeight === 0) return false
+  const width = image.naturalWidth
+  const height = image.naturalHeight
   canvas.width = width
   canvas.height = height
   const context = canvas.getContext('2d')
-  if (context === null) {
-    bitmap.close()
-    return false
-  }
+  if (context === null) return false
   const remainder = height % num
   const baseHeight = Math.floor(height / num)
   for (let i = 0; i < num; i += 1) {
@@ -1395,36 +1276,40 @@ async function drawScrambledPage(index: number, image: HTMLImageElement): Promis
     } else {
       py += remainder
     }
-    context.drawImage(bitmap, 0, y, width, copyHeight, 0, py, width, copyHeight)
+    context.drawImage(image, 0, y, width, copyHeight, 0, py, width, copyHeight)
   }
-  bitmap.close()
   return true
 }
 
-async function redrawScrambledPages() {
+function findScrollImage(index: number): HTMLImageElement | undefined {
+  const page = scrollContainer.value?.querySelector<HTMLElement>(`[data-page-index="${index}"]`)
+  return page?.querySelector<HTMLImageElement>('img.scroll-image') ?? undefined
+}
+
+/// 处理当前页前后两页
+function drawNearbyScrambledPages() {
   if (readingMode.value === 'paged') {
     const image = pagedImage.value
     if (image !== undefined && image !== null && image.naturalWidth > 0) {
-      await drawScrambledPage(pageIndex.value, image)
+      drawScrambledPage(pageIndex.value, image)
     }
     return
   }
-  const pages = scrollContainer.value?.querySelectorAll<HTMLElement>('.scroll-page')
-  if (pages === undefined) return
-  await Promise.all(
-    Array.from(pages).map(async (page) => {
-      const index = Number(page.dataset.pageIndex)
-      const image = page.querySelector<HTMLImageElement>('img.scroll-image')
-      if (image !== undefined && image !== null && image.naturalWidth > 0) {
-        await drawScrambledPage(index, image)
-      }
-    }),
-  )
+  const start = Math.max(0, pageIndex.value - PAGE_LOAD_RADIUS)
+  const end = Math.min(pageCount.value - 1, pageIndex.value + PAGE_LOAD_RADIUS)
+  for (let index = start; index <= end; index += 1) {
+    const image = findScrollImage(index)
+    if (image !== undefined && image.naturalWidth > 0) {
+      drawScrambledPage(index, image)
+    }
+  }
 }
 
-watch(blockNums, async () => {
-  await nextTick()
-  await redrawScrambledPages()
+watch(blockNums, () => {
+  void nextTick(drawNearbyScrambledPages)
+})
+watch(pageIndex, () => {
+  void nextTick(drawNearbyScrambledPages)
 })
 async function canvasPngBase64(index: number): Promise<string | undefined> {
   const canvas = findPageCanvas(index)
@@ -1570,7 +1455,7 @@ function onVolumeKey(direction: number) {
   container?.scrollBy({ top: direction * container.clientHeight * 0.9, behavior: 'smooth' })
 }
 
-/// 安卓长按图片会走 contextmenu，保存菜单挂这里，pointer 计时器只当兜底
+/// 长按保存入口
 function onPageContextMenu(event: MouseEvent) {
   event.preventDefault()
   if (!longPressSave.value || pageCount.value === 0 || loadingChapter.value) {
@@ -1580,14 +1465,14 @@ function onPageContextMenu(event: MouseEvent) {
   saveSheetShowing.value = true
 }
 
-/// 单击立即响应（双击缩放已移除，不再需要延迟判定）
+/// 单击立即处理
 function handleTap(event: PointerEvent) {
   onSingleTap(event.clientX)
 }
 
 function onSingleTap(clientX: number) {
   const container = scrollContainer.value
-  // 放大状态下只切控件显隐，避免点边缘误翻页
+  // 放大时仅切换控件
   if (zoomScale.value > 1) {
     toggleBar()
     return
@@ -1638,13 +1523,10 @@ watch(readingMode, () => {
     syncGifObserver()
   })
 })
-
-// 滚动换页：新进入窗口的页由 shouldMountPage 挂 src，窗口外的马上预取，避免翻页现等
 watch(pageIndex, () => {
   if (closed || loadingChapter.value) {
     return
   }
-  // preloadAround()
 })
 
 watch(
@@ -1671,11 +1553,9 @@ onMounted(() => {
     __jmVolumeKey?: (direction: number) => void
     JMGallery?: { setReaderActive?: (active: boolean) => void }
   }
-  // host.__jmOnLowMemory = onLowMemory
   host.__jmVolumeKey = onVolumeKey
 })
 
-// 阅读器开着且音量键翻页开启时才让原生吃按键，否则交还系统
 watch(
   [showing, readerVolumeKeys],
   ([visible, volumeEnabled]) => {
@@ -1748,11 +1628,12 @@ onBeforeUnmount(() => {
           :draggable="false"
           fetchpriority="high"
           loading="lazy"
+          crossorigin="anonymous"
           decoding="async"
           @load="onPagedImageLoad"
           @error="onPageError(pageIndex)" />
         <canvas
-          v-if="blockNumAt(pageIndex) > 1"
+          v-if="blockNumAt(pageIndex) > 1 && canvasNeeded(pageIndex)"
           class="paged-image paged-canvas"
           :style="zoomStyle" />
         <div v-if="currentPageState !== 'ok'" class="page-placeholder">
@@ -1765,27 +1646,27 @@ onBeforeUnmount(() => {
       <!-- 上下滑动：每页先按固定占位高度（3:4）排好，图片加载后换成真实比例 -->
       <template v-else>
         <div ref="scrollLayer" class="scroll-layer" :style="scrollZoomStyle">
-        <!-- key 带上章节 token：换本就重建节点，避免沿用上一本的旧图 -->
+        <!-- 按章节 token 重建页面 -->
         <div
           v-for="(url, index) in pageUrls"
           :key="(currentChapter?.token ?? 0) + '-' + index"
           :data-page-index="index"
           class="scroll-page"
           :style="{ height: pageHeight(index) + 'px' }">
-          <!-- 旧挂载窗口 v-if="shouldMountPage(index)" 已停用，改为原生 lazy -->
           <img
             :src="pageSrc(index, url)"
             class="scroll-image"
             alt=""
             :style="{ opacity: blockNumAt(index) > 1 ? 0 : 1 }"
             :fetchpriority="index === pageIndex ? 'high' : 'low'"
+            crossorigin="anonymous"
             :draggable="false"
             loading="lazy"
             decoding="async"
             @load="onScrollPageLoad(index, $event)"
             @error="onPageError(index)" />
           <canvas
-            v-if="blockNumAt(index) > 1"
+            v-if="blockNumAt(index) > 1 && canvasNeeded(index)"
             class="scroll-image scroll-canvas" />
           <div v-if="pageStates[index] !== 'ok'" class="page-placeholder">
             <div v-if="showGif(index) && pageStates[index] !== 'failed'" class="page-gif" :style="gifStyle" />
@@ -1933,7 +1814,7 @@ onBeforeUnmount(() => {
   -webkit-user-select: none;
 }
 
-/* 滚动区铺满整屏、盖在控件下面：控件显隐不再改变视口高度，滚动条因此稳定 */
+/* 滚动区覆盖全屏 */
 .reader-scroll {
   position: absolute;
   inset: 0;
@@ -1962,7 +1843,7 @@ onBeforeUnmount(() => {
   touch-action: pan-y;
 }
 
-/* 放大时自己接管手势：禁用原生滚动，避免和拖拽打架 */
+/* 放大时禁用原生滚动 */
 .reader-scroll.zoomed {
   touch-action: none;
 }
@@ -1977,7 +1858,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;
-  /* 缩放只作用于漫画：翻页、缩放、平移全部由 JS 处理，避免浏览器把整页（含控制栏）放大 */
+  /* 缩放仅作用于漫画 */
   touch-action: none;
   overflow: hidden;
 }
@@ -2010,7 +1891,6 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  /* 宽高都撑满容器：图片的 100% 才有参照，不会被原图宽度顶成「放大」 */
   width: 100%;
   height: 100%;
   min-height: 100%;

@@ -17,10 +17,10 @@ use tauri::{AppHandle, Manager};
 use tracing::instrument;
 
 use crate::{
-    downloader::download_img_task::{calculate_block_num, decode_and_encode_img},
+    downloader::download_img_task::calculate_block_num,
     extensions::{AppHandleExt, EyreReportToMessage, PathIsImg},
     jm_client::IMAGE_DOMAIN,
-    types::{ChapterInfo, Comic, DownloadFormat},
+    types::{ChapterInfo, Comic},
     utils,
 };
 
@@ -195,7 +195,6 @@ impl ChapterSource {
         let url = prepared.urls.get(index).ok_or_eyre("页码超出范围")?.clone();
         let block_num = prepared.block_nums.get(index).copied().unwrap_or(0);
 
-        // 这里跑在自定义协议的独立线程上（不在 tokio runtime 里），所以可以 block_on
         tauri::async_runtime::block_on(fetch_remote_page(app, &url, block_num))
     }
 }
@@ -207,14 +206,10 @@ async fn fetch_remote_page(
     url: &str,
     block_num: u32,
 ) -> eyre::Result<(Bytes, &'static str)> {
-    // 阅读只看不存：统一按 JPEG 返回，结果比 PNG/WebP 快且体积小；下载目录仍按用户配置
-    let download_format = DownloadFormat::Jpeg;
     let jm_client = app.get_jm_client();
     let (img_data, src_format) = jm_client.get_img_data_and_format(url).await?;
 
-    // 切图还原交给前端 canvas（和官方 H5 一致），这里始终返回原始图片字节；
-    // 不再重新编码成 JPEG，避免额外的有损压缩
-    let _ = (block_num, download_format);
+    let _ = block_num;
     Ok((img_data, content_type_of_format(src_format)))
 }
 
@@ -308,7 +303,6 @@ pub(crate) fn read_cbz_pages(path: &Path) -> eyre::Result<Vec<String>> {
 }
 
 /// 目录下的子目录（跳过 `.下载中-` 临时目录），按文件名自然序
-/// - 快速阅读器扫描复用这一份，两边不再各写一遍「跳过临时目录 + 自然排序」
 pub(crate) fn list_subdirs(dir: &Path) -> eyre::Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
         .wrap_err(format!("读取目录`{}`失败", dir.display()))?
@@ -341,7 +335,6 @@ pub(crate) fn list_cbz_files(cbz_dir: &Path) -> eyre::Result<Vec<PathBuf>> {
 /// 收集这部漫画的章节
 /// - 导出目录：`cbz/` 下每个 cbz 是一话
 /// - 下载目录：每个直接子目录是一话
-/// - 兜底：漫画目录本身就是一堆图片
 fn collect_chapters(comic_dir: &Path) -> eyre::Result<Vec<(String, ChapterSource)>> {
     // 1) cbz
     let cbz_dir = comic_dir.join("cbz");
@@ -377,7 +370,6 @@ fn collect_chapters(comic_dir: &Path) -> eyre::Result<Vec<(String, ChapterSource
         return Ok(chapters);
     }
 
-    // 3) 兜底：目录本身就是图片
     let pages = list_images(comic_dir);
     if !pages.is_empty() {
         return Ok(vec![("全部图片".to_string(), ChapterSource::Dir { pages })]);
@@ -430,7 +422,6 @@ pub fn open_reader(
 }
 
 /// 打开在线阅读：没下载过的漫画也能看，图片实时从禁漫服务器取
-/// - 这里只登记章节，不请求任何图片地址，保证打开速度
 /// - 页数在打开具体章节时通过 `prepare_chapter` 才知道
 pub fn open_reader_remote(
     catalog: &ReaderState,
@@ -775,22 +766,17 @@ pub fn image_response(body: Vec<u8>, content_type: &str) -> tauri::http::Respons
     tauri::http::Response::builder()
         .status(tauri::http::StatusCode::OK)
         .header(tauri::http::header::CONTENT_TYPE, content_type)
-        // 同一个页面反复读时直接用缓存，避免重复解码传输
         .header(tauri::http::header::CACHE_CONTROL, "public, max-age=31536000")
-        // 允许前端取色（书脊按封面主色上色），否则画布被污染读不到像素
         .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
-/// 自定义协议没能及时给出响应时的兜底：wry 的 Android 端只等 10s 就把
 /// `recv_timeout` 的 `Err(Timeout)` unwrap 成 panic（release 是 panic=abort，整进程退出）。
-/// 这里先回 504，后台的取图/取封面继续跑并把结果写进缓存，前端稍后重试就能命中。
 pub fn timeout_response() -> tauri::http::Response<Vec<u8>> {
     tauri::http::Response::builder()
         .status(tauri::http::StatusCode::GATEWAY_TIMEOUT)
         .header(tauri::http::header::CONTENT_TYPE, "text/plain")
-        // 不能让浏览器缓存这个失败响应，否则重试永远命中 504
         .header(tauri::http::header::CACHE_CONTROL, "no-store")
         .body(b"comic protocol timeout".to_vec())
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
@@ -907,7 +893,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 导出目录的 cbz 也要能读（这里刻意用 Deflated 条目，验证 deflate 支持）
     #[test]
     fn handle_request_should_read_cbz_pages() {
         use std::io::Write;

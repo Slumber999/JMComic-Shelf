@@ -1,5 +1,4 @@
 /// 作者名的归一化：NFKC（全角转半角、兼容字符归一）+ 去首尾空白 + 内部连续空白压成一个空格。
-/// 收藏集合的 key、匹配用的名字都走这一套，避免同一作者因写法差异被当成两个
 export function normalizeAuthorName(name: string): string {
   return name.normalize('NFKC').trim().replace(/\s+/g, ' ')
 }

@@ -55,14 +55,11 @@ const APP_DATA_SECRET: &str = "185Hcomic3PAPP7R";
 
 const APP_VERSION: &str = "2.0.13";
 
-/// 自动重新登录失败后的冷却时间：这段时间内不再重登，免得请求一失败就反复登录
 const RELOGIN_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// 登录态 AVS 自己拿着，其余 cookie 交给 reqwest 的 jar
 /// - 禁漫对任何未登录请求都会下发一个游客 AVS，名字、域、路径跟登录态完全一样，
-///   jar 正是按这几项存取，谁后到谁覆盖。所以登录成功后把 AVS 记在这里，
 ///   取 cookie 时直接盖掉 jar 里的那份，游客 AVS 就顶不掉了
-/// - 登录态按域名隔离：每个域名存自己那份 AVS，换线后不会把旧域名的 AVS 发过去
 struct SessionCookieStore {
     jar: Jar,
     /// 域名 -> 登录态 AVS；没有记录表示该域名还没登录
@@ -84,7 +81,6 @@ fn parse_avs(text: &str) -> Option<String> {
     None
 }
 
-/// 登录态按域名隔离：key 统一成小写 host，避免端口/大小写差异对不上
 fn session_domain_key(domain: &str) -> String {
     domain
         .trim()
@@ -374,7 +370,6 @@ pub async fn probe_image_domain(client: &reqwest::Client, domain: &str) -> eyre:
 
 /// 代理配置校验（只检查地址格式，不测连通性）
 /// - 保存配置前先调这个：代理非法就不要写进配置文件，
-///   否则重启时建客户端会失败，应用直接起不来
 pub fn validate_proxy_settings(
     proxy_mode: &ProxyMode,
     proxy_host: &str,
@@ -389,7 +384,6 @@ pub fn validate_proxy_settings(
 }
 
 /// 按配置给客户端挂代理（API / 图片 / 测速三处建客户端共用这一份）
-/// - 代理地址非法时返回错误，而不是静默直连：否则用户以为走了代理，其实没走
 pub(crate) fn apply_proxy(
     builder: reqwest::ClientBuilder,
     config: &Config,
@@ -423,8 +417,6 @@ fn create_api_client_with_config(
         .build()
         .wrap_err("创建 API 客户端失败（请检查代理设置）")?;
 
-    // 同线路不再自动重试：单条线路最多花 3 秒就交给换线逻辑，
-    // 否则「超时 3s + 退避 1s + 再超时 3s」会把一条死线路拖到 7 秒
     Ok(reqwest_middleware::ClientBuilder::new(client).build())
 }
 
@@ -460,7 +452,6 @@ pub fn create_img_client(app: &AppHandle) -> eyre::Result<ClientWithMiddleware> 
     create_img_client_with_config(&config)
 }
 
-/// 启动时建客户端的通用兜底：代理配置万一不合法（比如用户手改了 config.json），
 /// 也绝不能让应用起不来 —— 先按配置建一次，失败就关掉代理重试，再失败就用裸客户端
 /// - `kind` 只用于日志文案（API / 图片），`build` 决定用哪套重试策略和 cookie 来源
 fn create_client_or_direct<F>(app: &AppHandle, kind: &str, build: F) -> ClientWithMiddleware
@@ -495,7 +486,6 @@ fn create_img_client_or_direct(app: &AppHandle) -> ClientWithMiddleware {
     create_client_or_direct(app, "图片", create_img_client_with_config)
 }
 
-/// 官方返回里 id / total_albums 有时是数字有时是字符串，这里都兼容
 fn json_to_i64(value: &serde_json::Value) -> i64 {
     value
         .as_i64()
@@ -565,7 +555,6 @@ fn parse_categories(value: &serde_json::Value) -> CategoryResp {
 
 /// 解密接口返回的 data 字段（AES-256-ECB + PKCS#7）
 /// - 接口偶尔会返回空内容或非 AES 数据（被劫持、token 过期、响应被截断），
-///   这里全部按错误返回，绝不能 panic：release 是 `panic = "abort"`，一 panic 整个应用就没了
 fn decrypt_data(ts: u64, data: &str) -> eyre::Result<String> {
     // 使用Base64解码传入的数据，得到AES-256-ECB加密的数据
     let aes256_ecb_encrypted_data = general_purpose::STANDARD
@@ -592,7 +581,6 @@ fn decrypt_data(ts: u64, data: &str) -> eyre::Result<String> {
         })
         .collect();
 
-    // 去除PKCS#7填充：填充长度必须是 1..=16 且不超过数据长度，否则说明数据/密钥不对
     let padding_length = *decrypted_data_with_padding
         .last()
         .ok_or_eyre("解密结果为空")? as usize;
@@ -685,7 +673,6 @@ mod decrypt_tests {
     fn decrypt_data_should_return_error_instead_of_panicking() {
         let ts = 1_700_000_000_u64;
 
-        // 空 data：以前这里 `.last().unwrap()` 会 panic
         assert!(decrypt_data(ts, "").is_err());
         // 不是 base64
         assert!(decrypt_data(ts, "not base64!!").is_err());

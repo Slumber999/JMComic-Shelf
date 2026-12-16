@@ -88,7 +88,6 @@ export function usePagerSwipe(options: {
       }
       dragging.value = true
     }
-    // 横滑时拦掉默认行为，页面不会跟着竖向滚
     event.preventDefault()
     const atStart = options.index.value === 0 && dx > 0
     const atEnd = options.index.value === options.count - 1 && dx < 0

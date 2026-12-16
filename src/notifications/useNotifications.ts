@@ -56,7 +56,6 @@ async function markNotificationRead(): Promise<boolean> {
   return true
 }
 
-/// 组件只读这里的 ref：状态由 AppContent 在登录/打开配置页时刷新
 export function useNotifications() {
   return { notification, markingRead, hasUnreadNotification, refreshNotifications, markNotificationRead }
 }

@@ -3,7 +3,6 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhBookOpen, PhCheckCircle } from '@phosphor-icons/vue'
 
 /// 3 列卡片放封面、标题和作者；分类/标记在 3 列下放不下，不显示
-/// eager 只给首屏前几张：其余一律懒加载，避免一页几十张同时发请求
 const props = withDefaults(
   defineProps<{
     image?: string
@@ -17,9 +16,7 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ select: []; longpress: [] }>()
 
-/// 长按进入选择模式；松手后的那次 click 必须吃掉，否则会顺手打开详情。
 /// 系统长按手势会先发 pointercancel（清掉定时器就永远进不了选择模式），
-/// 所以只在移动 / 松手时取消，并用 contextmenu 兜底（阻止系统菜单）。
 const LONG_PRESS_MS = 500
 const MOVE_TOLERANCE = 12
 let pressTimer: ReturnType<typeof setTimeout> | undefined
@@ -28,7 +25,6 @@ let pressY = 0
 /// 手指仍按着（系统长按会发 pointercancel，所以只认松手 / 移出）
 let pressActive = false
 let longPressed = false
-/// 长按后的这段时间里，任何 click 都只用来复位，避免再被当选中的一次点击
 let suppressClickUntil = 0
 const CLICK_SUPPRESS_MS = 1000
 let lastPointerType = ''
@@ -37,7 +33,6 @@ let lastPointerType = ''
 const imageFailed = ref(false)
 
 /// 封面按可见性挂载：只有进入视口（含四周 200px 预取）才挂 :src，
-/// 一屏之外的照片不会在列表 patch 时被一起请求
 const CARD_MARGIN = '800px'
 const cardEl = ref<HTMLElement>()
 const nearViewport = ref(false)
@@ -160,7 +155,6 @@ function onTouchMove(event: TouchEvent) {
   }
 }
 
-/// 长按的系统手势会发 contextmenu：用它兜底触发（鼠标右键不算长按）
 function onContextMenu() {
   if (lastPointerType === 'mouse') {
     return
@@ -215,7 +209,6 @@ onBeforeUnmount(() => {
       </span>
     </span>
     <span class="title" :title="title">{{ title }}</span>
-    <!-- 没有作者的条目（本地库存/历史）不渲染这一行，避免空行占位 -->
     <span v-if="author !== ''" class="author" :title="author">{{ author }}</span>
   </button>
 </template>

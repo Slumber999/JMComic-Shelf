@@ -1,7 +1,6 @@
 import { ref } from 'vue'
 
 /// 小说阅读进度：存在 localStorage 的 `novel:<nid>` 里，只精确到章节，
-/// 用来在详情页给「继续阅读」定位。与漫画进度（reader:<id>）分开存，避免 id 撞车。
 export interface NovelProgress {
   /// 章节下标（从 0 开始）
   chapter: number

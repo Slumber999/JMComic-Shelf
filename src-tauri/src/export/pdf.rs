@@ -120,7 +120,6 @@ pub fn pdf_chapters(app: &AppHandle, comic: &Comic, chapter_ids: Vec<i64>) -> ey
     // 获取指定已下载章节
     let downloaded_chapters = get_downloaded_chapters_by_ids(&comic.chapter_infos, &chapter_ids);
 
-    // 调用内部实现(用户主动选择，不跳过，不合并)
     pdf_internal(app, comic, downloaded_chapters, ExportSkipMode::None, false)
 }
 
@@ -233,7 +232,6 @@ fn pdf_internal(
         })
     })?;
 
-    // 标记为成功，后面drop时就不会发送CreateError事件
     create_error_event_guard.success = true;
 
     // 发送创建pdf完成事件
@@ -307,7 +305,6 @@ fn merge_pdf_files(
         current: 1,
     }
     .emit(app);
-    // 标记为成功，后面drop时就不会发送MergeError事件
     merge_error_event_guard.success = true;
     // 发送合并pdf完成事件
     let _ = ExportPdfEvent::MergeEnd {
@@ -337,7 +334,6 @@ pub(crate) fn create_pdf(image_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Re
             .wrap_err(format!("将`{}`读取到buffer失败", image_path.display()))?;
         let (width, height) = image::image_dimensions(&image_path)
             .wrap_err(format!("获取`{}`的尺寸失败", image_path.display()))?;
-        // lopdf 只认 jpeg/png；webp 等先解码再转 jpeg，否则整本合并会直接失败
         let image_stream = match lopdf::xobject::image_from(buffer) {
             Ok(stream) => stream,
             Err(_) => {
@@ -404,7 +400,6 @@ pub(crate) fn create_pdf(image_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Re
 
     doc.compress();
 
-    // 先存 `*.tmp` 再改名：中途失败不会留下半个 pdf
     let tmp_path = pdf_path.with_extension("pdf.tmp");
     if let Err(err) = doc.save(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -448,7 +443,6 @@ fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Res
     for chapter_pdf_path in chapter_pdf_paths {
         let mut chapter_doc = Document::load(&chapter_pdf_path)
             .wrap_err(format!("加载`{}`失败", chapter_pdf_path.display()))?;
-        // 重新编号这个章节PDF的对象，避免与doc的对象编号冲突
         chapter_doc.renumber_objects_with(doc.max_id);
         doc.max_id = chapter_doc.max_id + 1;
         // 获取这个章节PDF中的所有页面，并给第一个页面添加书签
@@ -481,7 +475,6 @@ fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Res
         match object.type_name().unwrap_or(b"") {
             b"Page" => {
                 if let Ok(page_dict) = object.as_dict_mut() {
-                    // 将页面对象的"Parent"字段设置为新建的"Pages"对象，这样这个页面就成为了"Pages"对象的子页面
                     page_dict.set("Parent", pages_id);
                     doc.objects.insert(object_id, object);
                 };
@@ -513,7 +506,6 @@ fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Res
 
     doc.compress();
 
-    // 先存 `*.tmp` 再改名：合并过程中失败不会留下半个 pdf
     let tmp_path = pdf_path.with_extension("pdf.tmp");
     if let Err(err) = doc.save(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);

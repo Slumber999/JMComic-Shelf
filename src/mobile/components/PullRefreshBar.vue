@@ -5,9 +5,7 @@ import { PULL_PHASE_KEY, PULL_REFRESH_OFFSET } from '../usePullRefresh.ts'
 import type { PullPhase } from '../usePullRefresh.ts'
 
 /// 下拉刷新指示条：0 高度占位 + transform/opacity 动画，全程只走合成层，不触发重排。
-/// 相位由 usePullRefresh 通过 provide 给出；拿不到时按 distance/refreshing 兜底。
 const props = withDefaults(defineProps<{ distance: number; refreshing: boolean; threshold?: number }>(), {
-  // 跟 usePullRefresh 的触发阈值保持一致，否则提示提前出现
   threshold: 80,
 })
 const { t } = useI18n()
@@ -55,7 +53,6 @@ const label = computed(() => {
 </template>
 
 <style scoped>
-/* 0 高度：指示条浮在内容上方，下拉时列表不会被推下去（不重排） */
 .pull-wrap {
   position: relative;
   height: 0;

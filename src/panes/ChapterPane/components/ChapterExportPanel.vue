@@ -24,7 +24,6 @@ const message = useMessage()
 
 // 注意：这个组件的脚本块是 tsx，props 只能用运行时对象写法：
 // 泛型写法里的尖括号会被 vue-jsx 当成 JSX 标签，导致整个模块 transform 失败。
-// 运行时写法类型一致，也不会踩这个坑。
 const props = defineProps({
   reload: { type: Function as PropType<() => void>, required: true },
 })

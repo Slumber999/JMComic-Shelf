@@ -446,7 +446,7 @@ class MainActivity : TauriActivity() {
             return "empty"
         }
         return try {
-            val bytes = Base64.decode(stripDataUrl(base64), Base64.DEFAULT)
+            val bytes = Base64.decode(stripDataUrl(base64), Base64.NO_WRAP)
             if (bytes.isEmpty()) {
                 return "decode"
             }

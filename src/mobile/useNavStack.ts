@@ -215,8 +215,6 @@ export function useNavStack(root: MobileScreen = 'search') {
   }
 
   onMounted(() => {
-    // 原生 MainActivity 的返回键不再看 WebView.canGoBack，而是直接调这个函数；
-    // 返回 true 表示已处理，原生不会再结束 Activity。
     ;(window as Window & { __jmBack?: () => boolean }).__jmBack = () => {
       handleBack()
       return true

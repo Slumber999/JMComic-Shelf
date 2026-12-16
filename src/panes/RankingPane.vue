@@ -84,7 +84,6 @@ async function reloadRanking() {
 }
 
 watch([rankingCategory, rankingOrder], async () => {
-  // 页码回到第 1 页时由下面的 watcher 请求，避免同一个查询发两次
   if (rankingPage.value !== 1) {
     rankingPage.value = 1
     return

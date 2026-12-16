@@ -11,7 +11,6 @@ pub(super) fn build_quick_reader(
     on_start: impl FnOnce(usize),
     mut on_file: impl FnMut(usize, usize, &str, &str),
 ) -> eyre::Result<Manifest> {
-    // 目标目录应当是唯一的（unique_out_dir 保证），这里再兜一层
     if out_dir.exists() {
         fs::remove_dir_all(out_dir).wrap_err(format!("清理旧的`{}`失败", out_dir.display()))?;
     }
@@ -25,7 +24,6 @@ pub(super) fn build_quick_reader(
     let mut used_names: Vec<String> = Vec::new();
 
     for comic in comics {
-        // 同名漫画加后缀，避免互相覆盖
         let mut comic_dir_name = safe_name(&comic.name);
         if used_names.contains(&comic_dir_name) {
             let mut index = 2;
@@ -209,7 +207,6 @@ pub(super) fn build_data_uri_manifest(
         for (file_name, bytes) in images {
             pages.push(to_data_uri(file_name, bytes));
             if cover.is_none() && images.len() > 1 {
-                // 用第一张图当封面（只在真正的页面里挑，避免用占位图）
                 cover = Some(pages[0].clone());
             }
         }
@@ -243,14 +240,12 @@ pub(super) fn build_data_uri_manifest(
 pub(super) fn render_html(manifest: &Manifest) -> eyre::Result<String> {
     let manifest_json = serde_json::to_string(manifest)
         .wrap_err("序列化清单失败")?
-        // 防止漫画名里出现 </script> 之类把页面搞坏
         .replace('<', "\\u003c");
 
     Ok(READER_HTML.replace("/*__MANIFEST__*/", &manifest_json))
 }
 
 pub(super) fn emit_progress(app: &AppHandle, current: usize, total: usize, comic: &str, chapter: &str) {
-    // 文件很多时按批上报，避免事件太密集
     if total > 200 && current % 20 != 0 && current != total {
         return;
     }

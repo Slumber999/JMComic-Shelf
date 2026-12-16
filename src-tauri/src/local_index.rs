@@ -2,8 +2,6 @@
 //!
 //! 之前 `create_id_to_dir_map` 每次调用都要 WalkDir 整个下载目录、再把每个元数据反序列化成
 //! `serde_json::Value` 取 id，而它被每次搜索 / 收藏翻页 / 每周必看 / 打开章节调用；
-//! `get_downloaded_comics` 也一样，搜索页一挂载就会为了标签云全量扫一次。
-//! 这里把结果做成带 TTL 的快照，命中时零 IO。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -238,7 +236,6 @@ pub fn comic_tags(app: &AppHandle, comic_id: i64) -> Option<Vec<String>> {
     snapshot(app).tags_by_id.get(&comic_id).cloned()
 }
 
-/// 下载目录里的元数据文件列表（get_downloaded_comics 复用，省掉一次 WalkDir）
 pub fn download_metadata_files(app: &AppHandle) -> Vec<(PathBuf, SystemTime)> {
     snapshot(app).download_metadata.clone()
 }
@@ -253,7 +250,6 @@ mod tests {
             "jmcomic-shelf-metadata-lite-{}.json",
             uuid::Uuid::new_v4()
         ));
-        // 真实的元数据里有一大堆用不到的字段（章节表、相关推荐），这里保证不会因为它们解析失败
         let json = r#"{
             "id": 123456,
             "name": "测试漫画",

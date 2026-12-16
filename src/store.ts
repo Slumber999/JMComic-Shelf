@@ -55,11 +55,9 @@ export const useStore = defineStore('store', () => {
   const downloadedComics = ref<Comic[]>([])
   // 阅读器目标：传 comic = 本地优先；只传 comicId = 可以从网络读；chapterIndex 可选（手机端直接定位章节）
   const readerTarget = ref<{ comic?: Comic; comicId?: number; chapterIndex?: number }>()
-  /// 正在打开的阅读目标：同一目标在打开过程中反复点只走一次（连点 5 次不再堆命令）
   const openingReaderKeys = reactive(new Set<string>())
   // 小说阅读目标：与 readerTarget 并列的另一套，同一时间只会显示其中一个
   const novelReaderTarget = ref<NovelReaderTarget>()
-  // 官方分类树 + 常用标签：整个会话只拉一次，避免重复请求和选项抖动
   const categoryResp = ref<CategoryResp>()
   // 本地库存读「下载目录」还是「导出目录」
   const localLibrarySource = ref<LocalLibrarySource>('DownloadDir')
@@ -82,7 +80,6 @@ export const useStore = defineStore('store', () => {
     currentTabName.value = 'novel'
   }
 
-  /// 在「详情」页签看这本漫画：清掉小说，避免两者抢同一个页签
   function pickComic(comic: Comic) {
     pickedComic.value = comic
     pickedNovel.value = undefined
@@ -106,11 +103,9 @@ export const useStore = defineStore('store', () => {
     return openingReaderKeys.has(readerKey(target))
   }
 
-  /// 打开阅读器：设置里开了「阅读器独立窗口」就开新窗口，否则用现在这种内嵌浮层。
   /// chapterIndex 是可选的起始章节（手机端用）；不传时阅读器按原有逻辑恢复进度
   async function openReader(target: { comic?: Comic; comicId?: number; chapterIndex?: number }) {
     const key = readerKey(target)
-    // 同一个目标正在打开：直接忽略重复点击（按钮也会被禁用，这里再兜一层）
     if (openingReaderKeys.has(key)) {
       return
     }

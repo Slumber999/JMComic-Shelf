@@ -81,7 +81,6 @@ pub async fn get_ranking(
     Ok(ranking_result)
 }
 
-/// 漫画评论（只读）：aid 传漫画 id 就是整本评论，不传就是全站最新评论；
 /// chapter_id 传某一话的章节 id 时取这一话的评论（官方评论按章节归档）
 #[tauri::command]
 #[specta::specta]
@@ -136,7 +135,6 @@ pub async fn send_comment(
         .map_err(|err| CommandError::from("发表评论失败", err))
 }
 
-/// 小说评论（只读）：官方 /forum 走 mode=novel + nid，返回结构和漫画评论一致
 #[tauri::command]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(nid = nid, page = page))]
@@ -436,7 +434,6 @@ pub fn reader_page_block_nums(app: AppHandle, token: u32) -> CommandResult<Vec<u
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(token = token))]
 pub async fn prepare_reader_chapter(app: AppHandle, token: u32) -> CommandResult<usize> {
-    // 打开章节要等图片地址 + 预热第一页：这里同样记进入/完成与线程
     let entered = crate::measure::enter("prepare_reader_chapter", &format!("token={token}"));
     let state = app.state::<ReaderState>();
     let result = crate::reader::prepare_chapter(&app, &state, token)

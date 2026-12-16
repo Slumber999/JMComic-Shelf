@@ -330,7 +330,6 @@ async function getFavourite(folderId: number, page: number, sort: FavoriteSort) 
   if (firstPage === undefined) {
     return
   }
-  // 越界页码会被服务端当成最后一页返回，按 id 去重，避免同一本重复出现
   const seenIds = new Set<number>()
   const list = pages
     .flatMap((data) => data.list)
@@ -501,7 +500,6 @@ async function clearTagFilter() {
   scrollListToTop(listRef.value)
 }
 
-/// 官方标签结果集整体替换：不用深响应式，省掉上千个 id 的代理开销
 function setOfficialTagSet(tag: string, ids: Set<number>, complete: boolean) {
   const next = new Map(officialTagSets.value)
   next.set(tag, { ids, complete })
@@ -552,7 +550,6 @@ async function startTagCheck() {
   }
   tagCheckFailed.value = 0
   tagCheckCancelled.value = false
-  // 官方通道要翻页，这段也得有进度提示（不然点完像卡住了）
   tagChecking.value = true
   try {
     await resolveOfficialTagSets(appliedTags.value)
@@ -572,7 +569,6 @@ async function continueTagCheck() {
   await scheduleTagCheck()
 }
 
-/// 桌面端不再弹确认框，直接开始核对
 async function scheduleTagCheck() {
   if (tagCheckQueue.value.length === 0) {
     return
@@ -626,10 +622,8 @@ const indexEstimate = computed(() => {
   return { total, pages: perPage > 0 ? Math.ceil(total / perPage) : 0 }
 })
 
-/// 本会话里已经明确取消过建立索引的收藏夹，不再重复弹提示
 const indexPromptDismissed = new Set<number>()
 
-/// 点搜索框且没有索引：说明索引是什么，确认后全量建立；取消过就不再打扰
 async function onSearchFocus() {
   if (indexBuilding.value) {
     return
@@ -721,7 +715,6 @@ function findScrollContainer(): HTMLElement | undefined {
 
 /// 距离底部 80px 以内就算到底了
 function checkListBottom() {
-  // 列表刚渲染完时还找不到滚动容器，这里补一次（内容出来后才量得准）
   if (scrollContainer === undefined) {
     scrollContainer = findScrollContainer()
     scrollContainer?.addEventListener('scroll', checkListBottom)
@@ -751,7 +744,6 @@ watch(listMode, async (entering) => {
     return
   }
   await nextTick()
-  // document 上的捕获监听是兜底：scroll 不冒泡，只有捕获阶段能听到内层容器的滚动
   document.addEventListener('scroll', checkListBottom, true)
   checkListBottom()
 })
@@ -797,7 +789,6 @@ async function loadNextBatch(): Promise<boolean> {
       }
     }
 
-    // 首批的第 1 页已经在上面取过，这里补齐到当前批次末页，保证每批 40 条；只请求到最后一页为止
     const firstPage = listPage.value + 1
     const batchEnd = (Math.floor(listPage.value / SERVER_PAGES_PER_PAGE) + 1) * SERVER_PAGES_PER_PAGE
     const lastPage = Math.min(batchEnd, listPageCount.value)

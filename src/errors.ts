@@ -2,7 +2,6 @@ import { t } from './i18n.ts'
 import type { CommandError } from './bindings.ts'
 import type { NotificationApi } from 'naive-ui'
 
-/// 后端只回错误码，文案在这里查表。
 ///
 /// 报错的三条规则（网络不稳时最要紧）：
 /// 1. 同一类错误短时间只提示一次，不重复刷屏
@@ -121,7 +120,6 @@ function enqueue(item: PendingError): void {
 /// 合并窗口结束时只弹一条：
 /// - 只有一条：照原来的「哪件事失败了 + 原因」
 /// - 多条同属网络：合成一条「网络不稳定」
-/// - 多种类型混在一起：合成一条通用提示，避免同时弹三四条
 function flush(): void {
   const items = pending.splice(0, pending.length)
   if (items.length === 0 || notifier === undefined) return

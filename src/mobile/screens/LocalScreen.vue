@@ -92,7 +92,6 @@ const {
   exportZip,
 } = useZipExport()
 
-// 选择模式下按返回键只退出选择模式（外壳按当前屏来问，别的屏不会顶掉这块登记）
 onMounted(() => registerSelection('local', { active: () => selecting.value, exit }))
 onBeforeUnmount(() => registerSelection('local'))
 
@@ -122,7 +121,6 @@ function sortByRank(list: Comic[], rank: Map<number, number>): Comic[] {
 /// 排序方式：只作用于「下载的」页签。收藏顺序 = 按收藏索引（最新收藏在前）；
 /// 下载顺序 = 后端 get_local_comics 返回的原始顺序——后端 get_downloaded_comics 已经按
 /// 元数据文件的 mtime 倒序返回（本地索引里没有单独的下载时间字段，Comic 上也没有），
-/// 所以这里直接沿用后端顺序，不自己猜 mtime
 const SORT_MODE_KEY = 'local:sortMode'
 type LocalSortMode = 'favorite' | 'download'
 
@@ -141,7 +139,6 @@ function readSortMode(): LocalSortMode {
 const sortMode = ref<LocalSortMode>(readSortMode())
 
 /// 后端返回时的名次（0 = 最新下载 / 最近更新元数据的那本）；列表重载时一起更新，
-/// 排序只读这份名次，所以不会被收藏顺序的重排影响
 const downloadOrder = ref<Map<number, number>>(new Map())
 
 /// 两个页签共用同一套排序：下载目录的「下载」用后端 mtime 顺序，
@@ -151,7 +148,6 @@ const orderedComics = computed(() =>
 )
 
 /// 按钮上直接写当前排序方式（不只靠图标），点一下在两种之间切换。
-/// 文案只放在这里：这是移动端本地库存专属的排序，不改桌面共用的 locales（桌面用不到）
 const sortLabels = computed(() => {
   const zhTW = locale.value === 'zh-TW'
   return {
@@ -160,7 +156,6 @@ const sortLabels = computed(() => {
   }
 })
 
-/// 换排序后回到第一页，否则停在原页码上看不出顺序变了
 function toggleSortMode() {
   sortMode.value = sortMode.value === 'favorite' ? 'download' : 'favorite'
   try {
@@ -215,7 +210,6 @@ const shelfBooks = computed<ShelfBook[]>(() =>
   })),
 )
 
-/// 打开动画：封面先飞到中央翻开，本地漫画才不会「秒开」看不到过渡
 const flightBook = ref<ShelfBook | null>(null)
 const flightStyle = ref<Record<string, string>>({})
 const flying = ref(false)
@@ -465,7 +459,6 @@ function finishPdfSheet(result: { ids: number[]; split: boolean } | undefined) {
   pdfSheetResolve = undefined
 }
 
-// 直接点叉/取消关掉弹窗也要结束等待，避免一直显示「正在导出 PDF」
 watch(pdfSheetShowing, (showing) => {
   if (!showing && pdfSheetResolve !== undefined) {
     const resolve = pdfSheetResolve

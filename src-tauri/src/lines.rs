@@ -3,8 +3,6 @@
 //! - **API 线路**：设置页可以一键对官方 6 条线路做轻量测速（并发请求 `/categories`），按延迟排序后选用最快的；
 //!   请求失败时按运行时顺序自动换线（见 jm_client::client 的 jm_request）
 //! - **图片线路**：默认 host 是 `IMAGE_DOMAIN`，某条图片 CDN 挂掉就会出现「能搜到但下载 0 进度」
-//!   （issue #195）。这里维护一个运行时的线路健康顺序：失败自动换下一条，成功的那条会被记到最前面，
-//!   之后的图片就直接走它，不会每张图都先超时一次
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -29,7 +27,6 @@ pub const IMAGE_LINE_DOMAINS: [&str; 6] = [
     "cdn-msp3.18comic.vip",
 ];
 
-/// 测速超时时间：线路不通时要尽快失败，不然测速会卡很久
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 运行时线路顺序，第 0 个就是当前正在用的
@@ -82,7 +79,6 @@ pub fn mark_image_line_ok(domain: &str) {
     order.insert(0, known);
 }
 
-/// 某条线路失败：挪到最后，本次会话内不再优先尝试
 pub fn mark_image_line_failed(domain: &str) {
     let mut order = IMAGE_LINE_ORDER.write();
     if let Some(index) = order.iter().position(|d| *d == domain) {
@@ -110,7 +106,6 @@ pub fn has_active_api_line() -> bool {
     API_LINE_ACTIVE.read().is_some()
 }
 
-/// 当前该用的 API 域名：运行时换过线就用换过的，否则用配置里选的
 pub fn active_api_domain(configured: &str) -> String {
     API_LINE_ACTIVE
         .read()
@@ -118,7 +113,6 @@ pub fn active_api_domain(configured: &str) -> String {
         .unwrap_or_else(|| configured.to_string())
 }
 
-/// 上次成功线路的落盘文件：冷启动直接用这条，避免第一条请求先等一条挂掉的线路超时
 const API_LINE_FILE: &str = "api-line.json";
 
 #[derive(Serialize, Deserialize)]
@@ -149,7 +143,6 @@ pub fn mark_api_line_ok_and_persist(app: &AppHandle, domain: &str) {
     let _ = std::fs::write(dir.join(API_LINE_FILE), text);
 }
 
-/// 某条 API 线路失败（连接/TLS/超时/5xx）：熔断窗口内其它请求不再试它
 pub fn mark_api_line_failed(domain: &str) {
     API_LINE_FAILED_AT
         .write()
@@ -214,7 +207,6 @@ fn all_api_line_candidates(active: &str) -> Vec<String> {
     all
 }
 
-/// 跳过熔断窗口内的线路；全部线路都在熔断时放行全部，避免把应用锁死
 fn select_api_line_candidates(
     all: &[String],
     failed_at: &HashMap<String, Instant>,
@@ -305,7 +297,6 @@ mod tests {
         assert_eq!(candidates.len(), IMAGE_LINE_DOMAINS.len());
         assert!(candidates.contains(&first));
 
-        // 失败后挪到最后，但不会丢
         mark_image_line_failed(second);
         assert_eq!(active_image_domain(), first);
         assert_eq!(*IMAGE_LINE_ORDER.read().last().unwrap(), second);
@@ -329,13 +320,11 @@ mod tests {
         let unique: std::collections::HashSet<_> = candidates.iter().collect();
         assert_eq!(unique.len(), candidates.len());
 
-        // 自定义线路也排第一，后面用官方线路兜底
         let custom = api_line_candidates("custom.example.com");
         assert_eq!(custom.len(), API_LINE_MAX_ATTEMPTS);
         assert_eq!(custom[0], "custom.example.com");
         assert!(custom[1..].iter().all(|domain| known(domain)));
 
-        // 空值不会产出空线路
         let empty = api_line_candidates("  ");
         assert_eq!(empty.len(), API_LINE_MAX_ATTEMPTS);
         assert!(empty.iter().all(|domain| !domain.is_empty()));

@@ -2,9 +2,7 @@
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB']
 
 export type FormatBytesOptions = {
-  /// 固定小数位；不给就按数值自适应：>= 100 不留小数，否则 1 位
   digits?: number
-  /// 不足 1KB 时也保留一位小数；默认取整，避免出现 "5.0 B"
   decimalBytes?: boolean
   /// 最大单位下标，再大也停在这个单位上（日志目录只显示到 MB）
   maxUnitIndex?: number

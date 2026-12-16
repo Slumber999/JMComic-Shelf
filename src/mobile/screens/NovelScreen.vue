@@ -103,7 +103,6 @@ function openNovel(item: NovelMeta) {
   emit('navigate', 'detail', { novel: item })
 }
 
-/// 位置记忆的上下文：搜索词变了，旧页码和滚动位置都不再用
 function memoryContext(): string {
   return JSON.stringify({ query: activeQuery.value })
 }
@@ -123,7 +122,6 @@ async function refresh() {
 
 const { pullDistance, refreshing } = usePullRefresh(refresh)
 
-/// 有没有接管过别的页面代填的搜索词：接管了就不要再拉默认列表，否则两边会互相覆盖
 let searchedFromPending = false
 
 // 小说详情点了作者/标签：填进搜索框并直接搜

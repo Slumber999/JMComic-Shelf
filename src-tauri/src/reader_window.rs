@@ -28,7 +28,6 @@ pub struct ReaderWindowTargetState(RwLock<Option<ReaderWindowTarget>>);
 
 /// 主窗口**启动时**的尺寸（逻辑像素）
 /// - 阅读窗口按它开，而不是按主窗口当时的尺寸；
-///   这样主窗口中途被拉大/换网格档位，已经开着的阅读窗口也不会跟着变
 #[derive(Default)]
 pub struct MainWindowInitialSize(RwLock<Option<(f64, f64)>>);
 
@@ -68,7 +67,6 @@ fn open_reader_window_platform(app: &AppHandle, target: &ReaderWindowTarget) -> 
     Ok(())
 }
 
-/// 移动端只有一个 WebView，阅读器走内嵌浮层；这里明确报错让前端回落
 #[cfg(mobile)]
 fn open_reader_window_platform(
     _app: &AppHandle,

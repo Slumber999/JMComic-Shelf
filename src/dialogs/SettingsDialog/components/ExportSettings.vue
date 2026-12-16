@@ -28,7 +28,6 @@ const quickReaderDialogShowing = ref<boolean>(false)
 
 const message = useMessage()
 
-/// 导出目录只能在这里改（本地库存页改成只读展示了）
 async function selectExportDir() {
   if (store.config === undefined) {
     return
