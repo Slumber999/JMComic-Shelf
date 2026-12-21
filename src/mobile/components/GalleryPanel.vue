@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { PhBooks, PhCrop, PhSquaresFour, PhTrash } from '@phosphor-icons/vue'
+import { PhArrowUp, PhBooks, PhCrop, PhSquaresFour, PhTrash } from '@phosphor-icons/vue'
 import { useDialog, useMessage } from 'naive-ui'
 import { commands, type GalleryItem } from '../../bindings.ts'
 import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { PROTOCOL_BASE } from '../../reader/protocol.ts'
 import { useOverlayLayer } from '../useNavStack.ts'
+import { useScreenScroll } from '../useScrollHost.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 
 /// 画廊浏览模式：单列下滑 / 双列下滑
@@ -29,6 +30,7 @@ const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarge
 const { t } = useI18n()
 const message = useMessage()
 const dialog = useDialog()
+const { scrollToTop } = useScreenScroll()
 
 const items = ref<GalleryItem[]>([])
 const loading = ref(false)
@@ -524,15 +526,25 @@ onMounted(() => void load())
   <section class="gallery">
     <div class="meta-row">
       <span class="count">{{ t('mobile.galleryCount', { count: items.length }) }}</span>
-      <button
-        class="mode"
-        type="button"
-        :aria-label="modeLabel"
-        :title="modeLabel"
-        @click="toggleMode">
-        <ph-books v-if="mode === 'single'" :size="16" />
-        <ph-squares-four v-else :size="16" />
-      </button>
+      <div class="meta-actions">
+        <button
+          class="mode"
+          type="button"
+          :aria-label="modeLabel"
+          :title="modeLabel"
+          @click="toggleMode">
+          <ph-books v-if="mode === 'single'" :size="16" />
+          <ph-squares-four v-else :size="16" />
+        </button>
+        <button
+          class="back-top"
+          type="button"
+          :aria-label="t('mobile.backTop')"
+          :title="t('mobile.backTop')"
+          @click="scrollToTop">
+          <ph-arrow-up :size="16" />
+        </button>
+      </div>
     </div>
 
     <div v-if="loading" class="empty">{{ t('common.loading') }}</div>
@@ -646,9 +658,22 @@ onMounted(() => void load())
 }
 
 .meta-row {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  margin: 0 -8px;
+  padding: 6px 8px;
+  background: #f5f5f6;
+  box-shadow: 0 1px 0 #ececec;
+}
+
+.meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .count {
@@ -656,7 +681,8 @@ onMounted(() => void load())
   font-size: 12px;
 }
 
-.mode {
+.mode,
+.back-top {
   display: flex;
   align-items: center;
   justify-content: center;

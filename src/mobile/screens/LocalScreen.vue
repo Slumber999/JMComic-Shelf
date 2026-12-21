@@ -1009,10 +1009,17 @@ onBeforeUnmount(() => {
 }
 
 .meta-row {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin: 0 -8px;
+  padding: 6px 8px;
+  background: #f5f5f6;
+  box-shadow: 0 1px 0 #ececec;
 }
 
 .count {

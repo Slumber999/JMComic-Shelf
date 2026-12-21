@@ -26,7 +26,7 @@ const { t } = useI18n()
 .selection-bar {
   position: sticky;
   top: 0;
-  z-index: 3;
+  z-index: 10;
   display: flex;
   flex-direction: column;
   gap: 6px;

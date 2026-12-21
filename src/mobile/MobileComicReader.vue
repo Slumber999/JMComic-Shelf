@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
 import type { Comic, ReaderComic } from '../bindings.ts'
-import { PhCheck, PhColumns, PhHandSwipeLeft, PhHandSwipeRight, PhRows, PhX } from '@phosphor-icons/vue'
+import { PhCheck, PhHandSwipeLeft, PhHandSwipeRight, PhX } from '@phosphor-icons/vue'
 import { useMessage } from 'naive-ui'
 import { useI18n } from '../i18n.ts'
 import { showError } from '../errors.ts'
@@ -116,10 +116,7 @@ const handLabel = computed(() =>
 function toggleHand() {
   setReaderHand(readerHand.value === 'left' ? 'right' : 'left')
 }
-const modeLabel = computed(() =>
-  readingMode.value === 'scroll' ? t('mobile.readerScrollShort') : t('mobile.readerPagedShort'),
-)
-const modeIcon = computed(() => (readingMode.value === 'scroll' ? PhRows : PhColumns))
+
 const commentTarget = computed<CommentTarget | undefined>(() =>
   comicId.value === 0 ? undefined : { kind: 'comic', id: comicId.value },
 )
@@ -708,22 +705,6 @@ function onPagedImageLoad(event: Event) {
     }
   }
   setPageStateByUrl(pageUrls.value[pageIndex.value] ?? '', 'ok')
-}
-
-function setMode(mode: ReadingMode) {
-  if (readingMode.value === mode) {
-    return
-  }
-  readingMode.value = mode
-  void nextTick(() => {
-    scrollToCurrentPage()
-    syncGifObserver()
-  })
-  showBar()
-}
-
-function toggleMode() {
-  setMode(readingMode.value === 'scroll' ? 'paged' : 'scroll')
 }
 
 const readChapterSet = computed(() => getReadChapters(comicId.value))
@@ -1714,10 +1695,6 @@ onBeforeUnmount(() => {
         <button class="tool" type="button" @click="showing = false">
           <ph-x :size="22" />
           <span>{{ t('mobile.back') }}</span>
-        </button>
-        <button class="tool" type="button" @click="toggleMode">
-          <component :is="modeIcon" :size="22" />
-          <span>{{ modeLabel }}</span>
         </button>
         <!-- 收藏复用桌面 FavoriteButton（纯图标），间距靠下面的 .favorite-tool 压平 -->
         <div v-if="comicId !== 0" class="tool favorite-tool">

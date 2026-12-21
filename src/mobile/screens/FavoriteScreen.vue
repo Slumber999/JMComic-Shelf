@@ -796,8 +796,12 @@ function cancelTagFetch() {
 }
 
 async function toggleTagsDrawer() {
-  tagsExpanded.value = !tagsExpanded.value
-  if (!tagsExpanded.value) {
+  const next = !tagsExpanded.value
+  tagsExpanded.value = next
+  if (next) {
+    groupsExpanded.value = false
+  }
+  if (!next) {
     return
   }
   if (tagIndex.value === null) {
@@ -919,7 +923,11 @@ async function backfillGroupMeta(groupId: string) {
 }
 
 function toggleGroupsDrawer() {
-  groupsExpanded.value = !groupsExpanded.value
+  const next = !groupsExpanded.value
+  groupsExpanded.value = next
+  if (next) {
+    tagsExpanded.value = false
+  }
 }
 
 /// 建组 / 加入时把标题和作者一起存下来，分组视图就不用再拉整个收藏夹
@@ -999,6 +1007,7 @@ function createGroupFromSelection() {
       createFavoriteGroup(name, comicIds, groupMetaFor(comicIds))
       // 建完顺手展开抽屉，能立刻看到新分组的四宫格
       groupsExpanded.value = true
+  tagsExpanded.value = false
       message.success(t('favorite.groups.createSuccess', { name, count: comicIds.length }))
       exit()
     },
@@ -1896,21 +1905,36 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 分组抽屉：默认收起，展开才占列表空间；只在「全部」收藏夹出现 -->
-        <div v-if="showGroupDrawer" class="group-drawer">
-          <button
-            class="group-toggle"
-            type="button"
-            :aria-expanded="groupsExpanded"
-            @click="toggleGroupsDrawer">
-            <ph-folder-simple :size="14" />
-            <span>{{ t('favorite.groups.toggle', { count: groups.length }) }}</span>
-            <span class="drawer-action">
-              {{ groupsExpanded ? t('common.collapse') : t('common.expand') }}
-            </span>
-          </button>
+        <div class="filter-drawer" :class="{ 'groups-open': groupsExpanded, 'tags-open': tagsExpanded }">
+          <div class="filter-tabs">
+            <button
+              v-if="showGroupDrawer"
+              class="filter-tab group-tab"
+              :class="{ open: groupsExpanded }"
+              type="button"
+              :aria-expanded="groupsExpanded"
+              @click="toggleGroupsDrawer">
+              <ph-folder-simple :size="14" />
+              <span>{{ t('favorite.groups.toggle', { count: groups.length }) }}</span>
+            </button>
+            <button
+              class="filter-tab tag-tab"
+              :class="{ open: tagsExpanded }"
+              type="button"
+              :aria-expanded="tagsExpanded"
+              @click="toggleTagsDrawer">
+              <ph-tag :size="14" />
+              <span>
+                {{
+                  selectedTags.length > 0
+                    ? t('mobile.tagsSelected', { count: selectedTags.length })
+                    : t('mobile.tagFilter')
+                }}
+              </span>
+            </button>
+          </div>
 
-          <div v-if="groupsExpanded" class="group-panel">
+          <div v-if="groupsExpanded && showGroupDrawer" class="group-panel">
             <div v-if="groups.length > 0" class="group-grid">
               <favorite-group-card
                 v-for="group in groups"
@@ -1921,25 +1945,8 @@ onBeforeUnmount(() => {
                 @open="openGroup(group.id)" />
             </div>
           </div>
-        </div>
 
-        <!-- 标签抽屉：默认收起，展开后才读索引与缓存；建立索引有确认和进度 -->
-        <div class="tag-drawer">
-          <button class="tag-toggle" type="button" :aria-expanded="tagsExpanded" @click="toggleTagsDrawer">
-            <ph-tag :size="14" />
-            <span>
-              {{
-                selectedTags.length > 0
-                  ? t('mobile.tagsSelected', { count: selectedTags.length })
-                  : t('mobile.tagFilter')
-              }}
-            </span>
-            <span class="drawer-action">
-              {{ tagsExpanded ? t('common.collapse') : t('common.expand') }}
-            </span>
-          </button>
-
-          <div v-if="tagsExpanded" class="tag-panel">
+          <div v-if="tagsExpanded && !groupsExpanded" class="tag-panel">
             <template v-if="tagIndex === null">
               <div class="tag-no-index">
                 <span>{{ t('favorite.tags.noIndex') }}</span>
@@ -2176,9 +2183,87 @@ onBeforeUnmount(() => {
   font-size: 11px;
 }
 
-.tag-drawer {
+.filter-drawer {
+  --curve: 12px;
+  margin-top: -4px;
+  background: transparent;
+}
+
+.filter-tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.filter-tab {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid #e8e8e8;
+  position: relative;
   border-radius: 12px;
   background: #fff;
+  color: #555;
+  font-size: 13px;
+  text-align: left;
+}
+
+.filter-tab.open {
+  border-bottom: 0;
+  border-left-color: transparent;
+  border-right-color: transparent;
+  padding-bottom: 10px;
+  color: #333;
+  font-weight: 600;
+}
+
+.filter-tab.group-tab.open,
+.filter-tab.tag-tab.open {
+  border-radius: 12px 12px 0 0;
+}
+
+.filter-drawer .group-panel,
+.filter-drawer .tag-panel {
+  margin-top: var(--curve);
+  padding: 10px 12px 12px;
+  border-radius: 0 0 12px 12px;
+  background: #fff;
+}
+
+.filter-drawer.groups-open .group-panel {
+  border-top-left-radius: 0;
+  border-top-right-radius: 12px;
+}
+
+.filter-drawer.tags-open .tag-panel {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 0;
+}
+
+.filter-drawer.tags-open .tag-tab::after,
+.filter-drawer.groups-open .group-tab::after {
+  position: absolute;
+  top: 100%;
+  z-index: 4;
+  height: var(--curve);
+  background: #fff;
+  content: '';
+}
+
+.filter-drawer.tags-open .tag-tab::after {
+  right: 0;
+  left: calc(-1 * var(--curve) - 1px);
+  -webkit-mask: radial-gradient(circle at 0 0, transparent 0 var(--curve), #000 var(--curve));
+  mask: radial-gradient(circle at 0 0, transparent 0 var(--curve), #000 var(--curve));
+}
+
+.filter-drawer.groups-open .group-tab::after {
+  right: calc(-1 * var(--curve) - 1px);
+  left: 0;
+  -webkit-mask: radial-gradient(circle at 100% 0, transparent 0 var(--curve), #000 var(--curve));
+  mask: radial-gradient(circle at 100% 0, transparent 0 var(--curve), #000 var(--curve));
 }
 
 .tag-toggle {

@@ -9,16 +9,17 @@ const props = defineProps<{
   year: number
   month: number
   timeEnabled: boolean
-  /// 有屏蔽词时这个按钮变橙，跟旁边几个 chip 的选中态一致
-  blockActive: boolean
+  includeActive: boolean
+  excludeActive: boolean
+  searchMode: boolean
 }>()
 const emit = defineEmits<{
   'select-sort': [value: SearchSort]
   'select-year': [value: number]
   'select-month': [value: number]
   'reset-time': []
-  /// 打开屏蔽标签面板
-  'open-block': []
+  'toggle-include': []
+  'toggle-exclude': []
 }>()
 
 const { t } = useI18n()
@@ -58,9 +59,14 @@ const timeActive = computed(() => props.year !== 0 || props.month !== 0)
       @click="emit('select-sort', option.value)">
       {{ option.label }}
     </button>
-    <button class="chip" :class="{ active: blockActive }" type="button" @click="emit('open-block')">
-      {{ t('search.blockTags') }}
-    </button>
+    <template v-if="searchMode">
+      <button class="chip" :class="{ active: includeActive }" type="button" @click="emit('toggle-include')">
+        {{ t('search.includeTags') }}
+      </button>
+      <button class="chip" :class="{ active: excludeActive }" type="button" @click="emit('toggle-exclude')">
+        {{ t('search.excludeTags') }}
+      </button>
+    </template>
     <button
       class="chip time"
       :class="{ active: timeOpen || timeActive }"

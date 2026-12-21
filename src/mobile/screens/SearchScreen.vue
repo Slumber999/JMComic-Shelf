@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { useSearchBlock } from '../../searchBlock.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { commands } from '../../bindings.ts'
@@ -26,8 +25,9 @@ import ListStatus from '../components/ListStatus.vue'
 import MobilePager from '../components/MobilePager.vue'
 import PullRefreshBar from '../components/PullRefreshBar.vue'
 import SearchFilters from '../components/search/SearchFilters.vue'
-import MobileSheet from '../components/MobileSheet.vue'
 import SearchHistory from '../components/search/SearchHistory.vue'
+import SearchTagGroups from '../components/search/SearchTagGroups.vue'
+import MobileSheet from '../components/MobileSheet.vue'
 import { clearListCache, readListCache, writeListCache } from '../listCache.ts'
 import { measureBeacon } from '../measure.ts'
 import { clearListMemory, readListMemory, useListMemory } from '../listMemory.ts'
@@ -353,7 +353,6 @@ const topCategories = computed(() => {
 const tagBlocks = computed(() =>
   (categoryResp.value?.blocks ?? []).map((block) => ({ ...block, content: sortTags(block.content) })),
 )
-const hasTags = computed(() => tagBlocks.value.some((block) => block.content.length > 0))
 
 const isIdle = computed(() => mode.value === 'idle')
 const isNovelMode = computed(() => mode.value === 'novel')
@@ -374,19 +373,18 @@ const pageCount = computed(() =>
 )
 /// 小说接口一次返回整份列表，页码在本地切
 const displayNovels = computed(() => slicePage(novels.value, page.value, LIST_PAGE_SIZE))
-const blockSheetShowing = ref(false)
-
-const {
-  words: blockedWords,
-  manual: manualWords,
-  groups: blockGroups,
-  input: blockInput,
-  visible: visibleResults,
-  toggle: toggleBlockedWord,
-  toggleManual: toggleManualWord,
-  forgetManual: forgetManualWords,
-  add: addBlockedWord,
-} = useSearchBlock(() => results.value, () => tagBlocks.value)
+const tagOperatorMode = ref<'include' | 'exclude' | null>(null)
+const operatorSheetShowing = ref(false)
+const operatorSelectedTags = computed(() => {
+  const mode = tagOperatorMode.value
+  if (mode === null) return []
+  const prefix = mode === 'include' ? '+' : '-'
+  return keyword.value
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.startsWith(prefix))
+    .map((token) => token.slice(1))
+})
 
 const listLength = computed(() => (isNovelMode.value ? novels.value.length : results.value.length))
 
@@ -662,6 +660,9 @@ function openNovel(novel: NovelMeta) {
 /// 进入结果态时重置手动状态，标签区回到默认收起
 function enterMode(next: ListMode) {
   mode.value = next
+  if (next !== 'search') {
+    tagOperatorMode.value = null
+  }
   beginSearchSession()
   tagManualOpen.value = undefined
   activeCategory.value = undefined
@@ -879,7 +880,44 @@ function toggleUnrated() {
 
 /// 标签是单选：点一下立即按它搜，替换当前条件
 function onTagClick(tag: string) {
+  tagOperatorMode.value = null
   selectTag(tag)
+}
+
+function toggleTagOperator(mode: 'include' | 'exclude') {
+  if (tagOperatorMode.value === mode && operatorSheetShowing.value) {
+    operatorSheetShowing.value = false
+    return
+  }
+  tagOperatorMode.value = mode
+  operatorSheetShowing.value = true
+}
+
+function onOperatorSheetShowing(value: boolean) {
+  operatorSheetShowing.value = value
+  if (!value) {
+    tagOperatorMode.value = null
+  }
+}
+
+/// 包含/排除：操作搜索关键词，而不是本地隐藏结果
+function applyOperatorTag(tag: string) {
+  const mode = tagOperatorMode.value
+  if (mode === null) return
+  const token = (mode === 'include' ? '+' : '-') + tag
+  let tokens = keyword.value.trim().split(/\s+/).filter(Boolean)
+  if (tokens.includes(token)) {
+    tokens = tokens.filter((item) => item !== token)
+  } else {
+    tokens = tokens.filter((item) => item !== `+${tag}` && item !== `-${tag}`)
+    tokens.push(token)
+  }
+  keyword.value = tokens.join(' ')
+  if (keyword.value.trim() === '') {
+    resetToInitial()
+    return
+  }
+  submitSearch()
 }
 
 async function loadFavoriteTags() {
@@ -1019,6 +1057,7 @@ function resetToInitial() {
   failed.value = false
   loading.value = false
   mode.value = 'idle'
+  tagOperatorMode.value = null
   endSearchSession()
   // 回到未搜索态：清掉手动状态，标签区自动展开
   tagManualOpen.value = undefined
@@ -1418,12 +1457,16 @@ onBeforeUnmount(() => {
         :year="yearSelected"
         :month="monthSelected"
         :time-enabled="mode === 'search'"
-        :block-active="blockedWords.length > 0"
+        :include-active="tagOperatorMode === 'include'"
+        :exclude-active="tagOperatorMode === 'exclude'"
+        :search-mode="mode === 'search'"
         @select-sort="selectSort"
         @select-year="selectYear"
         @select-month="selectMonth"
         @reset-time="resetTimeFilter"
-        @open-block="blockSheetShowing = true" />
+        @toggle-include="toggleTagOperator('include')"
+        @toggle-exclude="toggleTagOperator('exclude')" />
+
 
     </div>
 
@@ -1444,61 +1487,16 @@ onBeforeUnmount(() => {
         </span>
         <span class="drawer-action">{{ drawerLabel }}</span>
       </button>
-      <div v-if="drawerOpen" class="tag-groups">
-        <div v-for="block in tagBlocks" :key="block.title" class="tag-group">
-          <span class="tag-group-title">{{ block.title }}</span>
-          <div class="tag-list">
-            <button
-              v-for="tag in block.content"
-              :key="tag"
-              class="tag"
-              :class="{ current: selectedTags.includes(tag) }"
-              type="button"
-              @click="onTagClick(tag)">
-              {{ tag }}
-            </button>
-          </div>
-        </div>
-        <p v-if="!hasTags" class="tag-empty">{{ t('mobile.tagsUnavailable') }}</p>
-
-        <!-- 官方用户收藏标签：本地标签上方，点一下同样发起搜索 -->
-        <div v-if="favoriteTags.length > 0" class="tag-group">
-          <span class="tag-group-title">{{ t('mobile.favoriteTags') }}</span>
-          <div class="tag-list">
-            <button
-              v-for="tag in favoriteTags"
-              :key="tag"
-              class="tag"
-              :class="{ current: selectedTags.includes(tag) }"
-              type="button"
-              @click="onTagClick(tag)">
-              {{ tag }}
-            </button>
-          </div>
-        </div>
-        <!-- 本地标签（下载目录 + 导出目录），和官方标签一样点一下即搜索 -->
-        <div v-if="localTags.length > 0" class="tag-group">
-          <span class="tag-group-title">{{ t('downloaded.localTags') }}</span>
-          <div class="tag-list">
-            <button
-              v-for="tag in localTags"
-              :key="tag.name"
-              class="tag"
-              :class="{ current: selectedTags.includes(tag.name) }"
-              type="button"
-              @click="onTagClick(tag.name)">
-              {{ tag.name }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 单标签搜索 -->
-        <div v-if="selectedTags.length > 0" class="tag-actions">
-          <button class="tag-clear" type="button" @click="selectedTags = []">
-            {{ t('search.resetFilters') }}
-          </button>
-        </div>
-      </div>
+      <search-tag-groups
+        v-if="drawerOpen"
+        :blocks="tagBlocks"
+        :favorite-tags="favoriteTags"
+        :local-tags="localTags"
+        :selected="selectedTags"
+        :empty-text="t('mobile.tagsUnavailable')"
+        :clear-text="t('search.resetFilters')"
+        @select="onTagClick"
+        @clear="selectedTags = []" />
     </div>
 
     <!-- 列表区只在结果态出现；空闲态停在搜索框 + 标签区 -->
@@ -1536,7 +1534,7 @@ onBeforeUnmount(() => {
           ref="comicsGrid"
           :style="cardHeightPx > 0 ? { '--card-h': `${cardHeightPx}px` } : undefined">
           <comic-grid-card
-            v-for="(comic, index) in visibleResults"
+            v-for="(comic, index) in results"
             :key="comic.id"
             :image="coverThumbUrl(comic.id)"
             :title="comic.name"
@@ -1552,140 +1550,24 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <!-- 屏蔽词：官方标签点选 + 手动输入，都会记进配置 -->
-    <mobile-sheet v-model:showing="blockSheetShowing" :title="t('search.blockTagsTitle')">
-      <div class="block-body">
-        <div class="block-input-row">
-          <input
-            v-model="blockInput"
-            class="block-input"
-            type="text"
-            :placeholder="t('search.blockInputPlaceholder')"
-            @keyup.enter="addBlockedWord" />
-          <button class="block-add" type="button" @click="addBlockedWord">{{ t('common.add') }}</button>
-        </div>
-        <!-- 官方标签按目录分组，和搜索页的标签抽屉一致 -->
-        <div v-for="group in blockGroups" :key="group.title" class="block-group">
-          <p class="block-group-title">{{ group.title }}</p>
-          <div class="block-tags">
-            <button
-              v-for="tag in group.content"
-              :key="tag"
-              class="block-tag"
-              :class="{ active: blockedWords.includes(tag) }"
-              type="button"
-              @click="toggleBlockedWord(tag)">
-              {{ tag }}
-            </button>
-          </div>
-        </div>
-        <div class="block-group">
-          <p class="block-group-title">{{ t('search.blockManual') }}</p>
-          <div class="block-tags">
-            <button
-              v-for="word in manualWords"
-              :key="word"
-              class="block-tag"
-              :class="{ active: blockedWords.includes(word) }"
-              type="button"
-              @click="toggleManualWord(word)">
-              {{ word }}
-            </button>
-          </div>
-          <button v-if="manualWords.length > 0" class="block-clear" type="button" @click="forgetManualWords">
-            {{ t('search.blockManualClear') }}
-          </button>
-        </div>
-      </div>
+
+    <mobile-sheet
+      :showing="operatorSheetShowing"
+      :title="tagOperatorMode === 'include' ? t('search.includeTags') : t('search.excludeTags')"
+      @update:showing="onOperatorSheetShowing">
+      <search-tag-groups
+        :blocks="tagBlocks"
+        :favorite-tags="favoriteTags"
+        :local-tags="localTags"
+        :selected="operatorSelectedTags"
+        :empty-text="t('mobile.tagsUnavailable')"
+        @select="applyOperatorTag" />
     </mobile-sheet>
   </section>
 </template>
 
 <style scoped>
-.block-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
 
-.block-hint {
-  margin: 0;
-  color: #999;
-  font-size: 12px;
-}
-
-.block-input-row {
-  display: flex;
-  gap: 8px;
-}
-
-.block-input {
-  flex: 1;
-  min-width: 0;
-  padding: 8px 12px;
-  border: 1px solid #e6e6e6;
-  border-radius: 10px;
-  font-size: 13px;
-}
-
-.block-add {
-  padding: 0 14px;
-  border: none;
-  border-radius: 10px;
-  background: #ff7a00;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.block-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.block-group-title {
-  margin: 0;
-  color: #999;
-  font-size: 12px;
-}
-
-.block-clear {
-  align-self: flex-start;
-  padding: 0;
-  border: none;
-  background: none;
-  color: #999;
-  font-size: 12px;
-  text-decoration: underline;
-}
-
-.block-empty {
-  color: #bbb;
-  font-size: 12px;
-}
-
-.block-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.block-tag {
-  padding: 6px 12px;
-  border: 1px solid #e6e6e6;
-  border-radius: 999px;
-  background: #fff;
-  color: #555;
-  font-size: 12px;
-}
-
-.block-tag.active {
-  border-color: #ff7a00;
-  background: #fff2e6;
-  color: #d96200;
-  font-weight: 600;
-}
 .screen {
   display: flex;
   flex-direction: column;
