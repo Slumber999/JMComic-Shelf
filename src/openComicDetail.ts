@@ -2,20 +2,33 @@ import { commands } from './bindings.ts'
 import { showError } from './errors.ts'
 import { useStore } from './store.ts'
 
-/// 打开漫画详情页的唯一入口：先按 id 取完整详情再切换页签。
 export async function openComicDetail(comicId: number): Promise<boolean> {
   const store = useStore()
-  // 离线时本地库存已经握着完整详情，直接打开，别先等一个必然超时的请求
-  const local = store.downloadedComics.find((comic) => comic.id === comicId)
-  if (!navigator.onLine && local !== undefined && (local.chapterInfos?.length ?? 0) > 0) {
+  if (store.detailRequest?.id === comicId && !store.detailRequest.failed) return false
+  const local = store.downloadedComics.find((comic) => comic.id === comicId && comic.chapterInfos?.length)
+  if (!navigator.onLine && local) {
     store.pickComic(local)
     return true
   }
-  const result = await commands.getComic(comicId)
-  if (result.status === 'error') {
+
+  // 先打开抽屉。关闭、换书或跳到小说都会让这次请求失效。
+  store.detailRequest = { id: comicId, failed: false }
+  const request = store.detailRequest
+  store.currentTabName = 'chapter'
+  try {
+    const result = await commands.getComic(comicId)
+    if (store.detailRequest !== request) return false
+    if (result.status === 'ok') {
+      store.pickComic(result.data)
+      return true
+    }
+    request.failed = true
     showError(result.error)
-    return false
+  } catch (error) {
+    if (store.detailRequest === request) {
+      request.failed = true
+      console.error(error)
+    }
   }
-  store.pickComic(result.data)
-  return true
+  return false
 }

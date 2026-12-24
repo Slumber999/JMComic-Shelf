@@ -25,15 +25,23 @@ export function useSelection() {
     selectedIds.value = next
   }
 
-  /// 全选：用当前筛选范围内的全部 id 覆盖选中集合
-  function setAll(ids: number[]) {
-    selectedIds.value = new Set(ids)
+  function clearSelection() {
+    selectedIds.value = new Set()
+  }
+
+  function selectPage(ids: number[], invert = false) {
+    const next = new Set(selectedIds.value)
+    for (const id of new Set(ids)) {
+      if (invert && next.has(id)) next.delete(id)
+      else next.add(id)
+    }
+    selectedIds.value = next
   }
 
   function exit() {
     selecting.value = false
-    selectedIds.value = new Set()
+    clearSelection()
   }
 
-  return { selecting, selectedIds, selectedCount, isSelected, enter, toggle, setAll, exit }
+  return { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit }
 }

@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { showError } from '../../errors.ts'
 import { commands } from '../../bindings.ts'
 import { useStore } from '../../store.ts'
 import { PhBookOpen, PhChatCircleDots, PhFolderOpen } from '@phosphor-icons/vue'
 import IconButton from '../../components/IconButton.vue'
 import AuthorLinks from '../../components/AuthorLinks.vue'
 import TagLinks from '../../components/TagLinks.vue'
-import FavoriteAuthorButton from '../../components/FavoriteAuthorButton.vue'
 import NovelDetail from './components/NovelDetail.vue'
 import CommentDrawer from '../../reader/CommentDrawer.vue'
 import type { CommentTarget } from '../../comments/useComments.ts'
@@ -26,6 +26,7 @@ const store = useStore()
 const { t } = useI18n()
 const message = useMessage()
 
+const single = computed(() => store.pickedComic?.chapterInfos.length === 1)
 const chapterPaneMode = ref<ChapterPaneMode>('download')
 
 /// 详情页的评论抽屉（这本漫画）；浏览历史在顶部页签里
@@ -64,7 +65,6 @@ watch(
   },
 )
 
-
 async function reloadPickedComic() {
   if (store.pickedComic === undefined) {
     return
@@ -82,15 +82,11 @@ const progressText = computed(() => {
   return progress === undefined ? '' : progressLabel(progress)
 })
 const readTitle = computed(() =>
-  progressText.value === ''
-    ? t('comic.openReader')
-    : t('comic.continueReading', { title: progressText.value }),
+  progressText.value === '' ? t('comic.openReader') : t('comic.continueReading', { title: progressText.value }),
 )
 /// 这本漫画的阅读器是不是正在打开：按钮转圈 + 禁用，连点只走一次
 const openingReader = computed(() =>
-  store.pickedComic === undefined
-    ? false
-    : store.isOpeningReader({ comicId: store.pickedComic.id }),
+  store.pickedComic === undefined ? false : store.isOpeningReader({ comicId: store.pickedComic.id }),
 )
 
 /// 阅读：和本地库存卡片走同一个入口——下载过 / 导出过 cbz 就先本地读，都没有才在线读；
@@ -110,13 +106,13 @@ async function showComicDownloadDirInFileManager() {
 
   const comicDownloadDir = store.pickedComic.comicDownloadDir
   if (comicDownloadDir === undefined || comicDownloadDir === null) {
-    console.error(t('comic.dirUndefined'))
+    message.warning(t('comic.dirUndefined'))
     return
   }
 
   const result = await commands.showPathInFileManager(comicDownloadDir)
   if (result.status === 'error') {
-    console.error(result.error)
+    showError(result.error)
   }
 }
 </script>
@@ -129,16 +125,16 @@ async function showComicDownloadDirInFileManager() {
     <template v-else>
       <div class="flex p-2 shrink-0">
         <img
-          class="w-24 mr-4 object-cover"
+          class="w-24 h-34 rounded-md mr-3 object-cover shrink-0"
           :src="localCoverUrl(store.pickedComic.id, store.pickedComic.comicDownloadDir)"
           alt=""
           referrerpolicy="no-referrer" />
-        <div class="flex flex-col w-full">
-          <span class="font-bold text-lg line-clamp-2">{{ store.pickedComic.name }}</span>
-          <!-- 作者行：收藏作者是纯本地功能，文字按钮跟在作者名后面，不撑高这一行 -->
+        <div class="flex flex-col w-full min-w-0">
+          <span class="font-bold text-lg line-clamp-2" :title="store.pickedComic.name">
+            {{ store.pickedComic.name }}
+          </span>
           <div class="flex items-center gap-2">
             <author-links class="text-red" :author="store.pickedComic.author" />
-            <favorite-author-button :author="store.pickedComic.author" />
             <!-- 禁漫号：靠右显示，便于复制到浏览器或反馈时引用 -->
             <span
               class="ml-auto cursor-pointer text-xs text-gray-500 transition-colors hover:text-blue-5"
@@ -148,59 +144,62 @@ async function showComicDownloadDirInFileManager() {
             </span>
           </div>
           <span class="text-gray"><tag-links :tags="store.pickedComic.tags" /></span>
-          <div class="flex items-center gap-2 mt-auto">
-            <n-button
-              size="small"
-              type="primary"
-              secondary
-              :title="readTitle"
-              :loading="openingReader"
-              :disabled="openingReader"
-              @click="readComic">
-              <template #icon>
-                <n-icon>
-                  <PhBookOpen />
-                </n-icon>
-              </template>
-              {{ progressText === '' ? t('comic.read') : t('comic.continue') }}
-            </n-button>
-            <span v-if="progressText !== ''" class="text-xs text-gray-500">{{ progressText }}</span>
-            <FavoriteButton
-              :comic-id="store.pickedComic.id"
-              :is-favorite="store.pickedComic.is_favorite"
-              variant="button"
-              @favorite-changed="reloadPickedComic" />
-            <!-- 评论入口：就在收藏按钮右边 -->
-            <n-button size="small" @click="commentsShowing = true">
-              <template #icon>
-                <n-icon>
-                  <PhChatCircleDots />
-                </n-icon>
-              </template>
-              {{ t('common.comments') }}
-            </n-button>
-            <IconButton
-              v-if="store.pickedComic.isDownloaded"
-              class="ml-auto"
-              :title="t('comic.openDownloadDir')"
-              @click="showComicDownloadDirInFileManager">
-              <PhFolderOpen :size="24" />
-            </IconButton>
-          </div>
         </div>
       </div>
-
-      <ChapterDownloadPanel
-        v-if="chapterPaneMode === 'download'"
-        class="min-h-0"
-        v-model:chapter-pane-mode="chapterPaneMode"
-        :reload="reloadPickedComic" />
-      <ChapterExportPanel
-        v-else
-        class="min-h-0"
-        v-model:chapter-pane-mode="chapterPaneMode"
-        :reload="reloadPickedComic" />
-
+      <div class="flex items-center gap-2 p-3 border-b border-gray-1 shrink-0">
+        <n-button
+          size="small"
+          type="primary"
+          class="min-w-32"
+          :title="readTitle"
+          :loading="openingReader"
+          :disabled="openingReader"
+          @click="readComic">
+          <template #icon>
+            <n-icon>
+              <PhBookOpen />
+            </n-icon>
+          </template>
+          {{ progressText === '' ? t('comic.read') : t('comic.continue') }}
+        </n-button>
+        <span v-if="progressText !== ''" class="text-xs text-gray-500 truncate" :title="progressText">
+          {{ progressText }}
+        </span>
+        <FavoriteButton
+          :comic-id="store.pickedComic.id"
+          :comic="store.pickedComic"
+          :is-favorite="store.pickedComic.is_favorite"
+          variant="button"
+          @favorite-changed="reloadPickedComic" />
+        <!-- 评论入口：就在收藏按钮右边 -->
+        <n-button size="small" @click="commentsShowing = true">
+          <template #icon>
+            <n-icon>
+              <PhChatCircleDots />
+            </n-icon>
+          </template>
+          {{ t('common.comments') }}
+        </n-button>
+        <IconButton
+          v-if="store.pickedComic.isDownloaded"
+          class="ml-auto"
+          :title="t('comic.openDownloadDir')"
+          @click="showComicDownloadDirInFileManager">
+          <PhFolderOpen :size="24" />
+        </IconButton>
+      </div>
+      <div :class="single ? 'flex items-center justify-end py-3' : 'flex flex-col flex-1 min-h-0'">
+        <ChapterDownloadPanel
+          v-if="single || chapterPaneMode === 'download'"
+          :class="single ? '' : 'min-h-0 flex-1'"
+          v-model:chapter-pane-mode="chapterPaneMode"
+          :reload="reloadPickedComic" />
+        <ChapterExportPanel
+          v-if="single || chapterPaneMode === 'export'"
+          :class="single ? '' : 'min-h-0 flex-1'"
+          v-model:chapter-pane-mode="chapterPaneMode"
+          :reload="reloadPickedComic" />
+      </div>
       <CommentDrawer
         v-if="commentTarget !== undefined"
         v-model:showing="commentsShowing"
@@ -210,4 +209,3 @@ async function showComicDownloadDirInFileManager() {
     </template>
   </div>
 </template>
-

@@ -1,23 +1,20 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::{eyre, WrapErr};
 use indexmap::IndexMap;
 use tauri::AppHandle;
 use tauri_specta::Event;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tokio::time::sleep;
-use tracing::{instrument, Instrument};
+use tracing::instrument;
 
 use crate::config::LocalLibrarySource;
 use crate::errors::{CommandError, CommandResult};
-use crate::events::{DownloadAllFavoritesEvent, UpdateDownloadedComicsEvent};
+use crate::events::UpdateDownloadedComicsEvent;
 use crate::export;
 use crate::extensions::{AppHandleExt, EyreReportToMessage};
 use crate::local_index;
-use crate::types::{ChapterInfo, Comic, FavoriteSort};
+use crate::types::{ChapterInfo, Comic};
 use crate::utils;
 /// 标签云：下载目录 + 导出目录共用的一份标签统计
 #[tauri::command]
@@ -48,10 +45,10 @@ pub fn create_download_task(app: AppHandle, comic: Comic, chapter_id: i64) -> Co
 #[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub fn create_download_tasks(app: AppHandle, comic: Comic, chapter_ids: Vec<i64>) {
+pub fn create_download_tasks(app: AppHandle, comic: Comic, chapter_ids: Vec<i64>) -> Vec<i64> {
     let download_manager = app.get_download_manager();
 
-    download_manager.create_download_tasks(comic, &chapter_ids);
+    download_manager.create_download_tasks(comic, &chapter_ids)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -135,131 +132,6 @@ pub async fn download_comic(app: AppHandle, aid: i64) -> CommandResult<()> {
     }
 
     tracing::debug!("一键下载漫画成功，已为所有需要下载的章节创建下载任务");
-    Ok(())
-}
-
-#[allow(clippy::cast_possible_wrap)]
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all)]
-pub async fn download_all_favorites(app: AppHandle) -> CommandResult<()> {
-    let config = app.get_config();
-    let jm_client = app.get_jm_client().inner().clone();
-    let download_manager = app.get_download_manager();
-
-    let mut favorite_comics = Vec::new();
-    // 发送正在获取收藏夹事件
-    let _ = DownloadAllFavoritesEvent::GetFavoritesStart.emit(&app);
-    // 获取收藏夹第一页
-    let first_page = jm_client
-        .get_favorite_folder(0, 1, FavoriteSort::FavoriteTime)
-        .await
-        .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
-    favorite_comics.extend(first_page.list);
-    // 计算总页数
-    let count = first_page.count;
-    let total = first_page
-        .total
-        .parse::<i64>()
-        .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
-    let page_count = utils::page_count(total, count);
-    // 获取收藏夹剩余页
-    let sem = Arc::new(Semaphore::new(5));
-    let mut join_set = JoinSet::new();
-    for page in 2..=page_count {
-        let jm_client = jm_client.clone();
-        let sem = sem.clone();
-        let get_favorite_task = async move {
-            let _permit = sem.acquire().await?;
-            let page = jm_client
-                .get_favorite_folder(0, page, FavoriteSort::FavoriteTime)
-                .await?;
-            Ok::<_, eyre::Report>(page)
-        };
-        join_set.spawn(get_favorite_task.in_current_span());
-    }
-    // 等待所有请求完成
-    while let Some(Ok(get_favorite_result)) = join_set.join_next().await {
-        // 如果有请求失败，直接返回错误
-        let page = get_favorite_result.map_err(|err| CommandError::from("获取收藏夹失败", err))?;
-        favorite_comics.extend(page.list);
-    }
-    // 至此，收藏夹已经全部获取完毕
-    let total = favorite_comics.len() as i64;
-
-    let interval_sec = config.read().download_all_favorites_interval_sec;
-    for (i, favorite_comic) in favorite_comics.into_iter().enumerate() {
-        let comic_title = &favorite_comic.name;
-        let comic_id = match favorite_comic
-            .id
-            .parse::<i64>()
-            .wrap_err("将id解析为i64失败")
-        {
-            Ok(id) => id,
-            Err(err) => {
-                let err_title = format!("下载收藏夹过程中，获取漫画`{comic_title}`失败，已跳过");
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-                sleep(Duration::from_secs(interval_sec)).await;
-                continue;
-            }
-        };
-
-        let comic = match utils::get_comic(app.clone(), comic_id).await {
-            Ok(comic) => comic,
-            Err(err) => {
-                let err_title = format!("下载收藏夹过程中，获取漫画`{comic_title}`失败，已跳过");
-                let err = err.wrap_err("可能是频率太高，请手动去`配置`里调整`下载整个收藏夹时，每处理完一个收藏夹中的漫画后休息`");
-                let message = err.to_message();
-                tracing::error!(err_title, message);
-                sleep(Duration::from_secs(interval_sec)).await;
-                continue;
-            }
-        };
-
-        let current = (i + 1) as i64;
-        let _ = DownloadAllFavoritesEvent::GetComicsProgress { current, total }.emit(&app);
-
-        // 给每个漫画未下载的章节创建下载任务
-        let chapter_infos: Vec<&ChapterInfo> = comic
-            .chapter_infos
-            .iter()
-            .filter(|chapter_info| chapter_info.is_downloaded != Some(true))
-            .collect();
-
-        if chapter_infos.is_empty() {
-            sleep(Duration::from_secs(interval_sec)).await;
-            continue;
-        }
-
-        let _ = DownloadAllFavoritesEvent::StartCreateDownloadTasks {
-            comic_id: comic.id,
-            comic_title: comic.name.clone(),
-            current: 0,
-            total: chapter_infos.len() as i64,
-        }
-        .emit(&app);
-
-        for (current, chapter_info) in chapter_infos.into_iter().enumerate() {
-            let current = current as i64 + 1;
-            let _ = download_manager.create_download_task(comic.clone(), chapter_info.chapter_id);
-
-            let _ = DownloadAllFavoritesEvent::CreatingDownloadTask {
-                comic_id: comic.id,
-                current,
-            }
-            .emit(&app);
-
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        let _ = DownloadAllFavoritesEvent::EndCreateDownloadTasks { comic_id: comic.id }.emit(&app);
-
-        sleep(Duration::from_secs(interval_sec)).await;
-    }
-    // 至此，所有收藏夹漫画的下载任务已经全部创建完毕
-    let _ = DownloadAllFavoritesEvent::GetComicsEnd.emit(&app);
-
     Ok(())
 }
 

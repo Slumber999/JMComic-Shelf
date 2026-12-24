@@ -1,10 +1,16 @@
 import { DownloadEvent } from './bindings.ts'
 
-export type CurrentTabName = 'search' | 'favorite' | 'weekly' | 'comments' | 'novel' | 'downloaded' | 'history' | 'chapter'
+export type CurrentTabName =
+  | 'search'
+  | 'favorite'
+  | 'weekly'
+  | 'serial'
+  | 'comments'
+  | 'novel'
+  | 'downloaded'
+  | 'history'
+  | 'chapter'
 export type ProgressesPaneTabName = 'uncompleted' | 'completed'
-export type ComicLayout = 'list' | 'grid'
-/// 网格里漫画的大小档位
-export type GridSize = 'small' | 'medium' | 'large'
 
 export type ProgressData = Extract<DownloadEvent, { event: 'TaskCreate' }>['data'] & {
   percentage: number
@@ -18,6 +24,7 @@ export type ExportProgressState = 'Processing' | 'Paused' | 'Error' | 'End'
 export interface ExportProgressData {
   uuid: string
   exportType: 'cbz' | 'pdf'
+  queued?: boolean
   state: ExportProgressState
   comicTitle: string
   current: number

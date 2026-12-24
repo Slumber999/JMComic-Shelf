@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import FavoriteTagLabel from '../../../components/FavoriteTagLabel.vue'
+import { useTagManagement } from '../../../search/useTagManagement.ts'
 import type { LocalTag, TagBlock } from '../../../bindings.ts'
 import { useI18n } from '../../../i18n.ts'
 
 const { t } = useI18n()
+const { editingTags, removeFavoriteTag, library } = useTagManagement()
 
 defineProps<{
   blocks: TagBlock[]
@@ -33,7 +36,7 @@ const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
     </div>
     <p v-if="blocks.every((block) => block.content.length === 0)" class="tag-empty">{{ emptyText }}</p>
     <div v-if="favoriteTags.length > 0" class="tag-group">
-      <span class="tag-group-title">{{ t('mobile.favoriteTags') }}</span>
+      <FavoriteTagLabel v-model="editingTags" class="tag-group-title" />
       <div class="tag-list">
         <button
           v-for="tag in favoriteTags"
@@ -41,8 +44,9 @@ const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
           class="tag"
           :class="{ current: selected.includes(tag) }"
           type="button"
-          @click="emit('select', tag)">
-          {{ tag }}
+          :disabled="editingTags && library.saving"
+          @click="editingTags ? removeFavoriteTag(tag) : emit('select', tag)">
+          {{ tag }}<span v-if="editingTags">&nbsp;×</span>
         </button>
       </div>
     </div>

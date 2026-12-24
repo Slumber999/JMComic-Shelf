@@ -104,8 +104,11 @@ pub fn init(app: &AppHandle) -> eyre::Result<()> {
     ))?;
     // 过滤掉来自其他库的日志
     let target_filter = Targets::new().with_target(lib_target, Level::TRACE);
-    // 输出到文件
-    let (file_layer, guard) = create_file_layer(app)?;
+    // 文件日志不可用时仍初始化控制台和界面事件，保留原配置供下次启动重试。
+    let (file_layer, guard) = create_file_layer(app).unwrap_or_else(|err| {
+        let _ = writeln!(std::io::stderr(), "本次启动跳过文件日志: {err:#}");
+        (Box::new(tracing_subscriber::layer::Identity::new()), None)
+    });
     let (reloadable_file_layer, reload_handle) = tracing_subscriber::reload::Layer::new(file_layer);
     // 输出到控制台
     let console_layer = layer()

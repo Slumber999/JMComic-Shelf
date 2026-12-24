@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useFavoriteTags } from '../../search/useFavoriteTags.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { commands } from '../../bindings.ts'
@@ -235,7 +236,7 @@ function writeOfficialCache<T>(key: string, savedAt: number, data: T): void {
 const { t } = useI18n()
 const store = useStore()
 const message = useMessage()
-const { scrollToTop } = useScreenScroll()
+const { host, scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
 const props = defineProps<{ initialKeyword?: string }>()
 const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarget | NovelTarget] }>()
@@ -319,13 +320,28 @@ loadHistory()
 /// 焦点在搜索框（或历史面板）里时，历史面板展开在搜索框正下方
 const historyOpen = ref(false)
 const searchBox = ref<HTMLElement>()
+// 只在结果列表回滚时带回搜索框，输入中保持可见。
+const hideSearch = ref(false)
+watch(() => host?.value, (el, _, cleanup) => {
+  if (!el) return
+  let anchor = el.scrollTop
+  const update = () => {
+    const y = Math.max(0, el.scrollTop)
+    if (y <= 54 || y < anchor - 10) hideSearch.value = false
+    else if (y > anchor + 10) hideSearch.value = true
+    else return
+    anchor = y
+  }
+  el.addEventListener('scroll', update, { passive: true })
+  cleanup(() => el.removeEventListener('scroll', update))
+}, { immediate: true })
+
 const keywordInput = ref<HTMLInputElement>()
 const selectedTags = ref<string[]>([])
 const localTags = ref<LocalTag[]>([])
 const localTagsLoaded = ref(false)
 /// 官方用户收藏的搜索标签（/tags_favorite）
-const favoriteTags = ref<string[]>([])
-let favoriteTagsLoaded = false
+const favoriteTags = useFavoriteTags(() => drawerOpen.value)
 /// 连点分类/标签/翻页时只认最后一次请求
 let requestId = 0
 let handledPendingSearch = false
@@ -817,7 +833,6 @@ function toggleTagDrawer() {
   tagManualOpen.value = !drawerOpen.value
   if (drawerOpen.value) {
     void loadLocalTags()
-    void loadFavoriteTags()
     // 缓存陈旧时后台刷新
     if (isOfficialCacheStale()) {
       void loadOfficialTags()
@@ -831,6 +846,29 @@ function toggleTagDrawer() {
 function applyFilters() {
   void load(1)
   scrollToTop()
+}
+
+// 已执行的条件以 activeQuery 为准，不把正在编辑的草稿误当成当前结果。
+const appliedOperators = computed(() =>
+  [...new Set(activeQuery.value.split(/\s+/).filter(token => /^[+-].+/.test(token)))],
+)
+function removeCondition(value: string | null) {
+  const remove = (text: string) => text.split(/\s+/)
+    .filter(token => value === null ? !appliedOperators.value.includes(token) : token !== value)
+    .join(' ').trim()
+  if (value === null) {
+    yearSelected.value = 0
+    monthSelected.value = 0
+  }
+  keyword.value = remove(keyword.value)
+  activeQuery.value = remove(activeQuery.value)
+  if (!activeQuery.value) {
+    const draft = keyword.value
+    resetToInitial()
+    keyword.value = draft
+    return
+  }
+  applyFilters()
 }
 
 function selectSort(value: SearchSort) {
@@ -920,34 +958,6 @@ function applyOperatorTag(tag: string) {
   submitSearch()
 }
 
-async function loadFavoriteTags() {
-  if (favoriteTagsLoaded || store.userProfile === undefined) {
-    return
-  }
-  favoriteTagsLoaded = true
-  try {
-    const result = await commands.getFavoriteTags()
-    if (result.status === 'error') {
-      favoriteTagsLoaded = false
-      return
-    }
-    favoriteTags.value = result.data
-  } catch (error) {
-    favoriteTagsLoaded = false
-    console.error(error)
-  }
-}
-
-watch(
-  () => store.userProfile,
-  (profile) => {
-    favoriteTagsLoaded = false
-    favoriteTags.value = []
-    if (profile !== undefined && drawerOpen.value) {
-      void loadFavoriteTags()
-    }
-  },
-)
 /// 本地标签（下载目录 + 导出目录）第一次展开标签区时才读，别拖慢搜索页首屏
 async function loadLocalTags() {
   if (localTagsLoaded.value) {
@@ -1253,7 +1263,6 @@ onMounted(async () => {
   // 标签区默认展开，本地标签也要跟着读一次
   if (drawerOpen.value) {
     void loadLocalTags()
-    void loadFavoriteTags()
   }
   if (handledPendingSearch) {
     return
@@ -1302,8 +1311,7 @@ onBeforeUnmount(() => {
   <section class="screen">
     <pull-refresh-bar :distance="pullDistance" :refreshing="refreshing" />
 
-    <!-- 搜索框固定顶部，下面的标签区/结果区依次排下去 -->
-    <div class="head pinned">
+    <div class="search-sticky" :class="{ tucked: !isIdle && hideSearch && !historyOpen }">
       <div ref="searchBox" class="search-box" @focusin="openHistory" @focusout="onSearchFocusOut">
         <form class="search-form" @submit.prevent="submitSearch">
           <div class="search-input-wrap">
@@ -1340,6 +1348,9 @@ onBeforeUnmount(() => {
           @clear="clearHistory" />
       </div>
 
+    </div>
+
+    <div class="head">
       <!-- 常驻的一级分类按钮：小说与排行榜和分类同级，四者互斥 -->
       <div class="category-bar">
         <button
@@ -1457,8 +1468,8 @@ onBeforeUnmount(() => {
         :year="yearSelected"
         :month="monthSelected"
         :time-enabled="mode === 'search'"
-        :include-active="tagOperatorMode === 'include'"
-        :exclude-active="tagOperatorMode === 'exclude'"
+        :include-active="tagOperatorMode === 'include' || appliedOperators.some(token => token.startsWith('+'))"
+        :exclude-active="tagOperatorMode === 'exclude' || appliedOperators.some(token => token.startsWith('-'))"
         :search-mode="mode === 'search'"
         @select-sort="selectSort"
         @select-year="selectYear"
@@ -1467,7 +1478,14 @@ onBeforeUnmount(() => {
         @toggle-include="toggleTagOperator('include')"
         @toggle-exclude="toggleTagOperator('exclude')" />
 
-
+      <div v-if="mode === 'search' && (yearSelected || monthSelected || appliedOperators.length)" class="applied">
+        <button v-if="yearSelected" type="button" @click="selectYear(0)">{{ t('search.year', { year: yearSelected }) }} ×</button>
+        <button v-if="monthSelected" type="button" @click="selectMonth(0)">{{ t('search.month', { month: monthSelected }) }} ×</button>
+        <button v-for="token in appliedOperators" :key="token" type="button" @click="removeCondition(token)">
+          {{ token }} ×
+        </button>
+        <button type="button" @click="removeCondition(null)">{{ t('search.resetFilters') }}</button>
+      </div>
     </div>
 
     <!-- 标签区默认展开，只有用户手动点标题才收起（选择记在 localStorage） -->
@@ -1535,6 +1553,8 @@ onBeforeUnmount(() => {
           :style="cardHeightPx > 0 ? { '--card-h': `${cardHeightPx}px` } : undefined">
           <comic-grid-card
             v-for="(comic, index) in results"
+            :comic-id="comic.id"
+            :favorite="comic.isFavorite"
             :key="comic.id"
             :image="coverThumbUrl(comic.id)"
             :title="comic.name"
@@ -1581,14 +1601,44 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
-.head.pinned {
+.search-sticky {
   position: sticky;
   top: 0;
   z-index: 5;
   margin: 0 -8px;
   padding: 6px 8px;
   background: #f5f5f6;
-  box-shadow: 0 1px 0 #ececec;
+  transition: transform 150ms ease;
+}
+
+.search-sticky.tucked {
+  transform: translateY(-105%);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-sticky { transition: none; }
+}
+
+.applied {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.applied button {
+  flex: none;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 999px;
+  background: #fff2e6;
+  color: #ac5000;
+  font-size: 12px;
+}
+
+.applied button:last-child {
+  background: transparent;
 }
 
 .search-box {

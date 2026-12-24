@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { drawPageBlocks } from '../reader/pageBlocks.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
 import type { Comic, ReaderComic } from '../bindings.ts'
@@ -1239,27 +1240,7 @@ function drawScrambledPage(index: number, image: HTMLImageElement): boolean {
   const canvas = findPageCanvas(index)
   // 窗口外暂不绘制
   if (canvas === undefined) return true
-  if (image.naturalWidth === 0 || image.naturalHeight === 0) return false
-  const width = image.naturalWidth
-  const height = image.naturalHeight
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext('2d')
-  if (context === null) return false
-  const remainder = height % num
-  const baseHeight = Math.floor(height / num)
-  for (let i = 0; i < num; i += 1) {
-    let copyHeight = baseHeight
-    let py = baseHeight * i
-    const y = height - baseHeight * (i + 1) - remainder
-    if (i === 0) {
-      copyHeight += remainder
-    } else {
-      py += remainder
-    }
-    context.drawImage(image, 0, y, width, copyHeight, 0, py, width, copyHeight)
-  }
-  return true
+  return drawPageBlocks(image, canvas, num)
 }
 
 function findScrollImage(index: number): HTMLImageElement | undefined {

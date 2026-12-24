@@ -27,6 +27,7 @@ interface TaskRow {
   done: number
   total: number
   percentage: number
+  locked?: boolean
   canPause: boolean
   canResume: boolean
 }
@@ -112,13 +113,14 @@ const rows = computed<TaskRow[]>(() => {
       kind: 'export',
       id: uuid,
       title: progress.comicTitle,
-      subtitle: progress.exportType === 'cbz' ? 'CBZ' : 'PDF',
-      status: exportStatus(progress.state),
-      stateClass: exportStateClass(progress.state),
+      subtitle: progress.exportType === 'cbz' ? 'CBZ' : 'PDF · ' + progress.indicator,
+      status: progress.queued ? t('mobile.taskQueued') : exportStatus(progress.state),
+      stateClass: progress.queued ? 'queued' : exportStateClass(progress.state),
       done: progress.current,
       total: progress.total,
       percentage: progress.state === 'End' ? 100 : progress.percentage,
-      canPause: progress.state === 'Processing',
+      locked: progress.exportType === 'pdf' && progress.state === 'Processing',
+      canPause: progress.exportType === 'cbz' && progress.state === 'Processing',
       canResume: progress.state === 'Paused',
     })
   }
@@ -163,6 +165,10 @@ function removeTask(row: TaskRow) {
     positiveText: t('progressList.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
+      if (row.kind === 'export' && store.exportProgresses.get(String(row.id))?.exportType === 'pdf') {
+        store.exportProgresses.delete(String(row.id))
+        return
+      }
       const result =
         row.kind === 'download'
           ? await commands.deleteDownloadTask(row.id as number, false)
@@ -205,7 +211,7 @@ function removeTask(row: TaskRow) {
           </div>
           <span class="progress-text">{{ row.done }}/{{ row.total }}</span>
         </div>
-        <div class="task-actions">
+        <div v-if="!row.locked" class="task-actions">
           <button
             v-if="row.canPause || row.canResume"
             class="action"

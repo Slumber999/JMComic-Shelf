@@ -77,7 +77,6 @@ fn code_for(err_title: &str) -> &'static str {
         "获取漫画标签失败" => "comic-tags-fetch",
         "读取漫画列表失败" => "comic-list-read",
         "创建测速客户端失败" => "probe-client",
-        "导出快速阅读器失败" => "export-quick-reader",
         "导出单文件阅读器失败" => "export-single-reader",
         "一键下载漫画失败" => "download-comic",
         "所有章节都已下载" => "already-downloaded",
@@ -126,7 +125,6 @@ fn code_for(err_title: &str) -> &'static str {
         "继续导出任务失败" => "export-task-resume",
         "加载章节失败" => "chapter-load",
         "禁用文件日志失败" => "file-log-disable",
-        "清理快速阅读器分享包失败" => "clean-quick-readers",
         "重新加载文件日志失败" => "file-log-reload",
         _ => "unknown",
     }

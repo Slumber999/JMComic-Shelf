@@ -82,7 +82,6 @@ function openReader(index: number) {
 
 <template>
   <div class="h-full flex flex-col gap-2 overflow-hidden">
-
     <div v-if="loading" class="flex flex-col items-center gap-3 py-16 text-orange">
       <loading-spinner :size="14" />
       <span class="text-sm text-gray-500">{{ t('novel.detailLoading') }}</span>
@@ -92,9 +91,7 @@ function openReader(index: number) {
       <n-button size="small" @click="loadDetail">{{ t('novel.retry') }}</n-button>
     </div>
 
-    <div
-      v-else-if="detail !== undefined"
-      class="flex-1 min-h-0 overflow-auto box-border px-2 pb-4 flex flex-col gap-2">
+    <div v-else-if="detail !== undefined" class="flex-1 min-h-0 overflow-auto box-border px-2 pb-4 flex flex-col gap-2">
       <div class="flex gap-3">
         <img
           v-if="cover !== ''"
@@ -105,7 +102,6 @@ function openReader(index: number) {
           :draggable="false" />
         <div class="flex flex-col gap-1 min-w-0">
           <span class="font-medium text-base">{{ detail.name }}</span>
-          <!-- 作者行：小说暂不提供收藏作者 -->
           <div v-if="(detail.author ?? '') !== ''" class="flex items-center gap-2">
             <author-links class="text-sm text-gray-500" :author="detail.author ?? ''" target="novel" />
           </div>
@@ -159,10 +155,7 @@ function openReader(index: number) {
         </div>
       </div>
 
-      <CommentDrawer
-        v-if="commentTarget !== undefined"
-        v-model:showing="commentsShowing"
-        :target="commentTarget" />
+      <CommentDrawer v-if="commentTarget !== undefined" v-model:showing="commentsShowing" :target="commentTarget" />
     </div>
   </div>
 </template>

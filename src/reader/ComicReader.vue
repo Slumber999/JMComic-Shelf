@@ -16,9 +16,10 @@ import { recordLocalHistory } from './history.ts'
 import { readerPageUrl } from './protocol.ts'
 import { useReaderWidthRuler } from './readerWidth.ts'
 import { useI18n } from '../i18n.ts'
+import ReaderPage from './ReaderPage.vue'
 import FavoriteButton from '../components/FavoriteButton.vue'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
-import jmLoading from '../assets/jm-loading.gif'
+import { pageAtOffset } from './pageAtOffset.ts'
 import CommentDrawer from './CommentDrawer.vue'
 import type { CommentTarget } from '../comments/useComments.ts'
 
@@ -49,10 +50,12 @@ const commentTarget = computed<CommentTarget | undefined>(() =>
 )
 
 let closed = true
+let chapterRequest = 0
+const blockNums = ref<number[]>([])
+const chapterFailed = ref(false)
 
 const scrollContainer = ref<HTMLElement>()
 // 滚动模式才接管滚轮：翻页模式的滚轮要留给翻页
-let preloaded: HTMLImageElement[] = []
 let lastFlipAt = 0
 let scrollRaf = 0
 
@@ -79,9 +82,7 @@ const pageUrls = computed<string[]>(() => {
   if (chapter === undefined) {
     return []
   }
-  return Array.from({ length: chapter.pageCount }, (_, index) =>
-    pageUrl(chapter.token, index),
-  )
+  return Array.from({ length: chapter.pageCount }, (_, index) => pageUrl(chapter.token, index))
 })
 
 const comicId = computed(() => props.comic?.id ?? props.comicId ?? 0)
@@ -89,20 +90,15 @@ const comicTitle = computed(() => props.comic?.name ?? readerComic.value?.title 
 const hasMultipleChapters = computed(() => chapters.value.length > 1)
 const prevChapterTitle = computed(() => {
   const chapter = chapters.value[chapterIndex.value - 1]
-  return chapter === undefined
-    ? t('reader.firstChapter')
-    : t('reader.prevChapter', { title: chapter.title })
+  return chapter === undefined ? t('reader.firstChapter') : t('reader.prevChapter', { title: chapter.title })
 })
 const nextChapterTitle = computed(() => {
   const chapter = chapters.value[chapterIndex.value + 1]
-  return chapter === undefined
-    ? t('reader.lastChapter')
-    : t('reader.nextChapter', { title: chapter.title })
+  return chapter === undefined ? t('reader.lastChapter') : t('reader.nextChapter', { title: chapter.title })
 })
 const prevDisabled = computed(() => pageIndex.value === 0 && chapterIndex.value === 0)
 const nextDisabled = computed(
-  () =>
-    pageIndex.value === pageCount.value - 1 && chapterIndex.value === chapters.value.length - 1,
+  () => pageIndex.value === pageCount.value - 1 && chapterIndex.value === chapters.value.length - 1,
 )
 
 // ---------- 打开 / 关闭 ----------
@@ -164,16 +160,12 @@ async function open() {
     })
   }
 
-  // 在线章节要先取页数（会产生一次请求）
-  await ensureChapterReady(chapterIndex.value)
-  if (closed) {
-    return
-  }
-  saveProgress()
+  const ready = await ensureChapterReady(chapterIndex.value)
   opening.value = false
+  if (!ready || closed) return
+  saveProgress()
 
   await nextTick()
-  preloadAround()
   scrollToCurrentPage()
   markCurrentChapterRead()
 }
@@ -185,9 +177,9 @@ async function close() {
     return
   }
   closed = true
+  chapterRequest++
 
   readerComic.value = undefined
-  preloaded = []
   chapterIndex.value = 0
   pageIndex.value = 0
   // 阅读窗口里换漫画会重建组件：新会话不能被旧实例的卸载清掉
@@ -197,26 +189,46 @@ async function close() {
 }
 
 async function ensureChapterReady(index: number): Promise<boolean> {
+  const request = ++chapterRequest
   const chapter = chapters.value[index]
-  if (chapter === undefined) {
-    return false
-  }
-  if (!chapter.online || chapter.pageCount > 0) {
-    return true
-  }
+  blockNums.value = []
+  chapterFailed.value = false
+  preparing.value = false
+  if (!chapter) return false
+  if (!chapter.online) return true
 
   preparing.value = true
-  const result = await commands.prepareReaderChapter(chapter.token)
-  preparing.value = false
-
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
+  let ready = false
+  try {
+    if (!chapter.pageCount) {
+      const pages = await commands.prepareReaderChapter(chapter.token)
+      if (request !== chapterRequest) return false
+      if (pages.status === 'error') {
+        showError(pages.error)
+        return false
+      }
+      chapter.pageCount = pages.data
+    }
+    // 重访已有页数的章节也需要重新取得对应的切图信息。
+    const blocks = await commands.readerPageBlockNums(chapter.token)
+    if (request !== chapterRequest) return false
+    if (blocks.status === 'error') {
+      showError(blocks.error)
+      return false
+    }
+    if (blocks.data.length !== chapter.pageCount) return false
+    blockNums.value = blocks.data
+    ready = true
+    return true
+  } catch (error) {
+    console.error(error)
     return false
+  } finally {
+    if (request === chapterRequest) {
+      chapterFailed.value = !ready
+      preparing.value = false
+    }
   }
-
-  chapter.pageCount = result.data
-  return true
 }
 
 /// 恢复进度：单章短篇不记进度，多章漫画也只恢复到章节开头
@@ -244,7 +256,7 @@ function saveProgress() {
 
 /// 记已读：只在章节就绪、第一页渲染之后调用；请求失败的章节不算读过
 function markCurrentChapterRead() {
-  if (pageCount.value === 0) {
+  if (closed || loadingChapter.value || chapterFailed.value || pageCount.value === 0) {
     return
   }
   markChapterRead(comicId.value, chapterIndex.value)
@@ -271,7 +283,6 @@ function goToPage(index: number) {
   }
 
   pageIndex.value = next
-  preloadAround()
 
   nextTick(() => {
     scrollToCurrentPage()
@@ -287,14 +298,9 @@ async function goToChapter(index: number) {
   chapterIndex.value = Math.min(Math.max(index, 0), count - 1)
   pageIndex.value = 0
 
-  await ensureChapterReady(chapterIndex.value)
-  // 加载期间用户可能已经关掉阅读器：此时 chapters 已清空，写进度会把这本书的进度删掉
-  if (closed) {
-    return
-  }
+  if (!(await ensureChapterReady(chapterIndex.value)) || closed) return
 
   saveProgress()
-  preloadAround()
 
   await nextTick()
   scrollToCurrentPage()
@@ -381,35 +387,19 @@ async function keepScrollAnchor(before: ScrollAnchor | undefined) {
   container.scrollTop =
     before.pageHeight === 0
       ? page.offsetTop
-      : page.offsetTop +
-        ((before.scrollTop - before.pageTop) / before.pageHeight) * page.offsetHeight
-}
-
-// ---------- 预加载：只解码相邻几页，保证翻页即时 ----------
-
-function preloadAround() {
-  const chapter = currentChapter.value
-  if (chapter === undefined) {
-    return
-  }
-
-  preloaded = []
-  for (const offset of [1, 2, -1]) {
-    const index = pageIndex.value + offset
-    if (index < 0 || index >= chapter.pageCount) {
-      continue
-    }
-    const image = new Image()
-    image.decoding = 'async'
-    image.src = pageUrl(chapter.token, index)
-    preloaded.push(image)
-  }
+      : page.offsetTop + ((before.scrollTop - before.pageTop) / before.pageHeight) * page.offsetHeight
 }
 
 // ---------- 交互 ----------
 
 function onWheel(event: WheelEvent) {
-  if (readingMode.value !== 'paged') {
+  if (
+    readingMode.value !== 'paged' ||
+    event.ctrlKey ||
+    event.deltaY === 0 ||
+    loadingChapter.value ||
+    chapterFailed.value
+  ) {
     return
   }
 
@@ -452,25 +442,28 @@ function onScroll() {
       return
     }
 
+    if (readingMode.value !== 'scroll' || loadingChapter.value || chapterFailed.value || !pageCount.value) return
     const marker = container.scrollTop + container.clientHeight * 0.4
-    let current = 0
-    for (const element of container.querySelectorAll<HTMLElement>('[data-page-index]')) {
-      if (element.offsetTop <= marker) {
-        current = Number(element.dataset.pageIndex)
-      } else {
-        break
-      }
-    }
-
-    pageIndex.value = current
+    pageIndex.value = pageAtOffset(container.children, marker)
   })
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (!showing.value) {
+  if (
+    !showing.value ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    commentDrawerShowing.value ||
+    document.querySelector('.n-base-select-menu, .n-modal-mask') ||
+    (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]'))
+  ) {
     return
   }
 
+  if (event.key === ' ' && event.target instanceof HTMLButtonElement) return
   const isPaged = readingMode.value === 'paged'
   const step = (scrollContainer.value?.clientHeight ?? window.innerHeight) * 0.9
 
@@ -488,7 +481,7 @@ function onKeydown(event: KeyboardEvent) {
     case 'PageDown':
     case ' ':
       if (isPaged) {
-        scrollContainer.value?.scrollBy({ top: step })
+        nextPage()
       } else {
         scrollContainer.value?.scrollBy({ top: step, behavior: 'smooth' })
       }
@@ -496,7 +489,7 @@ function onKeydown(event: KeyboardEvent) {
     case 'ArrowUp':
     case 'PageUp':
       if (isPaged) {
-        scrollContainer.value?.scrollBy({ top: -step })
+        prevPage()
       } else {
         scrollContainer.value?.scrollBy({ top: -step, behavior: 'smooth' })
       }
@@ -526,10 +519,7 @@ function setReadingMode(mode: ReadingMode) {
 }
 
 /// 阅读区宽度（百分比）：拖刻度尺两端调整，漫画始终居中
-const { readerWidth, rulerLeft, rulerRight, syncHandleLeft, startWidthDrag } = useReaderWidthRuler(
-  scrollContainer,
-  100,
-)
+const { readerWidth, rulerLeft, rulerRight, syncHandleLeft, startWidthDrag } = useReaderWidthRuler(scrollContainer, 100)
 
 // 拖刻度尺改宽度：每页跟着变矮，总高度变短，scrollTop 不动内容却换了位置。
 // watch 默认 pre flush：回调执行时 DOM 还是旧宽度，量的正是变化前的值
@@ -537,17 +527,9 @@ watch(readerWidth, () => {
   void keepScrollAnchor(captureScrollAnchor())
 })
 
-/// 每页的加载状态：加载中显示占位，加载成功把高度交给图片，失败保留占位并给出提示
-const pageStates = ref<Record<number, 'loading' | 'ok' | 'failed'>>({})
-
-function setPageState(index: number, state: 'ok' | 'failed') {
-  pageStates.value[index] = state
-}
-
 watch(readingMode, () => void nextTick(syncHandleLeft))
 // 章节切换后图片才渲染出来，宽度这时才量得准
 watch(pageUrls, () => {
-  pageStates.value = {}
   void nextTick(syncHandleLeft)
 })
 
@@ -558,6 +540,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelAnimationFrame(scrollRaf)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', syncHandleLeft)
   // 组件卸载（例如上层把 v-if 关掉）也要释放缓存
@@ -569,7 +552,6 @@ onBeforeUnmount(() => {
   <div v-if="showing" class="fixed inset-0 z-50 bg-white flex flex-col select-none">
     <!-- 顶部工具栏（窗口被收到600宽，排成两行更稳） -->
     <div class="relative z-20 flex flex-col gap-1 px-2 py-1.5 bg-black/85 text-white text-sm shrink-0">
-
       <div class="flex items-center gap-2">
         <n-button quaternary size="small" @click="showing = false">
           <template #icon>
@@ -582,9 +564,7 @@ onBeforeUnmount(() => {
         <span class="truncate flex-1 font-medium" :title="comicTitle">{{ comicTitle }}</span>
 
         <span v-if="opening" class="text-orange-4 whitespace-nowrap">{{ t('reader.opening') }}</span>
-        <span class="text-gray-400 whitespace-nowrap">
-          {{ pageIndex + 1 }} / {{ pageCount || '…' }}
-        </span>
+        <span class="text-gray-400 whitespace-nowrap">{{ pageIndex + 1 }} / {{ pageCount || '…' }}</span>
       </div>
 
       <div class="flex items-center gap-1">
@@ -632,10 +612,7 @@ onBeforeUnmount(() => {
           @click="setReadingMode('scroll')">
           {{ t('reader.scrollMode') }}
         </n-button>
-        <n-button
-          size="small"
-          :type="readingMode === 'paged' ? 'primary' : 'default'"
-          @click="setReadingMode('paged')">
+        <n-button size="small" :type="readingMode === 'paged' ? 'primary' : 'default'" @click="setReadingMode('paged')">
           {{ t('reader.pagedMode') }}
         </n-button>
 
@@ -653,7 +630,7 @@ onBeforeUnmount(() => {
           </template>
         </n-button>
 
-        <FavoriteButton :comic-id="comicId" :is-favorite="isFavorite" variant="button" />
+        <FavoriteButton reader-window :comic="props.comic" :comic-id="comicId" :is-favorite="isFavorite" variant="button" />
       </div>
     </div>
 
@@ -662,7 +639,9 @@ onBeforeUnmount(() => {
       <!-- 刻度线：每 10px 一道 -->
       <div
         class="absolute inset-x-0 top-0 h-1 opacity-30"
-        style="background-image: repeating-linear-gradient(to right, rgba(255, 255, 255, 0.6) 0 1px, transparent 1px 10px)" />
+        style="
+          background-image: repeating-linear-gradient(to right, rgba(255, 255, 255, 0.6) 0 1px, transparent 1px 10px);
+        " />
       <!-- 标尺基线 -->
       <div class="absolute inset-x-0 bottom-0 h-px bg-white/25" />
       <!-- 左右边界标记 -->
@@ -679,74 +658,63 @@ onBeforeUnmount(() => {
     </div>
     <!-- 阅读区：外层只负责给把手定位，本身不滚动 -->
     <div class="relative flex-1 min-h-0 flex flex-col">
-
-    <div
-      ref="scrollContainer"
-      class="flex-1 overflow-auto bg-white relative"
-      :class="readingMode === 'paged' ? 'flex items-center justify-center' : 'flex flex-col items-center'"
-      @wheel="onWheel"
-      @scroll="onScroll">
-      <div v-if="loadingChapter" class="flex flex-col items-center gap-5 py-20 text-gray-700">
-        <span class="text-orange"><loading-spinner :size="14" /></span>
-        <span class="text-gray-500">
-        {{ preparing ? t('reader.preparing') : t('reader.openingShort') }}
-      </span>
-      </div>
-      <div v-else-if="pageCount === 0" class="text-gray-500 py-20">{{ t('reader.noImages') }}</div>
-
-      <!-- 左右翻页：只渲染当前页 -->
-      <template v-else-if="readingMode === 'paged'">
-        <!-- 固定按高度自适应：一屏完整显示一页 -->
-        <img
-          :key="pageUrls[pageIndex]"
-          :src="pageUrls[pageIndex]"
-          class="block max-h-full max-w-full object-contain"
-          data-content-edge
-          :style="{ maxWidth: readerWidth + '%' }"
-          :draggable="false"
-          decoding="async" />
-        <!-- 左右点击区 -->
-        <div class="absolute inset-y-0 left-0 w-1/4 cursor-w-resize" @click="prevPage" />
-        <div class="absolute inset-y-0 right-0 w-1/4 cursor-e-resize" @click="nextPage" />
-      </template>
-
-      <!-- 上下滑动：全部页 + 原生懒加载 -->
-      <template v-else>
-        <!-- 上下滑动：按宽度自适应，左右不留白，纵向滚完整页 -->
-        <!-- 占位按常见比例撑开；图片加载成功后撤掉占位，高度由图片自身决定 -->
-        <div
-          v-for="(url, index) in pageUrls"
-          :key="index"
-          :data-page-index="index"
-          data-content-edge
-          class="mx-auto relative w-full shrink-0"
-          :class="pageStates[index] === 'ok' ? '' : 'aspect-square bg-white'"
-          :style="{ width: readerWidth + '%' }">
-          <img
-            :src="url"
-            :fetchpriority="index === pageIndex ? 'high' : 'low'"
-            class="block w-full h-auto"
-            :draggable="false"
-            loading="lazy"
-            decoding="async"
-            @load="setPageState(index, 'ok')"
-            @error="setPageState(index, 'failed')" />
-          <div
-            v-if="pageStates[index] !== 'ok'"
-            class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2">
-            <img v-if="pageStates[index] !== 'failed'" :src="jmLoading" class="h-72 w-72 max-w-full object-contain" alt="" />
-            <span v-else class="text-sm text-gray-400">{{ t('reader.imageFailed') }}</span>
-            <span class="text-xs text-gray-400">{{ index + 1 }}</span>
-          </div>
+      <div
+        ref="scrollContainer"
+        class="flex-1 overflow-auto bg-white relative"
+        :class="readingMode === 'paged' ? 'flex items-center justify-center' : 'flex flex-col items-center'"
+        @wheel="onWheel"
+        @scroll="onScroll">
+        <div v-if="loadingChapter" class="flex flex-col items-center gap-5 py-20 text-gray-700">
+          <span class="text-orange"><loading-spinner :size="14" /></span>
+          <span class="text-gray-500">
+            {{ preparing ? t('reader.preparing') : t('reader.openingShort') }}
+          </span>
         </div>
-      </template>
-    </div>
+        <n-button v-else-if="chapterFailed" @click="goToChapter(chapterIndex)">{{ t('common.retry') }}</n-button>
+        <div v-else-if="pageCount === 0" class="text-gray-500 py-20">{{ t('reader.noImages') }}</div>
 
+        <!-- 左右翻页：只渲染当前页 -->
+        <template v-else-if="readingMode === 'paged'">
+          <!-- 固定按高度自适应：一屏完整显示一页 -->
+          <ReaderPage
+            :key="pageUrls[pageIndex]"
+            :src="pageUrls[pageIndex]"
+            :blocks="blockNums[pageIndex] ?? 0"
+            nearby
+            current
+            :index="pageIndex"
+            :paged-width="readerWidth"
+            @ready="syncHandleLeft" />
+          <!-- 左右点击区 -->
+          <div class="absolute inset-y-0 left-0 w-1/4 cursor-w-resize" @click="prevPage" />
+          <div class="absolute inset-y-0 right-0 w-1/4 cursor-e-resize" @click="nextPage" />
+        </template>
+
+        <!-- 上下滑动：全部页 + 原生懒加载 -->
+        <template v-else>
+          <!-- 上下滑动：按宽度自适应，左右不留白，纵向滚完整页 -->
+          <!-- 占位按常见比例撑开；图片加载成功后撤掉占位，高度由图片自身决定 -->
+          <div
+            v-for="(url, index) in pageUrls"
+            :key="url"
+            :data-page-index="index"
+            data-content-edge
+            class="mx-auto relative w-full shrink-0"
+            :style="{ width: readerWidth + '%' }">
+            <ReaderPage
+              :src="url"
+              :blocks="blockNums[index] ?? 0"
+              :current="index === pageIndex"
+              :nearby="Math.abs(index - pageIndex) <= 2"
+              :index="index" />
+          </div>
+        </template>
+      </div>
     </div>
 
     <!-- 底部工具条：翻页模式下才有页码控制 -->
     <div
-      v-if="readingMode === 'paged' && pageCount > 1"
+      v-if="readingMode === 'paged' && !loadingChapter && !chapterFailed && pageCount > 1"
       class="flex items-center gap-2 px-3 py-1.5 bg-white border-t border-gray-200 shrink-0">
       <n-button size="small" @click="prevPage" :disabled="prevDisabled">
         <template #icon>

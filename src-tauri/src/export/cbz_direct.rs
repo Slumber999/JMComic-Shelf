@@ -62,10 +62,7 @@ fn emit_progress(
 /// - 进度通过 ExportCbzEvent 上报，会显示在右侧面板的「导出」里
 /// - 每本漫画单独处理，失败不影响其他漫画
 #[instrument(level = "error", skip_all, fields(comic_ids = ?comic_ids))]
-pub async fn export_cbz_without_download(
-    app: AppHandle,
-    comic_ids: Vec<i64>,
-) -> eyre::Result<()> {
+pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) -> eyre::Result<()> {
     let (interval_sec, img_concurrency) = {
         let config = app.get_config();
         let config = config.read();
@@ -116,7 +113,9 @@ pub async fn export_cbz_without_download(
             comic_export_dir,
         );
 
-        if let Err(err) = export_comic_cbz(&app, &comic, img_concurrency, &task, skip_mode, None).await {
+        if let Err(err) =
+            export_comic_cbz(&app, &comic, img_concurrency, &task, skip_mode, None).await
+        {
             let err_title = format!("漫画`{}`导出cbz失败", comic.name);
             tracing::error!(err_title, message = err.to_message());
             task.set_state(ExportTaskState::Failed);
@@ -164,18 +163,31 @@ pub async fn export_missing_chapters(app: &AppHandle, comic: &Comic) -> eyre::Re
         comic_export_dir,
     );
 
-    export_comic_cbz(app, comic, img_concurrency, &task, ExportSkipMode::SkipExisting, None).await?;
+    export_comic_cbz(
+        app,
+        comic,
+        img_concurrency,
+        &task,
+        ExportSkipMode::SkipExisting,
+        None,
+    )
+    .await?;
     Ok(true)
 }
 
 /// 最新章节表里有没有还没导出成 cbz 的章节
 fn has_missing_chapter(app: &AppHandle, comic: &Comic) -> bool {
     let export_dir = app.get_config().read().export_dir.clone();
-    let cbz_dir = export_dir.join(utils::filename_filter(&comic.name)).join("cbz");
+    let cbz_dir = export_dir
+        .join(utils::filename_filter(&comic.name))
+        .join("cbz");
 
     comic.chapter_infos.iter().any(|chapter| {
         !cbz_dir
-            .join(format!("{}.cbz", utils::filename_filter(&chapter.chapter_title)))
+            .join(format!(
+                "{}.cbz",
+                utils::filename_filter(&chapter.chapter_title)
+            ))
             .exists()
     })
 }
@@ -197,7 +209,15 @@ pub async fn resume_comic_cbz(
     };
 
     let img_concurrency = app.get_config().read().img_concurrency;
-    export_comic_cbz(app, comic, img_concurrency, task, ExportSkipMode::SkipExisting, None).await
+    export_comic_cbz(
+        app,
+        comic,
+        img_concurrency,
+        task,
+        ExportSkipMode::SkipExisting,
+        None,
+    )
+    .await
 }
 
 /// 直接导出指定章节的 cbz（免下载，不落下载目录）
@@ -355,7 +375,10 @@ async fn export_comic_cbz(
 
         if should_skip {
             emit_progress(app, &uuid, index + 1, None, None, Some(chapter_title));
-            task.set_progress(u32::try_from(index + 1).unwrap_or(u32::MAX), u32::try_from(total).unwrap_or(u32::MAX));
+            task.set_progress(
+                u32::try_from(index + 1).unwrap_or(u32::MAX),
+                u32::try_from(total).unwrap_or(u32::MAX),
+            );
             continue;
         }
 
@@ -392,7 +415,10 @@ async fn export_comic_cbz(
             break;
         }
 
-        task.set_progress(u32::try_from(index + 1).unwrap_or(u32::MAX), u32::try_from(total).unwrap_or(u32::MAX));
+        task.set_progress(
+            u32::try_from(index + 1).unwrap_or(u32::MAX),
+            u32::try_from(total).unwrap_or(u32::MAX),
+        );
     }
 
     // 每一章都失败（多半是断网或图片 CDN 不通）就不算完成，
@@ -437,43 +463,7 @@ async fn export_chapter_cbz(
     chapters_done: usize,
     task: &Arc<ExportTask>,
 ) -> eyre::Result<()> {
-    let chapter_id = chapter_info.chapter_id;
-    let jm_client = app.get_jm_client();
-
-    let (scramble_id, chapter_resp) = tokio::try_join!(
-        jm_client.get_scramble_id(chapter_id),
-        jm_client.get_chapter(chapter_id)
-    )
-    .wrap_err("获取章节图片链接失败")?;
-
-    // (原始序号, 图片url, block_num, 扩展名)
-    let mut img_tasks: Vec<(usize, String, u32, String)> = Vec::new();
-    for (index, filename) in chapter_resp.images.into_iter().enumerate() {
-        let Some(file_stem) = Path::new(&filename).file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let Some(ext) = Path::new(&filename)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_lowercase)
-        else {
-            continue;
-        };
-
-        let url = format!("https://{IMAGE_DOMAIN}/media/photos/{chapter_id}/{filename}");
-
-        if ext == "gif" {
-            img_tasks.push((index, url, 0, "gif".to_string()));
-        } else if ext == "webp" {
-            let block_num = calculate_block_num(scramble_id, chapter_id, file_stem);
-            img_tasks.push((index, url, block_num, download_format.extension().to_string()));
-        }
-    }
-
-    if img_tasks.is_empty() {
-        return Err(eyre!("没有可导出的图片"));
-    }
-
+    let img_tasks = chapter_images(app, chapter_info, download_format).await?;
     let img_total = u32::try_from(img_tasks.len()).unwrap_or(u32::MAX);
     let img_done = Arc::new(AtomicU32::new(0));
 
@@ -575,7 +565,60 @@ async fn export_chapter_cbz(
 }
 
 /// 取一张图片并还原拼图、按目标格式编码：下载或解码失败都按导出路径的策略重试
-async fn download_and_encode_img(
+pub(super) async fn chapter_images(
+    app: &AppHandle,
+    chapter_info: &ChapterInfo,
+    download_format: DownloadFormat,
+) -> eyre::Result<Vec<(usize, String, u32, String)>> {
+    let chapter_id = chapter_info.chapter_id;
+    let jm_client = app.get_jm_client();
+
+    let (scramble_id, chapter_resp) = tokio::try_join!(
+        jm_client.get_scramble_id(chapter_id),
+        jm_client.get_chapter(chapter_id)
+    )
+    .wrap_err("获取章节图片链接失败")?;
+
+    // (原始序号, 图片url, block_num, 扩展名)
+    let mut img_tasks: Vec<(usize, String, u32, String)> = Vec::new();
+    for (index, filename) in chapter_resp.images.into_iter().enumerate() {
+        let Some(file_stem) = Path::new(&filename)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+        else {
+            continue;
+        };
+        let Some(ext) = Path::new(&filename)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_lowercase)
+        else {
+            continue;
+        };
+
+        let url = format!("https://{IMAGE_DOMAIN}/media/photos/{chapter_id}/{filename}");
+
+        if ext == "gif" {
+            img_tasks.push((index, url, 0, "gif".to_string()));
+        } else if ext == "webp" {
+            let block_num = calculate_block_num(scramble_id, chapter_id, file_stem);
+            img_tasks.push((
+                index,
+                url,
+                block_num,
+                download_format.extension().to_string(),
+            ));
+        }
+    }
+
+    if img_tasks.is_empty() {
+        return Err(eyre!("没有可导出的图片"));
+    }
+
+    Ok(img_tasks)
+}
+
+pub(super) async fn download_and_encode_img(
     app: &AppHandle,
     url: &str,
     block_num: u32,
@@ -681,10 +724,8 @@ mod tests {
     /// 验证 cbz 内的结构：ComicInfo.xml + 按序号命名的图片
     #[test]
     fn write_cbz_should_write_comic_info_and_sorted_images() {
-        let dir = std::env::temp_dir().join(format!(
-            "jmcomic-shelf-cbz-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("jmcomic-shelf-cbz-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let tmp_path = dir.join("第1话.cbz.tmp");

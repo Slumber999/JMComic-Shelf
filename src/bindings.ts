@@ -334,6 +334,14 @@ async getFavoriteTags() : Promise<Result<string[], CommandError>> {
     else return { status: "error", error: e  as any };
 }
 },
+async updateFavoriteTags(tags: string[], add: boolean) : Promise<Result<null, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_favorite_tags", { tags, add }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getFavoritesTags(folderId: number) : Promise<FavoritesTagsSnapshot> {
     return await TAURI_INVOKE("get_favorites_tags", { folderId });
 },
@@ -344,18 +352,6 @@ async getFavoritesTags(folderId: number) : Promise<FavoritesTagsSnapshot> {
 async fetchComicTags(comicIds: number[], limit: number) : Promise<Result<FetchComicTagsResult, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("fetch_comic_tags", { comicIds, limit }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * 这些漫画里，标签命中 words 的 id 列表：标签走同一份缓存，缺的先补抓（最多 limit 本）
- * - 屏蔽词放在后端判断，前端列表接口不带标签也能筛干净
- */
-async blockedComicIds(comicIds: number[], words: string[], limit: number) : Promise<Result<number[], CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("blocked_comic_ids", { comicIds, words, limit }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -428,8 +424,8 @@ async createDownloadTask(comic: Comic, chapterId: number) : Promise<Result<null,
     else return { status: "error", error: e  as any };
 }
 },
-async createDownloadTasks(comic: Comic, chapterIds: number[]) : Promise<void> {
-    await TAURI_INVOKE("create_download_tasks", { comic, chapterIds });
+async createDownloadTasks(comic: Comic, chapterIds: number[]) : Promise<number[]> {
+    return await TAURI_INVOKE("create_download_tasks", { comic, chapterIds });
 },
 async pauseDownloadTask(chapterId: number) : Promise<Result<null, CommandError>> {
     try {
@@ -464,14 +460,6 @@ async syncDownloadTasks() : Promise<void> {
 async downloadComic(aid: number) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("download_comic", { aid }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async downloadAllFavorites() : Promise<Result<null, CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("download_all_favorites") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -703,9 +691,9 @@ async exportComicZip(comicId: number, source: LocalLibrarySource) : Promise<Resu
 /**
  * 导出单本 PDF：落点和 zip 相同（桌面下载目录 / 安卓公共 Download）
  */
-async exportComicPdf(comicId: number, source: LocalLibrarySource, chapterIds: number[], split: boolean) : Promise<Result<string[], CommandError>> {
+async exportComicPdf(comicId: number, source: LocalLibrarySource, chapterIds: number[], split: boolean, taskId: string) : Promise<Result<string[], CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("export_comic_pdf", { comicId, source, chapterIds, split }) };
+    return { status: "ok", data: await TAURI_INVOKE("export_comic_pdf", { comicId, source, chapterIds, split, taskId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -750,48 +738,9 @@ async deleteExportTask(uuid: string, deleteFiles: boolean) : Promise<Result<null
 async syncExportTasks() : Promise<void> {
     await TAURI_INVOKE("sync_export_tasks");
 },
-/**
- * 列出某个目录里可以导出进快速阅读器的漫画（给前端勾选）
- */
-async listQuickReaderCandidates(source: LocalLibrarySource) : Promise<Result<QuickReaderCandidate[], CommandError>> {
+async exportPdf(comic: Comic, taskId: string) : Promise<Result<null, CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_quick_reader_candidates", { source }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * 导出一份可以在浏览器里直接打开的快速阅读器（分享包）
- * - source = 从哪个目录收集漫画（导出目录 / 下载目录）
- * - keys = 选中的漫画（相对来源目录的路径）；为空表示全部
- * - dir_name = 阅读器文件夹名，重名会自动加 -2、-3 后缀
- * - target_dir = 写到哪个目录（绝对路径）；为空则写到来源目录
- */
-async exportQuickReader(source: LocalLibrarySource, keys: string[], dirName: string | null, targetDir: string | null) : Promise<Result<string, CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("export_quick_reader", { source, keys, dirName, targetDir }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * 导出「单文件 HTML」快速阅读器：图片以 base64 内嵌，一个文件就能读
- * - 手机浏览器禁止 file:// 页面读取子目录图片，只有内嵌才能在手机上直接打开
- * - split_by_chapter = true 时每章一个文件
- */
-async exportQuickReaderSingleFile(source: LocalLibrarySource, keys: string[], targetDir: string | null, splitByChapter: boolean) : Promise<Result<string[], CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("export_quick_reader_single_file", { source, keys, targetDir, splitByChapter }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async exportPdf(comic: Comic) : Promise<Result<null, CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("export_pdf", { comic }) };
+    return { status: "ok", data: await TAURI_INVOKE("export_pdf", { comic, taskId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -805,9 +754,9 @@ async exportCbzChapters(comic: Comic, chapterIds: number[]) : Promise<Result<nul
     else return { status: "error", error: e  as any };
 }
 },
-async exportPdfChapters(comic: Comic, chapterIds: number[]) : Promise<Result<null, CommandError>> {
+async exportPdfChapters(comic: Comic, chapterIds: number[], taskId: string) : Promise<Result<null, CommandError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("export_pdf_chapters", { comic, chapterIds }) };
+    return { status: "ok", data: await TAURI_INVOKE("export_pdf_chapters", { comic, chapterIds, taskId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -955,17 +904,6 @@ async cleanStorageLeftovers() : Promise<Result<number, CommandError>> {
 }
 },
 /**
- * 清理快速阅读器分享包（只删带阅读器标识文件的目录），返回释放的字节数
- */
-async cleanStorageQuickReaders(paths: string[]) : Promise<Result<number, CommandError>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("clean_storage_quick_readers", { paths }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
  * 清理旧日志（保留最近 24 小时内以及最新的一份），返回释放的字节数
  */
 async cleanStorageLogs() : Promise<Result<number, CommandError>> {
@@ -1053,20 +991,16 @@ async exitApp() : Promise<void> {
 
 
 export const events = __makeEvents__<{
-downloadAllFavoritesEvent: DownloadAllFavoritesEvent,
 downloadEvent: DownloadEvent,
 exportCbzEvent: ExportCbzEvent,
 exportPdfEvent: ExportPdfEvent,
-exportQuickReaderEvent: ExportQuickReaderEvent,
 exportTaskEvent: ExportTaskEvent,
 logEvent: LogEvent,
 updateDownloadedComicsEvent: UpdateDownloadedComicsEvent
 }>({
-downloadAllFavoritesEvent: "download-all-favorites-event",
 downloadEvent: "download-event",
 exportCbzEvent: "export-cbz-event",
 exportPdfEvent: "export-pdf-event",
-exportQuickReaderEvent: "export-quick-reader-event",
 exportTaskEvent: "export-task-event",
 logEvent: "log-event",
 updateDownloadedComicsEvent: "update-downloaded-comics-event"
@@ -1197,7 +1131,6 @@ exportSkipMode: ExportSkipMode;
  * 界面语言
  */
 language: Language }
-export type DownloadAllFavoritesEvent = { event: "GetFavoritesStart" } | { event: "GetComicsProgress"; data: { current: number; total: number } } | { event: "StartCreateDownloadTasks"; data: { comicId: number; comicTitle: string; current: number; total: number } } | { event: "CreatingDownloadTask"; data: { comicId: number; current: number } } | { event: "EndCreateDownloadTasks"; data: { comicId: number } } | { event: "GetComicsEnd" }
 export type DownloadEvent = { event: "Speed"; data: { speed: string } } | { event: "Sleeping"; data: { chapterId: number; remainingSec: number } } | { event: "TaskCreate"; data: { state: DownloadTaskState; comic: Comic; chapterInfo: ChapterInfo; downloadedImgCount: number; totalImgCount: number } } | { event: "TaskDelete"; data: { chapterId: number } } | { event: "TaskUpdate"; data: { chapterId: number; state: DownloadTaskState; downloadedImgCount: number; totalImgCount: number } }
 export type DownloadFormat = "Jpeg" | "Png" | "Webp"
 export type DownloadTaskState = "Pending" | "Downloading" | "Paused" | "Completed" | "Failed"
@@ -1218,8 +1151,7 @@ imgTotal: number | null;
  * 当前正在处理的章节标题（仅直接导出时会上报）
  */
 chapterTitle: string | null } } | { event: "Error"; data: { uuid: string } } | { event: "End"; data: { uuid: string; comicId: number; chapterExportDir: string } }
-export type ExportPdfEvent = { event: "CreateStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "CreateProgress"; data: { uuid: string; current: number } } | { event: "CreateError"; data: { uuid: string } } | { event: "CreateEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } } | { event: "MergeStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "MergeProgress"; data: { uuid: string; current: number } } | { event: "MergeError"; data: { uuid: string } } | { event: "MergeEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } }
-export type ExportQuickReaderEvent = { event: "Start"; data: { total: number } } | { event: "Progress"; data: { current: number; total: number; indicator: string } } | { event: "End"; data: { dir: string } } | { event: "Error"; data: { message: string } }
+export type ExportPdfEvent = { event: "Images"; data: { uuid: string; current: number; total: number } } | { event: "CreateStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "CreateProgress"; data: { uuid: string; current: number } } | { event: "CreateError"; data: { uuid: string } } | { event: "CreateEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } } | { event: "MergeStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "MergeProgress"; data: { uuid: string; current: number } } | { event: "MergeError"; data: { uuid: string } } | { event: "MergeEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } }
 /**
  * 导出跳过模式
  */
@@ -1241,7 +1173,7 @@ export type ExportSkipMode =
  */
 export type ExportTaskEvent = { event: "StateChanged"; data: { uuid: string; kind: ExportTaskKind; state: ExportTaskState; comicId: number; comicTitle: string; done: number; total: number; comicExportDir: string } } | { event: "Deleted"; data: { uuid: string } }
 /**
- * 导出类型（pdf 暂时没有任务，保持原样）
+ * 可暂停并持久化的导出类型（PDF 使用会话队列）
  */
 export type ExportTaskKind = "Cbz" | "CbzDirect"
 /**
@@ -1401,26 +1333,6 @@ is_favorite?: boolean | null; update_at?: number; likes?: number; last_chapter_i
  */
 export type NovelPage = { list?: NovelMeta[]; total: number }
 export type ProxyMode = "System" | "NoProxy" | "Custom"
-/**
- * 可以导出进阅读器的漫画（给前端勾选用）
- */
-export type QuickReaderCandidate = { 
-/**
- * 相对来源目录的路径，导出时回传
- */
-key: string; 
-/**
- * 展示用的漫画名（目录名）
- */
-name: string; chapterCount: number; pageCount: number; 
-/**
- * 估算体积（字节），用于提示单文件会不会太大
- */
-estimatedBytes: number; 
-/**
- * 图片来源：图片目录 / cbz
- */
-kind: string }
 export type ReaderChapter = { 
 /**
  * 传给自定义协议用的章节令牌
@@ -1572,10 +1484,6 @@ comicId: number | null;
  */
 source: LocalLibrarySource | null }
 export type StorageStats = { download: SizeStat; export: SizeStat; logs: SizeStat; 
-/**
- * 快速阅读器分享包（下载目录 + 导出目录里的）
- */
-quickReaders: StorageEntry[]; 
 /**
  * 下载残留的临时目录
  */

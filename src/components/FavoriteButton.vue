@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { PhTag } from '@phosphor-icons/vue'
+import { useTagLibrary } from '../search/useFavoriteTags.ts'
+import { computed, h } from 'vue'
 import { showError } from '../errors.ts'
 import { DropdownOption, NButton, NDropdown, NIcon, useMessage } from 'naive-ui'
 import { commands } from '../bindings.ts'
@@ -7,37 +9,30 @@ import type { Comic } from '../bindings.ts'
 import { favoriteFolders, refreshFavoriteFolders } from '../favoriteFolders.ts'
 import { useStore } from '../store.ts'
 import IconButton from './IconButton.vue'
-import { PhStar } from '@phosphor-icons/vue'
+import BookmarkIcon from './BookmarkIcon.vue'
 import { useI18n } from '../i18n.ts'
 
 /// variant: 'icon' 用于漫画卡片，'button' 用于阅读器工具栏
 const props = withDefaults(
   defineProps<{
     comicId: number
+    readerWindow?: boolean
     isFavorite?: boolean
     variant?: 'icon' | 'button'
     showTemp?: boolean
     comic?: Comic
   }>(),
-  { isFavorite: false, variant: 'icon', showTemp: false, comic: undefined },
+  { isFavorite: undefined, variant: 'icon', showTemp: false, comic: undefined },
 )
 
 const emit = defineEmits<{ favoriteChanged: [] }>()
 
 const store = useStore()
+const tagLibrary = useTagLibrary()
 const { t } = useI18n()
 const message = useMessage()
 
-const isFavoriteNow = ref<boolean>(false)
-watch(
-  () => props.isFavorite,
-  (value) => {
-    isFavoriteNow.value = value
-  },
-  { immediate: true },
-)
-
-const starWeight = computed<'fill' | 'regular'>(() => (isFavoriteNow.value ? 'fill' : 'regular'))
+const isFavoriteNow = computed(() => store.isBookmarked(props.comicId, props.isFavorite))
 const favoriteTitle = computed(() =>
   isFavoriteNow.value ? t('favoriteButton.titleFavorited') : t('favoriteButton.titleFavorite'),
 )
@@ -60,6 +55,10 @@ const favoriteOptions = computed<DropdownOption[]>(() => {
     options.push({ label: t('favoriteButton.tempFolder'), key: 'temp' })
   }
 
+  options.push(
+    { type: 'divider', key: 'tag-divider' },
+    { key: 'favorite-tags', label: t('tagPicker.title'), icon: () => h(PhTag, { size: 16 }) },
+  )
   return options
 })
 
@@ -92,8 +91,19 @@ async function onFavoriteSelect(key: string) {
     return
   }
 
+  // 独立阅读器没有主窗口的登录状态，打开时确认当前账号。
+  if (key === 'favorite-tags' && props.readerWindow) {
+    const profile = await commands.getUserProfile()
+    if (profile.status === 'error') return showError(profile.error)
+    store.userProfile = profile.data
+  }
   if (store.userProfile === undefined) {
     message.warning(t('favoriteButton.needLogin'))
+    return
+  }
+
+  if (key === 'favorite-tags') {
+    tagLibrary.panel = { kind: 'picker', comicId: props.comicId, tags: props.comic?.tags }
     return
   }
 
@@ -104,7 +114,7 @@ async function onFavoriteSelect(key: string) {
       showError(result.error)
       return
     }
-    isFavoriteNow.value = key === 'add'
+    store.favoriteChanges.set(props.comicId, key === 'add')
     message.success(key === 'add' ? t('favoriteButton.addedToAll') : t('favoriteButton.removed'))
     emit('favoriteChanged')
     return
@@ -120,7 +130,7 @@ async function onFavoriteSelect(key: string) {
         showError(favoriteResult.error)
         return
       }
-      isFavoriteNow.value = true
+      store.favoriteChanges.set(props.comicId, true)
     }
 
     const moveResult = await commands.moveFavoriteToFolder(props.comicId, folderId)
@@ -138,23 +148,27 @@ async function onFavoriteSelect(key: string) {
 </script>
 
 <template>
+  <slot v-if="$slots.default" :options="favoriteOptions" :select="onFavoriteSelect" :refresh="onFavoriteDropdownShow" />
   <n-dropdown
+    v-else
     trigger="click"
     :options="favoriteOptions"
     :show-arrow="false"
     @select="onFavoriteSelect"
     @update:show="onFavoriteDropdownShow">
-    <span>
-      <IconButton v-if="variant === 'icon'" :title="favoriteTitle">
-        <PhStar :size="20" :weight="starWeight" :class="isFavoriteNow ? 'text-yellow-5' : ''" />
-      </IconButton>
-      <n-button v-else size="small" :title="favoriteTitle">
-        <template #icon>
-          <n-icon size="18">
-            <PhStar :weight="starWeight" :color="isFavoriteNow ? '#f59e0b' : undefined" />
-          </n-icon>
-        </template>
-      </n-button>
-    </span>
+    <slot name="trigger" :favorited="isFavoriteNow">
+      <span>
+        <IconButton v-if="variant === 'icon'" :title="favoriteTitle">
+          <BookmarkIcon :filled="isFavoriteNow" :style="{ color: isFavoriteNow ? '#ff7900' : undefined }" />
+        </IconButton>
+        <n-button v-else size="small" :title="favoriteTitle">
+          <template #icon>
+            <n-icon size="18">
+              <BookmarkIcon :filled="isFavoriteNow" :style="{ color: isFavoriteNow ? '#ff7900' : undefined }" />
+            </n-icon>
+          </template>
+        </n-button>
+      </span>
+    </slot>
   </n-dropdown>
 </template>

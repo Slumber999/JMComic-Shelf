@@ -29,7 +29,7 @@ use crate::{events::ExportTaskEvent, extensions::AppHandleExt};
 
 const TASKS_FILE_NAME: &str = "导出任务.json";
 
-/// 导出类型（pdf 暂时没有任务，保持原样）
+/// 可暂停并持久化的导出类型（PDF 使用会话队列）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum ExportTaskKind {
     Cbz,

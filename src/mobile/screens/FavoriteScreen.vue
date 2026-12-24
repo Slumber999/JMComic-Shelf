@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { enqueuePdf } from '../../pdfTasks.ts'
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { PhFolderSimple, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
+import { PhMagnifyingGlass } from '@phosphor-icons/vue'
 import { NButton, NInput, NSelect, useDialog, useMessage } from 'naive-ui'
 import { commands } from '../../bindings.ts'
 import type {
@@ -19,6 +20,7 @@ import { tagExpandLabel, useTagCloudPaging } from '../../tagCloudPaging.ts'
 import { hideRareTags, RARE_TAG_MIN_COUNT } from '../../hideRareTags.ts'
 import ComicGrid from '../components/ComicGrid.vue'
 import ComicGridCard from '../components/ComicGridCard.vue'
+import FavoriteFilterDrawer, { type FavoriteFilter } from '../components/FavoriteFilterDrawer.vue'
 import FavoriteGroupCard from '../components/FavoriteGroupCard.vue'
 import FormatChooseSheet from '../components/FormatChooseSheet.vue'
 import BatchChapterSheet from '../components/BatchChapterSheet.vue'
@@ -95,14 +97,11 @@ const serverPageSize = ref(0)
 const page = ref(1)
 const loading = ref(false)
 const failed = ref(false)
-const busyAction = ref<'download' | 'exportCbz' | 'exportPdf' | 'unfavorite' | ''>('')
+const busyAction = ref<'download' | 'exportCbz' | 'unfavorite' | ''>('')
 const batchDone = ref(0)
 const batchTotal = ref(0)
-/// 导出 PDF 前先逐本取详情核对「有没有已下载章节」，这段时间进度报「正在检查」
-const checkingPdfSkips = ref(false)
-const selectAllBusy = ref(false)
-const allFavoriteIds = ref<number[]>()
-const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, setAll, exit } =
+
+const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit } =
   useSelection()
 
 /// 收藏分组：完全本地（localStorage），只引用 comicId，不参与收藏夹的内容与顺序
@@ -139,7 +138,9 @@ const groupComics = computed(() => {
 })
 /// 分组抽屉只在「全部」收藏夹显示；展开状态只在本会话里，每次进来默认收起
 const showGroupDrawer = computed(() => folderId.value === 0)
-const groupsExpanded = ref(false)
+const activeFilter = ref<FavoriteFilter | null>(null)
+const tagsExpanded = computed(() => activeFilter.value === 'tags')
+const visibleFilter = computed(() => (showGroupDrawer.value || tagsExpanded.value ? activeFilter.value : null))
 
 // 分组视图压在收藏夹这一屏里：返回键先收起分组，再走原来的屏幕返回
 useOverlayLayer(groupViewOpen)
@@ -202,9 +203,8 @@ const downloadFormatOptions = computed(() =>
     hint: t(DOWNLOAD_FORMATS[format].hintKey),
   })),
 )
-/// PDF 只能用本地图片生成：提示里就写明没下载的会跳过，确认时再报具体本数
 const exportFormatOptions = computed(() => [
-  { value: 'pdf', label: 'PDF', hint: t('mobile.batchPdfHint') },
+  { value: 'pdf', label: 'PDF' },
   { value: 'cbz', label: 'CBZ', hint: t('mobile.exportCbzHint') },
 ])
 
@@ -245,7 +245,6 @@ const selectedTags = ref<string[]>([])
 /// 搜索框：keyword 是输入中的文字，activeKeyword 是回车生效的搜索词
 const keyword = ref('')
 const activeKeyword = ref('')
-const tagsExpanded = ref(false)
 const indexBuilding = ref(false)
 const tagFetching = ref(false)
 const tagFetchCancelled = ref(false)
@@ -260,7 +259,7 @@ const indexRefreshTotal = ref(0)
 /// 连点收藏夹/翻页时只认最后一次请求
 let requestId = 0
 
-const busy = computed(() => busyAction.value !== '' || selectAllBusy.value || preparing.value)
+const busy = computed(() => busyAction.value !== '' || preparing.value)
 /// 设置里可隐藏冷门标签：只影响标签筛选抽屉的展示
 const filteredFavoriteTags = computed(() =>
   hideRareTags.value
@@ -311,6 +310,8 @@ const displayedComics = computed(() => {
   return slicePage(filteredIndexComics.value, page.value, LIST_PAGE_SIZE)
 })
 
+const selectionPage = computed(() => groupViewOpen.value ? groupComics.value : displayedComics.value)
+
 const serverPageCount = computed(() =>
   total.value <= 0 ? 1 : Math.ceil(total.value / LIST_PAGE_SIZE),
 )
@@ -346,9 +347,8 @@ const folderOptions = computed(() => {
   return options
 })
 
-/// 选中模式顶栏的进度：下载 / 导出都按本数报 x/y，PDF 先报「正在检查」
 const busyText = computed(() => {
-  if (selectAllBusy.value || preparing.value) {
+  if (preparing.value) {
     return t('mobile.batchPreparing')
   }
   if (busyAction.value === '') {
@@ -362,11 +362,7 @@ const busyText = computed(() => {
   if (busyAction.value === 'unfavorite') {
     return progress(t('favorite.unfavorite'))
   }
-  return progress(
-    busyAction.value === 'exportPdf' && checkingPdfSkips.value
-      ? t('mobile.pdfChecking')
-      : t('mobile.batchExporting'),
-  )
+  return progress(t('mobile.batchExporting'))
 })
 
 const tagProgressText = computed(() => {
@@ -403,6 +399,7 @@ async function refreshFolderList() {
 
 /// 临时收藏夹：纯本地列表，不依赖登录态
 async function loadTempFavorites(nextPage: number) {
+  const currentRequest = ++requestId
   loading.value = true
   failed.value = false
   try {
@@ -410,19 +407,19 @@ async function loadTempFavorites(nextPage: number) {
       await refreshFolderList()
     }
     const list = await commands.getTempFavorites()
+    if (currentRequest !== requestId || folderId.value !== TEMP_FOLDER_ID) return
     total.value = list.length
     serverPageSize.value = LIST_PAGE_SIZE
     page.value = nextPage
     comics.value = slicePage(list, nextPage, LIST_PAGE_SIZE)
-    allFavoriteIds.value = list.map((comic) => comic.id)
     const next = new Map(folderCounts.value)
     next.set(TEMP_FOLDER_ID, list.length)
     folderCounts.value = next
   } catch (error) {
     console.error(error)
-    failed.value = true
+    if (currentRequest === requestId && folderId.value === TEMP_FOLDER_ID) failed.value = true
   } finally {
-    loading.value = false
+    if (currentRequest === requestId) loading.value = false
   }
 }
 
@@ -795,15 +792,9 @@ function cancelTagFetch() {
   message.info(t('favorite.tags.fetchStopped'))
 }
 
-async function toggleTagsDrawer() {
-  const next = !tagsExpanded.value
-  tagsExpanded.value = next
-  if (next) {
-    groupsExpanded.value = false
-  }
-  if (!next) {
-    return
-  }
+async function toggleFilter(filter: FavoriteFilter) {
+  activeFilter.value = activeFilter.value === filter ? null : filter
+  if (!tagsExpanded.value) return
   if (tagIndex.value === null) {
     await loadFavoritesIndex()
   }
@@ -844,7 +835,6 @@ function selectFolder(id: number) {
   tagTotal.value = 0
   tagCached.value = 0
   tagCheckFailed.value = 0
-  allFavoriteIds.value = undefined
   clearListMemory(MEMORY_KEY)
   clearListCache(MEMORY_KEY)
   scrollToTop()
@@ -920,14 +910,6 @@ async function backfillGroupMeta(groupId: string) {
     return
   }
   setGroupMeta(groupId, patch)
-}
-
-function toggleGroupsDrawer() {
-  const next = !groupsExpanded.value
-  groupsExpanded.value = next
-  if (next) {
-    tagsExpanded.value = false
-  }
 }
 
 /// 建组 / 加入时把标题和作者一起存下来，分组视图就不用再拉整个收藏夹
@@ -1006,8 +988,7 @@ function createGroupFromSelection() {
     (name) => {
       createFavoriteGroup(name, comicIds, groupMetaFor(comicIds))
       // 建完顺手展开抽屉，能立刻看到新分组的四宫格
-      groupsExpanded.value = true
-  tagsExpanded.value = false
+      activeFilter.value = 'groups'
       message.success(t('favorite.groups.createSuccess', { name, count: comicIds.length }))
       exit()
     },
@@ -1136,41 +1117,6 @@ function removeSelectedFromGroup() {
   removeComicsFromGroup(group.id, [...selectedIds.value])
   exit()
   message.success(t('favorite.groups.removeDone', { count }))
-}
-
-async function loadSelectionScope(): Promise<number[] | undefined> {
-  if (groupViewOpen.value) {
-    return groupComics.value.map((comic) => comic.id)
-  }
-  if (filterActive.value) {
-    return filteredIndexComics.value.map((comic) => comic.id)
-  }
-  if (allFavoriteIds.value !== undefined) {
-    return allFavoriteIds.value
-  }
-
-  selectAllBusy.value = true
-  try {
-    const result = await commands.getAllFavoriteComics(folderId.value, 'FavoriteTime')
-    if (result.status === 'error') {
-      showError(result.error)
-      return undefined
-    }
-    allFavoriteIds.value = result.data.map((comic) => comic.id)
-    return allFavoriteIds.value
-  } catch (error) {
-    console.error(error)
-    return undefined
-  } finally {
-    selectAllBusy.value = false
-  }
-}
-
-async function selectAll() {
-  const ids = await loadSelectionScope()
-  if (ids !== undefined) {
-    setAll(ids)
-  }
 }
 
 /// 批量操作按用户看到的顺序逐本处理：先按当前列表（筛选时是命中集）的展示顺序，
@@ -1450,104 +1396,18 @@ async function exportSelectedCbz() {
   }
 }
 
-/// 导出 PDF 前把「未下载的会跳过」讲清楚：用户确认后才继续
-function confirmPdfSkips(count: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    dialog.warning({
-      title: t('mobile.pdfSkipTitle'),
-      content: t('mobile.pdfSkipConfirm', { count }),
-      positiveText: t('mobile.pdfSkipContinue'),
-      negativeText: t('common.cancel'),
-      onPositiveClick: () => resolve(true),
-      onNegativeClick: () => resolve(false),
-      onClose: () => resolve(false),
-      onMaskClick: () => resolve(false),
-    })
-  })
-}
-
-/// 逐本导出 pdf：PDF 只能由本地图片生成，先取详情挑出有已下载章节的，
-/// 其余的跳过并在开始前提示本数
 async function exportSelectedPdf() {
   const plans = pendingPlans.value.filter((plan) => !plan.skip && plan.ids.length > 0)
   if (plans.length === 0 || busy.value) {
     return
   }
-  busyAction.value = 'exportPdf'
-  checkingPdfSkips.value = true
-  batchDone.value = 0
-  batchTotal.value = plans.length
-  const ready: { comic: Comic; ids: number[] }[] = []
-  let skipped = 0
-  let failed = 0
-  let exported = 0
-  try {
-    // 选中的章节里有已下载的才能进 PDF：一章都没有的整本跳过
-    for (const plan of plans) {
-      const downloaded = new Set(
-        plan.comic.chapterInfos
-          .filter((chapter) => chapter.isDownloaded === true)
-          .map((chapter) => chapter.chapterId),
-      )
-      const ids = plan.ids.filter((id) => downloaded.has(id))
-      if (ids.length === 0) {
-        skipped += 1
-      } else {
-        ready.push({ comic: plan.comic, ids })
-      }
-      batchDone.value += 1
-    }
-
-    // 有会被跳过的就先问一句，取消就留在选中模式
-    if (skipped > 0 && !(await confirmPdfSkips(skipped))) {
-      return
-    }
-
-    checkingPdfSkips.value = false
-    batchDone.value = 0
-    batchTotal.value = ready.length
-    for (const item of ready) {
-      try {
-        const result = await commands.exportPdfChapters(item.comic, item.ids)
-        if (result.status === 'error') {
-          failed += 1
-          console.error(result.error)
-        } else {
-          exported += 1
-        }
-      } catch (error) {
-        failed += 1
-        console.error(error)
-      }
-      batchDone.value += 1
-    }
-  } finally {
-    busyAction.value = ''
-    checkingPdfSkips.value = false
-  }
-
-  const parts: string[] = []
-  if (exported > 0) {
-    parts.push(t('mobile.pdfExported', { count: exported }))
-  }
-  if (skipped > 0) {
-    parts.push(t('mobile.pdfSkipped', { count: skipped }))
-  }
-  if (failed > 0) {
-    parts.push(t('mobile.pdfFailed', { count: failed }))
-  }
-  if (parts.length === 0) {
-    parts.push(t('mobile.batchFailed', { count: plans.length }))
-  }
-  const summary = parts.join('，')
-  if (skipped > 0 || failed > 0) {
-    message.warning(summary, { duration: 8000 })
-  } else {
-    message.success(summary, { duration: 8000 })
-  }
-  if (exported > 0) {
-    exit()
-  }
+  const jobs = plans.map(({ comic, ids }) => enqueuePdf(comic, { ids }))
+  message.info(t('exportProgress.pdfQueued'))
+  exit()
+  const results = await Promise.all(jobs)
+  const failed = results.filter(result => result.status === 'error').length
+  if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
+  else message.success(t('mobile.pdfExported', { count: jobs.length }))
 }
 
 /// 取消收藏：只移除收藏，不删除本地文件；逐本调用和桌面收藏按钮同一个命令
@@ -1582,6 +1442,7 @@ async function runUnfavorite(comicIds: number[]) {
           failed += 1
           console.error(result.error)
         } else {
+          if (folderId.value !== TEMP_FOLDER_ID) store.favoriteChanges.set(comicId, false)
           removed += 1
         }
       } catch (error) {
@@ -1595,7 +1456,6 @@ async function runUnfavorite(comicIds: number[]) {
   }
 
   exit()
-  allFavoriteIds.value = undefined
   clearListCache(MEMORY_KEY)
   // 整页取消完就回空态：从第一页重新拉当前文件夹，计数与标签一起刷新
   page.value = 1
@@ -1623,7 +1483,6 @@ async function refresh() {
   clearListMemory(MEMORY_KEY)
   clearListCache(MEMORY_KEY)
   exit()
-  allFavoriteIds.value = undefined
   page.value = 1
   await load(1)
   if (tagsExpanded.value || filterActive.value) {
@@ -1692,7 +1551,6 @@ watch(
       keyword.value = ''
       activeKeyword.value = ''
       folderCounts.value = new Map()
-      allFavoriteIds.value = undefined
       groupViewOpen.value = false
       tagCheckConfirmed.clear()
       indexPromptDismissed.clear()
@@ -1794,10 +1652,11 @@ onBeforeUnmount(() => {
       v-if="selecting"
       :count="selectedCount"
       :busy-text="busyText"
+      :disabled="busy"
+      :page-count="selectionPage.length"
+      @page="selectPage(selectionPage.map(comic => comic.id), $event)"
+      @clear="clearSelection"
       @cancel="exit">
-      <button type="button" :disabled="busy" @click="selectAll">
-        {{ t('mobile.selectAll') }}
-      </button>
       <!-- 没有分组时按钮禁用，外层接住点击给出提示（disabled 按钮自己不收点击） -->
       <span v-if="!groupViewOpen && groups.length === 0" class="add-hint" @click="showNoGroupHint">
         <button type="button" disabled>{{ t('favorite.groups.addTo') }}</button>
@@ -1905,36 +1764,13 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="filter-drawer" :class="{ 'groups-open': groupsExpanded, 'tags-open': tagsExpanded }">
-          <div class="filter-tabs">
-            <button
-              v-if="showGroupDrawer"
-              class="filter-tab group-tab"
-              :class="{ open: groupsExpanded }"
-              type="button"
-              :aria-expanded="groupsExpanded"
-              @click="toggleGroupsDrawer">
-              <ph-folder-simple :size="14" />
-              <span>{{ t('favorite.groups.toggle', { count: groups.length }) }}</span>
-            </button>
-            <button
-              class="filter-tab tag-tab"
-              :class="{ open: tagsExpanded }"
-              type="button"
-              :aria-expanded="tagsExpanded"
-              @click="toggleTagsDrawer">
-              <ph-tag :size="14" />
-              <span>
-                {{
-                  selectedTags.length > 0
-                    ? t('mobile.tagsSelected', { count: selectedTags.length })
-                    : t('mobile.tagFilter')
-                }}
-              </span>
-            </button>
-          </div>
-
-          <div v-if="groupsExpanded && showGroupDrawer" class="group-panel">
+        <favorite-filter-drawer
+          :active="visibleFilter"
+          :show-groups="showGroupDrawer"
+          :group-count="groups.length"
+          :selected-count="selectedTags.length"
+          @toggle="toggleFilter">
+          <template v-if="visibleFilter === 'groups'">
             <div v-if="groups.length > 0" class="group-grid">
               <favorite-group-card
                 v-for="group in groups"
@@ -1944,9 +1780,10 @@ onBeforeUnmount(() => {
                 :comic-ids="group.comicIds.slice(0, 4)"
                 @open="openGroup(group.id)" />
             </div>
-          </div>
+            <p v-else class="group-empty">{{ t('favorite.groups.emptyHint') }}</p>
+          </template>
 
-          <div v-if="tagsExpanded && !groupsExpanded" class="tag-panel">
+          <div v-else-if="tagsExpanded" class="tag-panel">
             <template v-if="tagIndex === null">
               <div class="tag-no-index">
                 <span>{{ t('favorite.tags.noIndex') }}</span>
@@ -2008,7 +1845,7 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </div>
-        </div>
+        </favorite-filter-drawer>
 
         <list-status
           v-if="loading || failed || displayedComics.length === 0"
@@ -2183,114 +2020,10 @@ onBeforeUnmount(() => {
   font-size: 11px;
 }
 
-.filter-drawer {
-  --curve: 12px;
-  margin-top: -4px;
-  background: transparent;
-}
-
-.filter-tabs {
-  display: flex;
-  gap: 8px;
-}
-
-.filter-tab {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 9px 12px;
-  border: 1px solid #e8e8e8;
-  position: relative;
-  border-radius: 12px;
-  background: #fff;
-  color: #555;
-  font-size: 13px;
-  text-align: left;
-}
-
-.filter-tab.open {
-  border-bottom: 0;
-  border-left-color: transparent;
-  border-right-color: transparent;
-  padding-bottom: 10px;
-  color: #333;
-  font-weight: 600;
-}
-
-.filter-tab.group-tab.open,
-.filter-tab.tag-tab.open {
-  border-radius: 12px 12px 0 0;
-}
-
-.filter-drawer .group-panel,
-.filter-drawer .tag-panel {
-  margin-top: var(--curve);
-  padding: 10px 12px 12px;
-  border-radius: 0 0 12px 12px;
-  background: #fff;
-}
-
-.filter-drawer.groups-open .group-panel {
-  border-top-left-radius: 0;
-  border-top-right-radius: 12px;
-}
-
-.filter-drawer.tags-open .tag-panel {
-  border-top-left-radius: 12px;
-  border-top-right-radius: 0;
-}
-
-.filter-drawer.tags-open .tag-tab::after,
-.filter-drawer.groups-open .group-tab::after {
-  position: absolute;
-  top: 100%;
-  z-index: 4;
-  height: var(--curve);
-  background: #fff;
-  content: '';
-}
-
-.filter-drawer.tags-open .tag-tab::after {
-  right: 0;
-  left: calc(-1 * var(--curve) - 1px);
-  -webkit-mask: radial-gradient(circle at 0 0, transparent 0 var(--curve), #000 var(--curve));
-  mask: radial-gradient(circle at 0 0, transparent 0 var(--curve), #000 var(--curve));
-}
-
-.filter-drawer.groups-open .group-tab::after {
-  right: calc(-1 * var(--curve) - 1px);
-  left: 0;
-  -webkit-mask: radial-gradient(circle at 100% 0, transparent 0 var(--curve), #000 var(--curve));
-  mask: radial-gradient(circle at 100% 0, transparent 0 var(--curve), #000 var(--curve));
-}
-
-.tag-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 9px 12px;
-  border: none;
-  border-radius: 12px;
-  background: none;
-  color: #555;
-  font-size: 13px;
-  text-align: left;
-}
-
-.drawer-action {
-  margin-left: auto;
-  color: #999;
-  font-size: 12px;
-}
-
 .tag-panel {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 0 12px 12px;
 }
 
 .tag-no-index {
@@ -2311,12 +2044,6 @@ onBeforeUnmount(() => {
   color: #d96200;
   font-size: 11px;
   white-space: nowrap;
-}
-
-.tag-empty {
-  margin: 0;
-  color: #999;
-  font-size: 12px;
 }
 
 .tag-more {
@@ -2377,33 +2104,6 @@ onBeforeUnmount(() => {
   background: #fff7f0;
   color: #d96200;
   font-size: 11px;
-}
-
-/* 分组抽屉：与标签抽屉同一套观感，默认收起 */
-.group-drawer {
-  border-radius: 12px;
-  background: #fff;
-}
-
-.group-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 9px 12px;
-  border: none;
-  border-radius: 12px;
-  background: none;
-  color: #555;
-  font-size: 13px;
-  text-align: left;
-}
-
-.group-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 0 12px 12px;
 }
 
 .group-empty {

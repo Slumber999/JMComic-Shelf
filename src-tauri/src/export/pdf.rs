@@ -12,7 +12,7 @@ use lopdf::{
 };
 use parking_lot::Mutex;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 use tracing::instrument;
 
@@ -20,8 +20,7 @@ use crate::{
     config::ExportSkipMode,
     events::ExportPdfEvent,
     export::{
-        chapter_export_path, get_downloaded_chapters, get_downloaded_chapters_by_ids,
-        get_image_paths, ComicExportLockGuard, ExportFormat,
+        cbz_direct, chapter_export_path, get_image_paths, ComicExportLockGuard, ExportFormat,
     },
     extensions::AppHandleExt,
     types::{ChapterInfo, Comic},
@@ -61,10 +60,84 @@ impl Drop for PdfMergeErrorEventGuard {
     }
 }
 
+pub(crate) struct PdfScratch(PathBuf);
+
+impl PdfScratch {
+    pub fn new(root: &Path) -> eyre::Result<Self> {
+        let dir = root.join(format!(".pdf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PdfScratch {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!("清理 PDF 临时目录失败: {err}");
+        }
+    }
+}
+
+pub(crate) struct PdfImages {
+    pub paths: Vec<PathBuf>,
+    // Only files created for this export belong to the guard.
+    _scratch: Option<PdfScratch>,
+}
+
+pub(crate) fn chapter_images(
+    app: &AppHandle,
+    chapter: &ChapterInfo,
+    task_id: &str,
+) -> eyre::Result<PdfImages> {
+    if let Some(dir) = chapter
+        .chapter_download_dir
+        .as_ref()
+        .filter(|dir| chapter.is_downloaded == Some(true) && dir.is_dir())
+    {
+        let paths = get_image_paths(dir, false)?;
+        if !paths.is_empty() {
+            return Ok(PdfImages {
+                paths,
+                _scratch: None,
+            });
+        }
+    }
+    let cache = app.path().app_cache_dir()?;
+    std::fs::create_dir_all(&cache)?;
+    let scratch = PdfScratch::new(&cache)?;
+    let format = crate::types::DownloadFormat::Jpeg;
+    let paths = tauri::async_runtime::block_on(async {
+        let jobs = cbz_direct::chapter_images(app, chapter, format).await?;
+        let mut paths = Vec::with_capacity(jobs.len());
+        let total = jobs.len() as u32;
+        for (i, url, blocks, ext) in jobs {
+            let bytes = cbz_direct::download_and_encode_img(app, &url, blocks, format).await?;
+            let path = scratch.path().join(format!("{i:06}.{ext}"));
+            std::fs::write(&path, bytes)?;
+            paths.push(path);
+            let _ = ExportPdfEvent::Images {
+                uuid: task_id.to_owned(),
+                current: paths.len() as u32,
+                total,
+            }
+            .emit(app);
+        }
+        Ok::<_, eyre::Report>(paths)
+    })?;
+    Ok(PdfImages {
+        paths,
+        _scratch: Some(scratch),
+    })
+}
+
 #[allow(clippy::cast_possible_truncation)]
 #[allow(clippy::too_many_lines)]
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub fn pdf(app: &AppHandle, comic: &Comic) -> eyre::Result<()> {
+pub fn pdf(app: &AppHandle, comic: &Comic, task_id: String) -> eyre::Result<()> {
     let comic_id = comic.id;
     let comic_title = &comic.name;
     let export_lock = app.get_export_lock().inner().clone();
@@ -93,17 +166,27 @@ pub fn pdf(app: &AppHandle, comic: &Comic) -> eyre::Result<()> {
         (skip_mode, enable_merge)
     };
 
-    // 获取已下载章节
-    let downloaded_chapters = get_downloaded_chapters(&comic.chapter_infos);
-
+    let selected_chapters = comic.chapter_infos.clone();
     // 调用内部实现
-    pdf_internal(app, comic, downloaded_chapters, skip_mode, enable_merge)
+    pdf_internal(
+        app,
+        comic,
+        task_id,
+        selected_chapters,
+        skip_mode,
+        enable_merge,
+    )
 }
 
 #[allow(clippy::cast_possible_truncation)]
 #[allow(clippy::too_many_lines)]
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub fn pdf_chapters(app: &AppHandle, comic: &Comic, chapter_ids: Vec<i64>) -> eyre::Result<()> {
+pub fn pdf_chapters(
+    app: &AppHandle,
+    comic: &Comic,
+    chapter_ids: Vec<i64>,
+    task_id: String,
+) -> eyre::Result<()> {
     let comic_id = comic.id;
     let comic_title = &comic.name;
     let export_lock = app.get_export_lock().inner().clone();
@@ -117,10 +200,20 @@ pub fn pdf_chapters(app: &AppHandle, comic: &Comic, chapter_ids: Vec<i64>) -> ey
         lock: export_lock.clone(),
         comic_id,
     };
-    // 获取指定已下载章节
-    let downloaded_chapters = get_downloaded_chapters_by_ids(&comic.chapter_infos, &chapter_ids);
-
-    pdf_internal(app, comic, downloaded_chapters, ExportSkipMode::None, false)
+    let selected_chapters = comic
+        .chapter_infos
+        .iter()
+        .filter(|c| chapter_ids.contains(&c.chapter_id))
+        .cloned()
+        .collect();
+    pdf_internal(
+        app,
+        comic,
+        task_id,
+        selected_chapters,
+        ExportSkipMode::None,
+        false,
+    )
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -129,16 +222,19 @@ pub fn pdf_chapters(app: &AppHandle, comic: &Comic, chapter_ids: Vec<i64>) -> ey
 fn pdf_internal(
     app: &AppHandle,
     comic: &Comic,
-    downloaded_chapters: Vec<ChapterInfo>,
+    create_event_uuid: String,
+    selected_chapters: Vec<ChapterInfo>,
     skip_mode: ExportSkipMode,
     enable_merge: bool,
 ) -> eyre::Result<()> {
-    let create_event_uuid = uuid::Uuid::new_v4().to_string();
+    if selected_chapters.is_empty() {
+        return Err(eyre!("没有可导出的章节"));
+    }
     // 发送开始创建pdf事件
     let _ = ExportPdfEvent::CreateStart {
         uuid: create_event_uuid.clone(),
         comic_title: comic.name.clone(),
-        total: downloaded_chapters.len() as u32,
+        total: selected_chapters.len() as u32,
     }
     .emit(app);
     // 如果success为false，drop时发送CreateError事件
@@ -151,10 +247,11 @@ fn pdf_internal(
     let created_count = Arc::new(AtomicU32::new(0));
 
     let extension = ExportFormat::Pdf.extension();
-    let comic_export_dir = comic
-        .get_comic_export_dir(app)
-        .wrap_err("获取导出目录失败")?;
+    let comic_export_dir = comic.get_comic_export_dir(app)?;
     let pdf_export_dir = comic_export_dir.join(extension);
+    std::fs::create_dir_all(&pdf_export_dir)?;
+    comic.save_metadata_to_dir(&comic_export_dir)?;
+    crate::local_index::invalidate();
 
     // 章节和它们对应的pdf路径(用于合并)
     let chapter_with_pdf_path = Arc::new(Mutex::new(Vec::new()));
@@ -168,8 +265,8 @@ fn pdf_internal(
         .wrap_err("rayon线程池创建失败")?;
 
     thread_pool.install(|| {
-        let downloaded_chapters = downloaded_chapters.into_par_iter();
-        downloaded_chapters.try_for_each(|mut chapter_info| -> eyre::Result<()> {
+        let selected_chapters = selected_chapters.into_par_iter();
+        selected_chapters.try_for_each(|mut chapter_info| -> eyre::Result<()> {
             let _enter = current_span.enter();
             let span = tracing::error_span!(
                 "export_pdf_rayon",
@@ -181,11 +278,26 @@ fn pdf_internal(
             let _enter = span.enter();
 
             // 创建pdf文件（顺带建好目录）
-            let (chapter_download_dir, pdf_path) =
-                chapter_export_path(comic, &chapter_info, &pdf_export_dir, extension)?;
+            let local = chapter_info.is_downloaded == Some(true)
+                && chapter_info
+                    .chapter_download_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.is_dir());
+            let pdf_path = if local && comic.comic_download_dir.is_some() {
+                chapter_export_path(comic, &chapter_info, &pdf_export_dir, extension)?.1
+            } else {
+                pdf_export_dir.join(format!(
+                    "{}.pdf",
+                    crate::utils::filename_filter(&chapter_info.chapter_title)
+                ))
+            };
             // 跳过逻辑
             let should_skip = match skip_mode {
-                ExportSkipMode::SkipExported if chapter_info.is_pdf_exported => true,
+                ExportSkipMode::SkipExported
+                    if chapter_info.is_pdf_exported || pdf_path.exists() =>
+                {
+                    true
+                }
                 ExportSkipMode::SkipExisting if pdf_path.exists() => true,
                 _ => false,
             };
@@ -207,16 +319,9 @@ fn pdf_internal(
                 return Ok(());
             }
 
-            let image_paths = get_image_paths(&chapter_download_dir, true).wrap_err(format!(
-                "获取`{}`中的图片失败",
-                chapter_download_dir.display()
-            ))?;
-
-            create_pdf(image_paths, &pdf_path).wrap_err("创建pdf失败")?;
-
-            // 更新章节导出状态
+            let images = chapter_images(app, &chapter_info, &create_event_uuid)?;
+            create_pdf(images.paths, &pdf_path).wrap_err("创建pdf失败")?;
             chapter_info.is_pdf_exported = true;
-            chapter_info.save_chapter_metadata()?;
 
             // 更新创建pdf的进度
             chapter_with_pdf_path.lock().push((chapter_info, pdf_path));
@@ -236,7 +341,7 @@ fn pdf_internal(
 
     // 发送创建pdf完成事件
     let _ = ExportPdfEvent::CreateEnd {
-        uuid: create_event_uuid,
+        uuid: create_event_uuid.clone(),
         comic_id: comic.id,
         chapter_export_dir: pdf_export_dir.clone(),
     }
@@ -245,7 +350,13 @@ fn pdf_internal(
     // 合并PDF
     if enable_merge {
         let chapter_and_pdf_path_pairs = std::mem::take(&mut *chapter_with_pdf_path.lock());
-        merge_pdf_files(app, comic, &comic_export_dir, chapter_and_pdf_path_pairs)?;
+        merge_pdf_files(
+            app,
+            comic,
+            create_event_uuid,
+            &comic_export_dir,
+            chapter_and_pdf_path_pairs,
+        )?;
     }
 
     Ok(())
@@ -256,6 +367,7 @@ fn pdf_internal(
 fn merge_pdf_files(
     app: &AppHandle,
     comic: &Comic,
+    merge_event_uuid: String,
     comic_export_dir: &Path,
     mut chapter_and_pdf_path_pairs: Vec<(ChapterInfo, PathBuf)>,
 ) -> eyre::Result<()> {
@@ -265,7 +377,6 @@ fn merge_pdf_files(
         .map(|(_, pdf_path)| pdf_path)
         .collect();
 
-    let merge_event_uuid = uuid::Uuid::new_v4().to_string();
     // 发送开始合并pdf事件
     let _ = ExportPdfEvent::MergeStart {
         uuid: merge_event_uuid.clone(),
@@ -283,10 +394,9 @@ fn merge_pdf_files(
     let extension = ExportFormat::Pdf.extension();
     let comic_download_dir_name = comic
         .get_comic_download_dir_name()
-        .wrap_err("获取漫画下载目录名失败")?;
+        .unwrap_or_else(|_| crate::utils::filename_filter(&comic.name));
     let pdf_dir = comic_export_dir.join(extension);
-    std::fs::create_dir_all(&pdf_dir)
-        .wrap_err(format!("创建目录`{}`失败", pdf_dir.display()))?;
+    std::fs::create_dir_all(&pdf_dir).wrap_err(format!("创建目录`{}`失败", pdf_dir.display()))?;
     let save_path = pdf_dir.join(format!("{comic_download_dir_name}.{extension}"));
 
     // 合并pdf
@@ -522,4 +632,24 @@ fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Res
         pdf_path.display()
     ))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    #[test]
+    fn pdf_scratch_is_private_and_cleans_on_error() -> eyre::Result<()> {
+        let root = PdfScratch::new(&std::env::temp_dir())?;
+        let existing = root.path().join("existing.jpg");
+        std::fs::write(&existing, b"original")?;
+        let first = PdfScratch::new(root.path())?;
+        let second = PdfScratch::new(root.path())?;
+        let path = first.path().to_owned();
+        std::fs::write(path.join("page.jpg"), b"temp")?;
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.path().is_dir());
+        assert_eq!(std::fs::read(existing)?, b"original");
+        Ok(())
+    }
 }

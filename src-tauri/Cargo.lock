@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "jmcomic-shelf"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "aes",
  "base64 0.22.1",

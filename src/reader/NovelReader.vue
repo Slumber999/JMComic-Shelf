@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import NovelLayout from './NovelLayout.vue'
+import { useNovelAppearance } from './novelAppearance.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { showError } from '../errors.ts'
 import { commands } from '../bindings.ts'
@@ -57,6 +59,7 @@ let closed = true
 let requestSeq = 0
 
 const scrollContainer = ref<HTMLElement>()
+const { appearance, readingStyle, layoutOpen, updateAppearance } = useNovelAppearance(scrollContainer, showing)
 
 // ---------- 打开 / 关闭 ----------
 
@@ -156,6 +159,10 @@ function onKeydown(event: KeyboardEvent) {
     return
   }
 
+  if (layoutOpen.value) {
+    if (event.key === 'Escape') layoutOpen.value = false
+    return
+  }
   const step = (scrollContainer.value?.clientHeight ?? window.innerHeight) * 0.9
   const container = scrollContainer.value
 
@@ -255,11 +262,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="showing" class="fixed inset-0 z-50 bg-[#111] flex flex-col select-none">
+  <div v-if="showing" :style="readingStyle" class="fixed inset-0 z-50 novel-reader flex flex-col select-none">
     <!-- 顶部工具栏：标题 + 章节切换，布局与漫画阅读器一致 -->
     <div class="relative z-20 flex flex-col gap-1 px-2 py-1.5 bg-black/85 text-white text-sm shrink-0">
       <div class="flex items-center gap-2">
-        <n-button quaternary size="small" @click="showing = false">
+        <n-button quaternary size="small" :aria-label="t('desktop.close')" @click="showing = false">
           <template #icon>
             <n-icon size="18">
               <PhX />
@@ -271,6 +278,7 @@ onBeforeUnmount(() => {
           {{ props.target.novelTitle }}
         </span>
 
+        <button type="button" class="layout-button" :title="t('novel.layout')" :aria-label="t('novel.layout')" @click="layoutOpen = true">Aa</button>
         <span v-if="opening" class="text-orange-4 whitespace-nowrap">{{ t('novel.loadingChapter') }}</span>
         <span class="text-gray-400 whitespace-nowrap">
           {{ chapterIndex + 1 }} / {{ chapters.length || '…' }}
@@ -351,19 +359,37 @@ onBeforeUnmount(() => {
         <p v-for="(paragraph, index) in paragraphs" :key="index" class="novel-paragraph">{{ paragraph }}</p>
       </div>
     </div>
+    <NovelLayout v-if="layoutOpen" :value="appearance" @change="updateAppearance" @close="layoutOpen = false" />
   </div>
 </template>
 
 <style scoped>
+.novel-reader {
+  background: var(--novel-bg);
+  color: var(--novel-text);
+}
+
+.novel-reader :deep(.n-button) { color: #eee; }
+
+.layout-button {
+  border: 0;
+  border-radius: 6px;
+  background: #ffffff18;
+  color: #fff;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.layout-button:hover { background: #ffffff30; }
+
 .novel-heading {
-  @apply m-0 mb-4 text-center text-base font-medium text-gray-300;
+  @apply m-0 mb-4 text-center font-medium;
+  font-size: calc(var(--novel-size) * 1.15);
 }
 
 .novel-paragraph {
   @apply m-0 mb-2 text-justify;
-  font-size: 16px;
-  line-height: 2;
-  color: #dcdcdc;
+  font-size: var(--novel-size);
+  line-height: var(--novel-spacing);
   word-break: break-word;
 }
 </style>

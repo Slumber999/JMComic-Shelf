@@ -4,7 +4,6 @@ import { GetWeeklyInfoRespData, SearchResult, commands } from '../bindings.ts'
 import { scrollListToTop } from '../listScroll.ts'
 import { NPagination, NSelect, NTab, NTabs, SelectProps } from 'naive-ui'
 import ComicCard from '../components/ComicCard.vue'
-import { useGridColumns } from '../comicGrid.ts'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
 import { useStore } from '../store.ts'
 import { useI18n } from '../i18n.ts'
@@ -37,10 +36,7 @@ const rankingOrder = ref('mv_w')
 const rankingCategory = ref('0')
 const rankingPage = ref(1)
 const listRef = ref<HTMLElement>()
-/// 网格列数跟着窗口宽度走；排行榜和每周必看是两个容器，各看各的
-const gridStyle = useGridColumns(listRef, () => store.gridItemWidth)
 const weeklyListRef = ref<HTMLElement>()
-const weeklyGridStyle = useGridColumns(weeklyListRef, () => store.gridItemWidth)
 const rankingResult = ref<SearchResult>()
 
 const rankingPageCount = computed(() =>
@@ -49,9 +45,7 @@ const rankingPageCount = computed(() =>
 
 const rankingLoading = ref<boolean>(false)
 const weeklyLoading = ref<boolean>(false)
-const loading = computed(() =>
-  currentView.value === 'ranking' ? rankingLoading.value : weeklyLoading.value,
-)
+const loading = computed(() => (currentView.value === 'ranking' ? rankingLoading.value : weeklyLoading.value))
 
 /// 连点榜种/周期/翻页时只认最后一次请求：旧响应晚到不许覆盖新结果
 let rankingRequestId = 0
@@ -200,18 +194,13 @@ onMounted(async () => {
     <div
       ref="listRef"
       v-if="!loading && currentView === 'ranking' && rankingResult !== undefined"
-      class="overflow-auto box-border px-2 pt-2"
-      :class="store.comicLayout === 'list' ? 'flex flex-col gap-row-2' : 'grid gap-2 content-start'"
-      :style="store.comicLayout === 'grid' ? gridStyle : undefined">
+      class="overflow-auto box-border px-2 pt-2 comic-grid">
       <ComicCard
         v-for="comicInRanking in rankingResult.content"
         :key="comicInRanking.id"
-        :layout="store.comicLayout"
         :comic-id="comicInRanking.id"
         :comic-title="comicInRanking.name"
         :comic-author="comicInRanking.author"
-        :comic-category="comicInRanking.category"
-        :comic-category-sub="comicInRanking.categorySub"
         :comic-downloaded="comicInRanking.isDownloaded"
         :comic-download-dir="comicInRanking.comicDownloadDir"
         :is-favorite="comicInRanking.isFavorite" />
@@ -223,27 +212,19 @@ onMounted(async () => {
       <span class="text-xs text-gray-500">
         {{ t('ranking.totalCount', { count: rankingResult?.total ?? 0 }) }}
       </span>
-      <n-pagination
-        :page-count="rankingPageCount"
-        :page="rankingPage"
-        @update:page="rankingPage = $event" />
+      <n-pagination :page-count="rankingPageCount" :page="rankingPage" @update:page="rankingPage = $event" />
     </div>
 
     <div
       ref="weeklyListRef"
       v-if="!loading && currentView === 'weekly' && store.getWeeklyResult !== undefined"
-      class="overflow-auto box-border px-2 pt-2"
-      :class="store.comicLayout === 'list' ? 'flex flex-col gap-row-2' : 'grid gap-2 content-start'"
-      :style="store.comicLayout === 'grid' ? weeklyGridStyle : undefined">
+      class="overflow-auto box-border px-2 pt-2 comic-grid">
       <ComicCard
         v-for="comicInWeekly in store.getWeeklyResult.list"
         :key="comicInWeekly.id"
-        :layout="store.comicLayout"
         :comic-id="comicInWeekly.id"
         :comic-title="comicInWeekly.name"
         :comic-author="comicInWeekly.author"
-        :comic-category="comicInWeekly.category"
-        :comic-category-sub="comicInWeekly.category_sub"
         :comic-downloaded="comicInWeekly.is_downloaded"
         :comic-download-dir="comicInWeekly.comic_download_dir"
         :is-favorite="comicInWeekly.is_favorite" />

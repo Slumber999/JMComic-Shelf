@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { storedRecords } from './storedRecords.ts'
 import { t } from '../i18n.ts'
 
 /// 阅读进度：存在 localStorage 的 `reader:<comicId>` 里
@@ -16,11 +16,6 @@ export interface ReaderProgress {
   updatedAt: number
 }
 
-const KEY_PREFIX = 'reader:'
-
-/// 模块级单例：所有组件共享同一份进度，换章后卡片上的进度会立刻刷新
-const progressMap = ref<Record<string, ReaderProgress>>({})
-
 function normalize(raw: unknown): ReaderProgress | undefined {
   if (raw === null || typeof raw !== 'object') {
     return undefined
@@ -35,39 +30,20 @@ function normalize(raw: unknown): ReaderProgress | undefined {
   }
 }
 
-/// 扫描 localStorage，把已有进度都读进来
-/// - 单章漫画的记录直接丢掉（旧版本不区分单章多章）
-function loadAllProgress() {
-  const map: Record<string, ReaderProgress> = {}
-  try {
-    for (let index = 0; index < localStorage.length; index++) {
-      const key = localStorage.key(index)
-      if (key === null || !key.startsWith(KEY_PREFIX)) {
-        continue
-      }
-      const progress = normalize(JSON.parse(localStorage.getItem(key) ?? 'null'))
-      if (progress !== undefined && progress.totalChapters > 1) {
-        map[key.slice(KEY_PREFIX.length)] = progress
-      }
-    }
-  } catch {
-    // 忽略 localStorage 读取失败
-  }
-  progressMap.value = map
-}
+// 旧版本还记单章进度，读取时忽略。
+const progressMap = storedRecords('reader:', (raw) => {
+  const progress = normalize(raw)
+  return progress && progress.totalChapters > 1 ? progress : undefined
+})
 
 export function getProgress(comicId: number): ReaderProgress | undefined {
-  return progressMap.value[String(comicId)]
+  return progressMap.records.get(comicId)
 }
 
 /// 上次读的漫画（用于「继续阅读」）
 export function lastProgress(): { comicId: number; progress: ReaderProgress } | undefined {
   let best: { comicId: number; progress: ReaderProgress } | undefined
-  for (const [key, progress] of Object.entries(progressMap.value)) {
-    const comicId = Number(key)
-    if (Number.isNaN(comicId)) {
-      continue
-    }
+  for (const [comicId, progress] of progressMap.records) {
     if (best === undefined || progress.updatedAt > best.progress.updatedAt) {
       best = { comicId, progress }
     }
@@ -78,31 +54,12 @@ export function lastProgress(): { comicId: number; progress: ReaderProgress } | 
 /// 记进度；单章漫画不记，顺手把可能残留的旧记录删掉
 export function saveProgress(comicId: number, progress: Omit<ReaderProgress, 'updatedAt'>) {
   if (progress.totalChapters <= 1) {
-    clearProgress(comicId)
+    progressMap.remove(comicId)
     return
   }
 
   const value: ReaderProgress = { ...progress, updatedAt: Date.now() }
-  progressMap.value = { ...progressMap.value, [String(comicId)]: value }
-  try {
-    localStorage.setItem(KEY_PREFIX + String(comicId), JSON.stringify(value))
-  } catch {
-    // 忽略 localStorage 写入失败
-  }
-}
-
-function clearProgress(comicId: number) {
-  const key = String(comicId)
-  if (progressMap.value[key] !== undefined) {
-    const next = { ...progressMap.value }
-    delete next[key]
-    progressMap.value = next
-  }
-  try {
-    localStorage.removeItem(KEY_PREFIX + key)
-  } catch {
-    // 忽略 localStorage 删除失败
-  }
+  progressMap.set(comicId, value)
 }
 
 /// 「读到第 3 话」
@@ -113,7 +70,7 @@ export function progressLabel(progress: ReaderProgress): string {
 // ---------- 已读章节 ----------
 
 /// 已读章节：单独存 `reader-read:<comicId>`，值形如 `{ "3": { at: 1700000000000 } }`
-/// - 不塞进 ReaderProgress：clearProgress 会整条删掉，会把已读记录一起抹掉
+/// - 不塞进 ReaderProgress：避免清除进度时一起删除已读记录
 /// - 每本最多 1000 条，超出按 at 最旧的淘汰
 const READ_KEY_PREFIX = 'reader-read:'
 const MAX_READ_CHAPTERS = 1000
@@ -125,8 +82,7 @@ export interface ReadChapterEntry {
 
 type ReadChapterRecord = Record<number, ReadChapterEntry>
 
-/// 模块级单例：阅读器标记后，桌面 / 移动的章节列表都立刻刷新
-const readChaptersMap = ref<Record<string, ReadChapterRecord>>({})
+const readChaptersMap = storedRecords(READ_KEY_PREFIX, normalizeReadChapters)
 
 /// 容错解析：坏数据、旧格式（只存了时间戳数字）都尽量还原，认不出来的当空
 function normalizeReadChapters(raw: unknown): ReadChapterRecord {
@@ -159,33 +115,14 @@ function trimReadChapters(record: ReadChapterRecord): ReadChapterRecord {
   return kept
 }
 
-/// 扫描 localStorage，把已有已读记录都读进来
-function loadAllReadChapters() {
-  const map: Record<string, ReadChapterRecord> = {}
-  try {
-    for (let index = 0; index < localStorage.length; index++) {
-      const key = localStorage.key(index)
-      if (key === null || !key.startsWith(READ_KEY_PREFIX)) {
-        continue
-      }
-      map[key.slice(READ_KEY_PREFIX.length)] = normalizeReadChapters(
-        JSON.parse(localStorage.getItem(key) ?? 'null'),
-      )
-    }
-  } catch {
-    // 忽略 localStorage 读取失败
-  }
-  readChaptersMap.value = map
-}
-
 /// 某本漫画已读的章节下标
 export function getReadChapters(comicId: number): Set<number> {
-  const record = readChaptersMap.value[String(comicId)]
+  const record = readChaptersMap.records.get(comicId)
   return new Set(record === undefined ? [] : Object.keys(record).map(Number))
 }
 
 export function isChapterRead(comicId: number, chapterIndex: number): boolean {
-  return readChaptersMap.value[String(comicId)]?.[chapterIndex] !== undefined
+  return readChaptersMap.records.get(comicId)?.[chapterIndex] !== undefined
 }
 
 export function markChapterRead(comicId: number, chapterIndex: number) {
@@ -193,40 +130,15 @@ export function markChapterRead(comicId: number, chapterIndex: number) {
     return
   }
 
-  const key = String(comicId)
-  const current = readChaptersMap.value[key] ?? {}
+  const current = readChaptersMap.records.get(comicId) ?? {}
   if (current[chapterIndex] !== undefined) {
     return
   }
 
   const next = trimReadChapters({ ...current, [chapterIndex]: { at: Date.now() } })
-  readChaptersMap.value = { ...readChaptersMap.value, [key]: next }
-  try {
-    localStorage.setItem(READ_KEY_PREFIX + key, JSON.stringify(next))
-  } catch {
-    // 忽略 localStorage 写入失败
-  }
+  readChaptersMap.set(comicId, next)
 }
 
-/// 清掉一本漫画的已读记录；阅读进度由 clearProgress 自己管
 export function clearComicRead(comicId: number) {
-  const key = String(comicId)
-  if (readChaptersMap.value[key] !== undefined) {
-    const next = { ...readChaptersMap.value }
-    delete next[key]
-    readChaptersMap.value = next
-  }
-  try {
-    localStorage.removeItem(READ_KEY_PREFIX + key)
-  } catch {
-    // 忽略 localStorage 删除失败
-  }
+  readChaptersMap.remove(comicId)
 }
-
-loadAllProgress()
-// 独立阅读窗口写入进度后，主窗口靠 storage 事件重读
-window.addEventListener('storage', loadAllProgress)
-
-loadAllReadChapters()
-// 已读章节同样靠 storage 事件跨窗口 / 跨标签页同步
-window.addEventListener('storage', loadAllReadChapters)

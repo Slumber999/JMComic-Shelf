@@ -239,6 +239,7 @@ enum ApiPath {
     GetScrambleId,
     GetFavoriteFolder,
     FavoriteTags,
+    UpdateFavoriteTags,
     GetWeeklyInfo,
     GetWeekly,
     GetSerialization,
@@ -270,6 +271,7 @@ impl ApiPath {
             ApiPath::GetScrambleId => "/chapter_view_template",
             ApiPath::GetFavoriteFolder => "/favorite",
             ApiPath::FavoriteTags => "/tags_favorite",
+            ApiPath::UpdateFavoriteTags => "/tags_favorite_update",
             ApiPath::GetWeeklyInfo => "/week",
             ApiPath::GetWeekly => "/week/filter",
         ApiPath::GetSerialization => "/serialization",
@@ -691,3 +693,4 @@ mod decrypt_tests {
 }
 
 mod client;
+mod favorite_pages;

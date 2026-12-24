@@ -86,19 +86,21 @@ impl DownloadManager {
         skip_all,
         fields(comic_id = comic.id, comic_title = comic.name)
     )]
-    pub fn create_download_tasks(&self, mut comic: Comic, chapter_ids: &[i64]) {
+    pub fn create_download_tasks(&self, mut comic: Comic, chapter_ids: &[i64]) -> Vec<i64> {
         if let Err(err) = comic.ensure_download_dir_fields(&self.app) {
             let err_title = "批量创建下载任务失败";
             let message = err.to_message();
             tracing::error!(err_title, message);
-            return;
+            return chapter_ids.to_vec();
         }
 
+        let mut failed = Vec::new();
         for chapter_id in chapter_ids {
             let span = tracing::error_span!("create_download_task", chapter_id = chapter_id);
             let _enter = span.enter();
 
             if let Err(err) = self.create_download_task_inner(comic.clone(), *chapter_id) {
+                failed.push(*chapter_id);
                 let err_title = "章节ID对应的下载任务创建失败";
                 let message = err.to_message();
                 tracing::error!(err_title, message);
@@ -106,6 +108,7 @@ impl DownloadManager {
         }
 
         self.save_tasks();
+        failed
     }
 
     async fn emit_download_speed_loop(app: AppHandle, byte_per_sec: Arc<AtomicU64>) {

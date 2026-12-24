@@ -1,75 +1,28 @@
-<script lang="ts">
-import type { MultiScanState } from '../search/multiKeyword.ts'
-
-/// 多关键词扫描缓存：key = 关键词组 + 排序 + 年月，切页签、换分组回来都不重扫
-const multiScanCache = new Map<string, MultiScanState>()
-</script>
-
 <script setup lang="ts">
-import { useSearchBlock } from '../searchBlock.ts'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import FavoriteTagLabel from '../components/FavoriteTagLabel.vue'
+import { useTagManagement } from '../search/useTagManagement.ts'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { showError } from '../errors.ts'
 import { commands, SearchSort } from '../bindings.ts'
-import {
-  createMultiScanState,
-  HIT_BATCH_SIZE,
-  pickPrimaryIndex,
-  probeTotal,
-  scanPages,
-  splitKeywords,
-} from '../search/multiKeyword.ts'
-import type { PageFetcher } from '../search/multiKeyword.ts'
+import { queryTags, toggleQueryTag, type Operator } from '../search/queryTags.ts'
 import { scrollListToTop } from '../listScroll.ts'
-import {
-  NButton,
-  NDropdown,
-  NIcon,
-  NInput,
-  NInputGroup,
-  NPagination,
-  NSelect,
-  SelectProps,
-  useMessage,
-} from 'naive-ui'
+import { NButton, NDropdown, NIcon, NInput, NInputGroup, NPagination, NSelect, SelectProps, useMessage } from 'naive-ui'
 import ComicCard from '../components/ComicCard.vue'
-import { NModal, NTag } from 'naive-ui'
-import { useGridColumns } from '../comicGrid.ts'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
-import {
-  PhClockCounterClockwise,
-  PhMagnifyingGlass,
-  PhShieldSlash,
-  PhTag,
-  PhTagSimple,
-} from '@phosphor-icons/vue'
+import { PhClockCounterClockwise, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { useStore } from '../store.ts'
 import { useI18n } from '../i18n.ts'
+import { loadOfficialCategories } from '../search/officialCategories.ts'
+import { useFavoriteTags } from '../search/useFavoriteTags.ts'
 import { useLocalTags } from '../localTags.ts'
 import { tagExpandLabel } from '../tagCloudPaging.ts'
 
 const store = useStore()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const message = useMessage()
 
 const HISTORY_KEY = 'search:history'
 const MAX_HISTORY = 20
-
-const blockedDialogShowing = ref(false)
-
-const {
-  words: blockedWords,
-  manual: manualWords,
-  groups: blockGroups,
-  input: blockInput,
-  visible: visibleComics,
-  toggle: toggleBlockedWord,
-  toggleManual: toggleManualWord,
-  forgetManual: forgetManualWords,
-  add: addBlockedWord,
-} = useSearchBlock(
-  () => store.searchResult?.content ?? [],
-  () => store.categoryResp?.blocks ?? [],
-)
 
 const sortOptions = computed<SelectProps['options']>(() => [
   { label: t('search.newest'), value: 'Latest' },
@@ -80,17 +33,14 @@ const sortOptions = computed<SelectProps['options']>(() => [
 
 const searchInput = ref<string>('')
 const searching = ref<boolean>(false)
-/// 多标签搜索开关：默认关闭，关闭时多关键词也交回官方（官方按 OR 处理）；不写配置，重进即为关闭
-const multiTagSearchEnabled = ref<boolean>(false)
+const operator = ref<Operator>()
+const applied = computed(() => queryTags(searchInput.value))
+let requestId = 0
 const sortSelected = ref<SearchSort>('Latest')
 const searchPage = ref<number>(1)
-/// 当前展示的多关键词 AND 结果（undefined = 普通关键词搜索或分类浏览）
-const multiState = ref<MultiScanState>()
-/// 「加载更多」进行中：只让按钮转圈，列表保持可见
-const loadingMore = ref<boolean>(false)
+// 翻页沿用已提交的关键词，输入框可先编辑下一次搜索。
+const submittedKeyword = ref('')
 const listRef = ref<HTMLElement>()
-/// 网格列数跟着窗口宽度走
-const gridStyle = useGridColumns(listRef, () => store.gridItemWidth)
 
 // 官方分类树 + 常用标签（/categories）
 const categoryResp = computed(() => store.categoryResp)
@@ -120,10 +70,13 @@ const monthSelected = ref<number>(0)
 // 搜索历史
 const history = ref<string[]>([])
 
-// （以前进搜索页会触发一次全库扫描 + 全量反序列化）
-// 下载目录和导出目录共用同一份，切换来源时不变；收藏的作者是另一组，由 localTags 一起给出
-const { tags: localTags, authors: localAuthors, tagPaging: localTagPaging, loadLocalTags } =
-  useLocalTags()
+const { editingTags, removeFavoriteTag, library } = useTagManagement()
+const tagsVisible = () => store.currentTabName === 'search' && officialTagsExpanded.value
+const favoriteTags = useFavoriteTags(tagsVisible)
+watch(tagsVisible, (visible) => {
+  if (!visible) editingTags.value = false
+})
+const { tags: localTags, tagPaging: localTagPaging, loadLocalTags } = useLocalTags()
 
 /// 本地标签云分页：初始 30 个，每次「展开更多」+50，收起回 30；官方标签区仍是整块展开/收起
 const {
@@ -135,7 +88,7 @@ const {
   collapse: collapseLocalTags,
 } = localTagPaging
 
-/// 两块标签区一起跟当前视图走：首页（关键词为空）展开官方标签区，搜索/分类浏览收起；
+/// 标签区一起跟当前视图走：首页（关键词为空）展开官方标签区，搜索/分类浏览收起；
 /// 本地标签云不整块展开，只会被收起回初始 30 个
 function setTagsExpanded(expanded: boolean) {
   officialTagsExpanded.value = expanded
@@ -145,12 +98,9 @@ function setTagsExpanded(expanded: boolean) {
 }
 
 const tagsHeaderText = computed(() => {
-  const official =
-    categoryResp.value?.blocks.reduce((sum, block) => sum + block.content.length, 0) ?? 0
+  const official = categoryResp.value?.blocks.reduce((sum, block) => sum + block.content.length, 0) ?? 0
   const local = localTags.value.length
-  return local > 0
-    ? t('search.popularTagsWithLocal', { official, local })
-    : t('search.popularTags', { official })
+  return local > 0 ? t('search.popularTagsWithLocal', { official, local }) : t('search.popularTags', { official })
 })
 
 // 每次回到搜索页时刷新一次（后端索引里已有缓存，代价很小）
@@ -185,34 +135,6 @@ const searchPageCount = computed(() => {
   return Math.ceil(store.searchResult.total / PAGE_SIZE)
 })
 
-/// 多关键词的进度文案：官方 total 显示不准（写几千条、翻几页就没了），只报真实扫描进度
-const multiProgressText = computed(() => {
-  const state = multiState.value
-  if (state === undefined) {
-    return ''
-  }
-  if (state.limitReached) {
-    return t('search.scanLimitReached', { scanned: state.scanned })
-  }
-  if (state.exhausted) {
-    return t('search.scanFinished', { scanned: state.scanned, hits: state.hits.length })
-  }
-  // 拉过详情就说明这批命中是核对过标签的，条数也如实报出来
-  if (state.looked > 0) {
-    return t('search.scanProgressTagged', {
-      scanned: state.scanned,
-      looked: state.looked,
-      hits: state.hits.length,
-    })
-  }
-  return t('search.scanProgress', { scanned: state.scanned, hits: state.hits.length })
-})
-
-/// 还能继续往后扫才给「加载更多」
-const multiCanLoadMore = computed(
-  () => multiState.value !== undefined && !multiState.value.exhausted && !multiState.value.limitReached,
-)
-
 const ALL_CATEGORY_SLUG = '0'
 
 // 分类条目：每项有唯一 key（同名子分类如「汉化」在多个主分类下重复，不能拿名字当 value）
@@ -232,8 +154,7 @@ const categoryEntries = computed(() => {
     if (category.name === '') {
       continue
     }
-    const groupLabel =
-      category.totalAlbums > 0 ? `${category.name}(${category.totalAlbums})` : category.name
+    const groupLabel = category.totalAlbums > 0 ? `${category.name}(${category.totalAlbums})` : category.name
     // 空 slug 的节点（最新A漫）用 c=0，也就是全部漫画
     const categorySlug = category.slug === '' ? ALL_CATEGORY_SLUG : category.slug
 
@@ -261,9 +182,7 @@ const categoryEntries = computed(() => {
   return entries
 })
 
-const categoryEntryByKey = computed(
-  () => new Map(categoryEntries.value.map((entry) => [entry.key, entry])),
-)
+const categoryEntryByKey = computed(() => new Map(categoryEntries.value.map((entry) => [entry.key, entry])))
 
 const categoryOptions = computed<SelectProps['options']>(() => {
   const groups = new Map<string, SelectProps['options']>()
@@ -285,7 +204,7 @@ const historyOptions = computed(() =>
   history.value.length === 0
     ? [{ label: t('search.noHistory'), key: 'empty', disabled: true }]
     : [
-        ...history.value.map((keyword) => ({ label: keyword, key: keyword })),
+        ...history.value.map((keyword) => ({ label: keyword, key: 'query:' + keyword })),
         { type: 'divider' as const, key: 'divider' },
         { label: t('search.clearHistory'), key: '__clear__' },
       ],
@@ -306,18 +225,10 @@ onMounted(async () => {
     // 忽略
   }
 
-  // 整个会话只拉一次：重复请求会让选项对象不断重建、下拉框看起来在"变"
-  if (store.categoryResp !== undefined) {
-    return
-  }
-
-  const result = await commands.getCategories()
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    return
-  }
-  store.categoryResp = result.data
+  const language = locale.value
+  await loadOfficialCategories(language, (data) => {
+    if (locale.value === language) store.categoryResp = data
+  })
 })
 
 function saveHistory() {
@@ -343,203 +254,65 @@ function onHistorySelect(key: string) {
     saveHistory()
     return
   }
-  if (key === 'empty') {
-    return
-  }
-  searchInput.value = key
-  void search(key, 1, sortSelected.value)
+  if (!key.startsWith('query:')) return
+  searchInput.value = key.slice(6)
+  if (!operator.value) void search(searchInput.value, 1, sortSelected.value)
+}
+
+function home() {
+  requestId++
+  searching.value = false
+  searchInput.value = ''
+  searchPage.value = 1
+  submittedKeyword.value = ''
+  store.searchResult = undefined
+  operator.value = undefined
+  resetFilters()
+  setTagsExpanded(true)
 }
 
 async function search(keyword: string, page: number, sort: SearchSort) {
   const trimmed = keyword.trim()
-  // 关键词搜索和分类浏览互斥
+  if (!trimmed) return home()
+  const id = ++requestId
+  operator.value = undefined
+  categorySelected.value = null
   browsingCategorySlug.value = null
   browsingCategoryName.value = ''
-
-  // 关键词为空：回到「未搜索」状态（首页默认视图），两块标签都自动展开
-  if (trimmed === '') {
-    setTagsExpanded(true)
-    store.searchResult = undefined
-    multiState.value = undefined
-    searchPage.value = 1
-    message.info(t('search.needKeyword'))
-    return
-  }
-
-  if (searching.value) {
-    message.warning(t('search.searchingBusy'))
-    return
-  }
-
-  // 真正发起搜索：两块标签都收起
   setTagsExpanded(false)
-  multiState.value = undefined
-
-  const keywords = splitKeywords(trimmed)
-  if (multiTagSearchEnabled.value && keywords.length > 1) {
-    if (page === 1) {
-      pushHistory(trimmed)
-    }
-    await searchMultiAnd(keywords, sort)
-    return
-  }
-
   searching.value = true
-  searchPage.value = page
-  if (page === 1) {
-    pushHistory(trimmed)
-  }
-
-  const result = await commands.search(
-    trimmed,
-    page,
-    sort,
-    yearSelected.value === 0 ? null : yearSelected.value,
-    monthSelected.value === 0 ? null : monthSelected.value,
-  )
-
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    searching.value = false
-    return
-  }
-
-  const searchResultVariant = result.data
-  if ('SearchResult' in searchResultVariant) {
-    const respData = searchResultVariant.SearchResult
-    if (respData.content.length === 0) {
-      message.warning(t('search.nothingFound'))
-      searching.value = false
-      return
-    }
-    store.searchResult = respData
-    await nextTick()
-    scrollListToTop(listRef.value)
-  } else if ('Comic' in searchResultVariant) {
-    // 按禁漫号直接命中：回到未搜索状态并展开标签，返回后不残留「搜索中」
-    searchInput.value = ''
-    store.searchResult = undefined
-    multiState.value = undefined
-    setTagsExpanded(true)
-    store.pickComic(searchResultVariant.Comic)
-  }
-
-  searching.value = false
-}
-
-/// 多关键词缓存的 key：关键词组 + 排序 + 年月（排序或筛选不同，结果就不同）
-function multiCacheKey(keywords: string[], sort: SearchSort): string {
-  return [keywords.join(' '), sort, yearSelected.value, monthSelected.value].join('|')
-}
-
-/// 主检索词的分页请求：排序与年月筛选都跟着当前选择走
-function fetchPageFor(sort: SearchSort): PageFetcher {
-  return (keyword: string, page: number) =>
-    commands.search(
-      keyword,
-      page,
-      sort,
-      yearSelected.value === 0 ? null : yearSelected.value,
-      monthSelected.value === 0 ? null : monthSelected.value,
-    )
-}
-
-/// 逐本取标签：搜索结果条目本身没有 tags 字段，标签只在 /album 详情里
-async function fetchTagsOf(comicId: number) {
-  return await commands.getComicTags(comicId)
-}
-
-/// 把一份扫描结果挂到界面上：列表复用 store.searchResult，进度另算
-function showMultiState(state: MultiScanState) {
-  multiState.value = state
-  store.searchResult = {
-    searchQuery: state.keywords.join(' '),
-    total: state.hits.length,
-    content: state.hits,
-  }
-}
-
-/// 多关键词严格 AND：
-/// 1. 并发探每个关键词的 total（各只拉第 1 页）
-/// 2. 选 total 最小的当主检索词（要扫的结果集最短）
-/// 3. 按页扫主检索词：标题/作者/分类能全命中的直接收下，
-///    其余逐本拉详情核对标签（官方搜索条目里没有标签），命中满一批就先渲染
-async function searchMultiAnd(keywords: string[], sort: SearchSort) {
-  const key = multiCacheKey(keywords, sort)
-  const cached = multiScanCache.get(key)
-  // 这一组关键词 + 排序已经扫过：直接显示缓存，不重扫
-  if (cached !== undefined) {
-    showMultiState(cached)
-    await nextTick()
-    scrollListToTop(listRef.value)
-    return
-  }
-
-  searching.value = true
+  submittedKeyword.value = trimmed
+  if (page === 1) pushHistory(trimmed)
   try {
-    const year = yearSelected.value === 0 ? null : yearSelected.value
-    const month = monthSelected.value === 0 ? null : monthSelected.value
-    const probes = await Promise.all(keywords.map((keyword) => commands.search(keyword, 1, sort, year, month)))
-
-    const totals: number[] = []
-    for (const probe of probes) {
-      if (probe.status === 'error') {
-        console.error(probe.error)
-        showError(probe.error)
-        return
-      }
-      totals.push(probeTotal(probe.data))
-    }
-
-    const primaryIndex = pickPrimaryIndex(totals)
-    const state = reactive(
-      createMultiScanState(keywords, keywords[primaryIndex], totals[primaryIndex]),
-    ) as MultiScanState
-    multiScanCache.set(key, state)
-    // 先挂上去：state.hits 是同一个响应式数组，边扫边出时列表和进度都实时长
-    showMultiState(state)
-
-    const outcome = await scanPages(state, fetchPageFor(sort), fetchTagsOf, HIT_BATCH_SIZE)
-    if (outcome.reason === 'error') {
-      console.error(outcome.error)
-      showError(outcome.error)
-      // 扫崩了就把这份缓存丢掉、界面清干净，下次重新扫
-      multiScanCache.delete(key)
-      multiState.value = undefined
+    const result = await commands.search(trimmed, page, sort, yearSelected.value || null, monthSelected.value || null)
+    if (id !== requestId) return
+    if (result.status === 'error') {
+      showError(result.error)
       store.searchResult = undefined
+      setTagsExpanded(true)
       return
     }
-    if (state.hits.length === 0) {
-      message.warning(t('search.andNothingFound', { scanned: state.scanned }))
+    if ('Comic' in result.data) {
+      home()
+      store.pickComic(result.data.Comic)
+      return
     }
-    await nextTick()
-    scrollListToTop(listRef.value)
-  } finally {
-    searching.value = false
-  }
-}
-
-/// 加载更多：接着往后扫，再攒一批命中
-async function loadMoreHits() {
-  const state = multiState.value
-  if (state === undefined || loadingMore.value) {
-    return
-  }
-  loadingMore.value = true
-  try {
-    const outcome = await scanPages(
-      state,
-      fetchPageFor(sortSelected.value),
-      fetchTagsOf,
-      state.hits.length + HIT_BATCH_SIZE,
-    )
-    if (outcome.reason === 'error') {
-      console.error(outcome.error)
-      showError(outcome.error)
+    searchPage.value = page
+    store.searchResult = result.data.SearchResult
+    if (!store.searchResult.content.length) {
+      setTagsExpanded(true)
     }
+  } catch (error) {
+    if (id !== requestId) return
+    message.error(String(error))
+    store.searchResult = undefined
+    setTagsExpanded(true)
   } finally {
-    loadingMore.value = false
+    if (id === requestId) {
+      searching.value = false
+      await nextTick()
+      scrollListToTop(listRef.value)
+    }
   }
 }
 
@@ -560,36 +333,37 @@ function sortToOrder(sort: SearchSort): string {
 /// 分类浏览：走官方 /categories/filter 接口按 slug 拉列表
 /// - 官方接口不吃年月筛选，切分类浏览时年月不参与
 async function browseCategory(slug: string, page: number, sort: SearchSort) {
-  if (searching.value) {
-    message.warning(t('search.loadingBusy'))
-    return
-  }
-
-  // 分类浏览按「执行搜索」处理：两块标签都收起
+  const id = ++requestId
+  operator.value = undefined
   setTagsExpanded(false)
-  multiState.value = undefined
   searching.value = true
   searchPage.value = page
 
-  const result = await commands.getRanking(slug, sortToOrder(sort), page)
-
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    searching.value = false
-    return
+  try {
+    const result = await commands.getRanking(slug, sortToOrder(sort), page)
+    if (id !== requestId) return
+    if (result.status === 'error') {
+      showError(result.error)
+      store.searchResult = undefined
+      setTagsExpanded(true)
+      return
+    }
+    store.searchResult = result.data
+    if (!result.data.content.length) {
+      setTagsExpanded(true)
+    }
+  } catch (error) {
+    if (id !== requestId) return
+    message.error(String(error))
+    store.searchResult = undefined
+    setTagsExpanded(true)
+  } finally {
+    if (id === requestId) {
+      searching.value = false
+      await nextTick()
+      scrollListToTop(listRef.value)
+    }
   }
-
-  if (result.data.content.length === 0) {
-    message.warning(t('search.emptyCategory'))
-    searching.value = false
-    return
-  }
-
-  store.searchResult = result.data
-  await nextTick()
-  scrollListToTop(listRef.value)
-  searching.value = false
 }
 
 /// 点击分类：
@@ -599,8 +373,7 @@ function onCategorySelect(key: string | null) {
   categorySelected.value = key
 
   if (key === null || key === '') {
-    browsingCategorySlug.value = null
-    browsingCategoryName.value = ''
+    home()
     return
   }
 
@@ -610,6 +383,9 @@ function onCategorySelect(key: string | null) {
   }
 
   if (entry.categorySlug !== undefined) {
+    yearSelected.value = 0
+    monthSelected.value = 0
+    submittedKeyword.value = ''
     browsingCategorySlug.value = entry.categorySlug
     browsingCategoryName.value = entry.keyword
     searchInput.value = ''
@@ -630,33 +406,59 @@ function loadPage(page: number) {
     return
   }
 
-  void search(searchInput.value.trim(), page, sortSelected.value)
+  void search(submittedKeyword.value, page, sortSelected.value)
 }
 
-/// 当前搜索词里的所有词（空格分隔），用来高亮已经加进搜索词的标签
-const keywordTokens = computed(() => new Set(splitKeywords(searchInput.value)))
-
-/// 点击标签：累加到当前搜索词后面（空格分隔，禁漫支持多标签搜索）
-/// - 再点一次同一个标签 = 从搜索词里去掉
-/// - 收起标签区的时机改成"真正触发搜索时"（见 search()）
+const keywordTokens = computed(
+  () =>
+    new Set(
+      searchInput.value
+        .trim()
+        .split(/\s+/)
+        .map((token) => token.replace(/^[+-]/, '')),
+    ),
+)
+function chooseOperator(next: Operator) {
+  operator.value = operator.value === next ? undefined : next
+  setTagsExpanded(true)
+}
 function onTagClick(tag: string) {
-  const tokens = splitKeywords(searchInput.value)
-  const next = tokens.includes(tag)
-    ? tokens.filter((token) => token !== tag)
-    : [...tokens, tag]
-  searchInput.value = next.join(' ')
+  searchInput.value = operator.value ? toggleQueryTag(searchInput.value, tag, operator.value) : tag
+  if (!operator.value) void search(searchInput.value, 1, sortSelected.value)
+}
+function removeTag(token: string) {
+  searchInput.value = searchInput.value
+    .split(/\s+/)
+    .filter((part) => part !== token)
+    .join(' ')
+    .trim()
+  if (!operator.value) void search(searchInput.value, 1, sortSelected.value)
+}
+function refreshSearch() {
+  if (operator.value) return
+  if (browsingCategorySlug.value || submittedKeyword.value) loadPage(1)
+  else if (searchInput.value.trim()) void search(searchInput.value, 1, sortSelected.value)
 }
 
 function onYearChange(value: number) {
   yearSelected.value = value
-  void search(searchInput.value.trim(), 1, sortSelected.value)
+  refreshSearch()
 }
 
 function onMonthChange(value: number) {
   monthSelected.value = value
-  void search(searchInput.value.trim(), 1, sortSelected.value)
+  refreshSearch()
 }
 
+function clearFilters() {
+  if (browsingCategorySlug.value !== null) return home()
+  resetFilters()
+  refreshSearch()
+}
+function toggleTagList() {
+  operator.value = undefined
+  setTagsExpanded(!officialTagsExpanded.value)
+}
 function resetFilters() {
   categorySelected.value = null
   browsingCategorySlug.value = null
@@ -675,52 +477,41 @@ function resetFilters() {
         size="small"
         clearable
         :placeholder="t('search.keywordLabel')"
-        @keydown.enter="search(searchInput.trim(), 1, sortSelected)">
+        @clear="home"
+        @keydown.enter="!$event.isComposing && search(searchInput.trim(), 1, sortSelected)">
         <template #prefix>
           <n-icon size="16">
             <PhMagnifyingGlass />
           </n-icon>
         </template>
       </n-input>
-      <!-- 多标签搜索开关：紧贴搜索框右侧；橙色=启用严格 AND，灰色=走官方搜索
-           关闭态加 multi-tag-toggle-off：默认按钮 hover/focus 时描边和图标都会变橙，
-           点完开关焦点还留在按钮上，就会一直挂着一道橙线 -->
-      <n-button
-        size="small"
-        :type="multiTagSearchEnabled ? 'primary' : 'default'"
-        :class="multiTagSearchEnabled ? '' : 'multi-tag-toggle-off'"
-        @click="multiTagSearchEnabled = !multiTagSearchEnabled">
-        <template #icon>
-          <n-icon size="16">
-            <PhTagSimple />
-          </n-icon>
-        </template>
-      </n-button>
       <n-select
-        class="w-32%"
+        class="sort-control"
         v-model:value="sortSelected"
         :options="sortOptions"
         :show-checkmark="false"
         size="small"
-        @update-value="search(searchInput.trim(), 1, $event)" />
-      <!-- 和多标签搜索开关同款：无色图标按钮，有屏蔽词时才亮成橙色 -->
+        @update-value="refreshSearch" />
       <n-button
         size="small"
-        :type="blockedWords.length > 0 ? 'primary' : 'default'"
-        :class="blockedWords.length > 0 ? '' : 'multi-tag-toggle-off'"
-        :title="t('search.blockTags')"
-        @click="blockedDialogShowing = true">
-        <template #icon>
-          <n-icon size="16">
-            <PhShieldSlash />
-          </n-icon>
-        </template>
+        :aria-pressed="operator === '+'"
+        :type="operator === '+' ? 'primary' : 'default'"
+        @click="chooseOperator('+')">
+        ＋ {{ t('search.includeTags') }}
+      </n-button>
+      <n-button
+        size="small"
+        :aria-pressed="operator === '-'"
+        :type="operator === '-' ? 'primary' : 'default'"
+        @click="chooseOperator('-')">
+        − {{ t('search.excludeTags') }}
       </n-button>
       <n-button
         :loading="searching"
         type="primary"
         size="small"
-        class="w-15%"
+        class="submit-query"
+        :aria-label="t('tab.search')"
         @click="search(searchInput.trim(), 1, sortSelected)">
         <template #icon>
           <n-icon size="22">
@@ -730,7 +521,6 @@ function resetFilters() {
       </n-button>
     </n-input-group>
 
-    <!-- 筛选：分类 / 年月 / 历史 -->
     <div class="flex items-center gap-1 box-border px-2">
       <n-select
         class="w-40%"
@@ -745,6 +535,8 @@ function resetFilters() {
       <n-select
         class="w-24%"
         size="small"
+        :disabled="browsingCategorySlug !== null"
+        :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
         :value="yearSelected"
         :options="yearOptions"
         :show-checkmark="false"
@@ -752,37 +544,53 @@ function resetFilters() {
       <n-select
         class="w-22%"
         size="small"
+        :disabled="browsingCategorySlug !== null"
+        :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
         :value="monthSelected"
         :options="monthOptions"
         :show-checkmark="false"
         @update:value="onMonthChange($event)" />
 
       <n-dropdown trigger="click" :options="historyOptions" @select="onHistorySelect">
-        <n-button size="small">
-          <template #icon>
-            <n-icon size="16">
-              <PhClockCounterClockwise />
-            </n-icon>
-          </template>
+        <n-button size="small" :title="t('search.history')" :aria-label="t('search.history')">
+          <PhClockCounterClockwise :size="17" />
         </n-button>
       </n-dropdown>
-
-      <n-button size="small" @click="resetFilters">{{ t('search.resetFilters') }}</n-button>
+      <n-button size="small" :disabled="!yearSelected && !monthSelected && !categorySelected" @click="clearFilters">
+        {{ t('search.resetFilters') }}
+      </n-button>
+    </div>
+    <div v-if="store.searchResult || searchInput || yearSelected || monthSelected" class="query-row">
+      <button
+        v-for="token in applied"
+        :key="token"
+        class="chosen"
+        :class="{ negative: token.startsWith('-') }"
+        @click="removeTag(token)">
+        {{ token }} ×
+      </button>
+      <button v-if="yearSelected" class="chosen" @click="onYearChange(0)">
+        {{ t('search.year', { year: yearSelected }) }} ×
+      </button>
+      <button v-if="monthSelected" class="chosen" @click="onMonthChange(0)">
+        {{ t('search.month', { month: monthSelected }) }} ×
+      </button>
+      <button v-if="store.searchResult || searchInput" class="ml-auto" @click="home">{{ t('desktop.home') }}</button>
     </div>
 
     <!-- 常用标签（官方 + 本地）：展开状态跟视图走（首页展开、搜索收起），用户点标题可手动覆盖 -->
-    <div v-if="categoryResp !== undefined && categoryResp.blocks.length > 0" class="flex flex-col gap-1 box-border px-2">
-      <div
-        class="flex items-center gap-1 text-xs text-gray-500 cursor-pointer select-none"
-        @click="officialTagsExpanded = !officialTagsExpanded">
+    <div
+      v-if="categoryResp?.blocks.length || localTags.length || favoriteTags.length"
+      :class="{ 'tag-home': true, opened: officialTagsExpanded }">
+      <div class="flex items-center gap-1 text-xs text-gray-500 cursor-pointer select-none" @click="toggleTagList">
         <n-icon size="14">
           <PhTag />
         </n-icon>
         <span>{{ tagsHeaderText }}</span>
         <span class="text-gray-4">{{ officialTagsExpanded ? t('common.collapse') : t('common.expand') }}</span>
       </div>
-      <div v-if="officialTagsExpanded" class="flex flex-col gap-1">
-        <div v-for="block in categoryResp.blocks" :key="block.title" class="flex items-start gap-1">
+      <div v-if="officialTagsExpanded" class="tag-groups">
+        <div v-for="block in categoryResp?.blocks" :key="block.title" class="flex items-start gap-1">
           <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ block.title }}</span>
           <div class="flex flex-wrap gap-1">
             <n-button
@@ -790,25 +598,25 @@ function resetFilters() {
               :key="`${block.title}-${tag}`"
               size="tiny"
               secondary
-              :type="keywordTokens.has(tag) ? 'primary' : 'default'"
+              :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
               @click="onTagClick(tag)">
               {{ tag }}
             </n-button>
           </div>
         </div>
 
-        <!-- 收藏的作者：单独一组（不是标签），点一下同样是把关键词填进搜索框 -->
-        <div v-if="localAuthors.length > 0" class="flex items-start gap-1">
-          <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ t('author.favoriteGroup') }}</span>
+        <div v-if="favoriteTags.length > 0" class="flex items-start gap-1">
+          <FavoriteTagLabel v-model="editingTags" class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5" />
           <div class="flex flex-wrap items-center gap-1">
             <n-button
-              v-for="author in localAuthors"
-              :key="`author-${author.name}`"
+              v-for="tag in favoriteTags"
+              :key="tag"
               size="tiny"
               secondary
-              :type="keywordTokens.has(author.name) ? 'primary' : 'default'"
-              @click="onTagClick(author.name)">
-              {{ author.name }}
+              :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
+              :disabled="editingTags && library.saving"
+              @click="editingTags ? removeFavoriteTag(tag) : onTagClick(tag)">
+              {{ tag }}<span v-if="editingTags">&nbsp;×</span>
             </n-button>
           </div>
         </div>
@@ -823,7 +631,7 @@ function resetFilters() {
               :key="`local-${tag.name}`"
               size="tiny"
               secondary
-              :type="keywordTokens.has(tag.name) ? 'primary' : 'default'"
+              :type="applied.includes('-' + tag.name) ? 'error' : keywordTokens.has(tag.name) ? 'primary' : 'default'"
               @click="onTagClick(tag.name)">
               {{ tag.name }}
             </n-button>
@@ -847,105 +655,114 @@ function resetFilters() {
     <div v-if="searching" class="flex flex-col items-center gap-3 py-8 text-orange">
       <loading-spinner :size="14" />
       <span class="text-sm text-gray-500">{{ t('search.searching') }}</span>
-      <span v-if="multiState !== undefined" class="text-xs text-gray-400">{{ multiProgressText }}</span>
     </div>
 
+    <div v-if="!searching && store.searchResult?.content.length === 0" class="text-sm text-gray-500 text-center py-6">
+      {{ browsingCategorySlug ? t('search.emptyCategory') : t('search.nothingFound') }}
+    </div>
     <div
       ref="listRef"
-      v-if="store.searchResult !== undefined && (!searching || multiState !== undefined)"
-      class="overflow-auto box-border px-2"
-      :class="store.comicLayout === 'list' ? 'flex flex-col gap-row-2' : 'grid gap-2 content-start'"
-      :style="store.comicLayout === 'grid' ? gridStyle : undefined">
+      v-if="store.searchResult !== undefined && !searching"
+      class="overflow-auto box-border px-2 flex-1 comic-grid">
       <ComicCard
-        v-for="comicInSearch in visibleComics"
+        v-for="comicInSearch in store.searchResult.content"
         :key="comicInSearch.id"
-        :layout="store.comicLayout"
         :comic-id="comicInSearch.id"
         :comic-title="comicInSearch.name"
         :comic-author="comicInSearch.author"
-        :comic-category="comicInSearch.category"
-        :comic-category-sub="comicInSearch.categorySub"
         :comic-downloaded="comicInSearch.isDownloaded"
         :comic-download-dir="comicInSearch.comicDownloadDir"
         :is-favorite="comicInSearch.isFavorite" />
     </div>
 
-    <!-- 多关键词：不显示官方 total（会误导），只报「已扫描多少条、命中多少条」 -->
     <div
-      v-if="multiState !== undefined && !searching"
-      class="flex items-center justify-center gap-3 box-border p-2 pt-0 mt-auto">
-      <span class="text-xs text-gray-500">{{ multiProgressText }}</span>
-      <n-button v-if="multiCanLoadMore" size="tiny" :loading="loadingMore" @click="loadMoreHits">
-        {{ t('search.loadMore') }}
-      </n-button>
-    </div>
-
-    <div
-      v-if="searchPageCount > 0 && multiState === undefined"
+      v-if="searchPageCount > 0 && !searching && !officialTagsExpanded"
       class="flex items-center justify-center gap-3 box-border p-2 pt-0 mt-auto">
       <span class="text-xs text-gray-500">
-        {{ browsingCategoryName === '' ? '' : t('search.resultInCategory', { name: browsingCategoryName }) }}{{
-          t('search.resultTotalShort', { count: store.searchResult?.total ?? 0 })
-        }}
+        {{ browsingCategoryName === '' ? '' : t('search.resultInCategory', { name: browsingCategoryName })
+        }}{{ t('search.resultTotalShort', { count: store.searchResult?.total ?? 0 }) }}
       </span>
       <n-pagination :page-count="searchPageCount" :page="searchPage" @update:page="loadPage" />
     </div>
   </div>
-
-  <n-modal v-model:show="blockedDialogShowing" preset="card" :title="t('search.blockTagsTitle')" class="w-90% max-w-lg">
-    <div class="flex max-h-80 flex-col gap-3 overflow-auto">
-      <div class="flex gap-1">
-        <n-input
-          v-model:value="blockInput"
-          size="small"
-          :placeholder="t('search.blockInputPlaceholder')"
-          @keyup.enter="addBlockedWord" />
-        <n-button size="small" type="primary" @click="addBlockedWord">{{ t('common.add') }}</n-button>
-      </div>
-      <!-- 官方标签按目录分组 -->
-      <div v-for="group in blockGroups" :key="group.title" class="flex flex-col gap-1">
-        <div class="text-xs text-gray-500">{{ group.title }}</div>
-        <div class="flex flex-wrap gap-1">
-          <n-tag
-            v-for="tag in group.content"
-            :key="tag"
-            checkable
-            size="small"
-            :checked="blockedWords.includes(tag)"
-            @click="toggleBlockedWord(tag)">
-            {{ tag }}
-          </n-tag>
-        </div>
-      </div>
-      <div class="flex flex-col gap-1">
-        <div class="text-xs text-gray-500">{{ t('search.blockManual') }}</div>
-        <div class="flex flex-wrap gap-1">
-          <n-tag
-            v-for="word in manualWords"
-            :key="word"
-            size="small"
-            :type="blockedWords.includes(word) ? 'warning' : 'default'"
-            @click="toggleManualWord(word)">
-            {{ word }}
-          </n-tag>
-        </div>
-        <n-button v-if="manualWords.length > 0" size="tiny" text @click="forgetManualWords">
-          {{ t('search.blockManualClear') }}
-        </n-button>
-      </div>
-    </div>
-  </n-modal>
 </template>
 
 <style scoped>
-/* 关闭态保持中性灰：naive 的默认按钮 hover/focus 会把描边和文字色换成 primary（橙），
-   这里把它们钉回按钮自己的灰色（!important 是因为 naive 的主题变量写在行内 style 上） */
-.multi-tag-toggle-off {
-  --n-border-hover: var(--n-border) !important;
-  --n-border-focus: var(--n-border) !important;
-  --n-text-color-hover: var(--n-text-color) !important;
-  --n-text-color-focus: var(--n-text-color) !important;
-  --n-color-hover: rgb(0 0 0 / 0.04) !important;
-  --n-color-focus: rgb(0 0 0 / 0.04) !important;
+.sort-control {
+  max-width: 112px;
+}
+.submit-query {
+  width: 64px;
+}
+
+.query-row {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-height: 100px;
+  overflow: auto;
+  flex: none;
+}
+.query-row button {
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 10px;
+  background: #f5f5f4;
+  color: #545659;
+  font-size: 13px;
+  cursor: pointer;
+}
+.query-row button:hover,
+.query-row .chosen {
+  background: #fff0e3;
+  color: #bb5007;
+}
+.tag-home {
+  margin: 0 8px;
+  padding-top: 8px;
+  border-top: 1px solid #efefef;
+  overflow: auto;
+  flex: 0 1 auto;
+  min-height: 30px;
+}
+.tag-home.opened {
+  flex: 1 1 auto;
+}
+.tag-home.opened ~ .overflow-auto {
+  display: none;
+}
+.tag-groups {
+  display: flex;
+  flex-direction: column;
+  padding: 7px 0 16px;
+}
+.tag-groups > div {
+  padding: 10px 0;
+  border-bottom: 1px solid #f3f3f2;
+  gap: 12px;
+}
+.tag-groups > div > span {
+  text-align: left;
+  color: #727579;
+  padding-top: 5px;
+}
+.tag-groups > div > div {
+  gap: 6px;
+}
+.tag-groups :deep(.n-button) {
+  font-size: 13px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 7px;
+}
+.tag-groups :deep(.n-button:hover) {
+  color: #bc5108;
+  background: #fff0e3;
+}
+.query-row button.negative {
+  background: #fff1f0;
+  color: #b54747;
 }
 </style>

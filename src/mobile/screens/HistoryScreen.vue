@@ -294,6 +294,7 @@ onBeforeUnmount(() => save(page.value, ''))
         <comic-grid-card
           v-for="(entry, index) in localPageItems"
           :key="entry.comicId"
+          :comic-id="entry.comicId"
           :image="coverThumbUrl(entry.comicId)"
           :eager="index < 6"
           :title="entry.comicTitle || 'JM' + entry.comicId"
@@ -308,6 +309,7 @@ onBeforeUnmount(() => save(page.value, ''))
         <comic-grid-card
           v-for="(item, index) in pageItems"
           :key="item.id"
+          :comic-id="item.id"
           :image="coverThumbUrl(item.id)"
           :eager="index < 6"
           :title="item.name ?? ''"

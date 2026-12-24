@@ -1,29 +1,38 @@
 <script setup lang="tsx">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { markAuthReady, setErrorNotifier, showError } from './errors.ts'
 import { listenLogErrors } from './logNotifications.ts'
 import { commands } from './bindings.ts'
 import type { Config } from './bindings.ts'
-import { NAvatar, NButton, NIcon, NTabPane, NTabs, useMessage, useNotification } from 'naive-ui'
+import { NAvatar, NDropdown, useMessage, useNotification } from 'naive-ui'
 import LoginDialog from './dialogs/LoginDialog.vue'
 import SearchPane from './panes/SearchPane.vue'
 import ChapterPane from './panes/ChapterPane/ChapterPane.vue'
 import ProgressesPane from './panes/ProgressesPane/ProgressesPane.vue'
 import FavoritePane from './panes/FavoritePane.vue'
 import AboutDialog from './dialogs/AboutDialog.vue'
-import { PhClockCounterClockwise, PhGearSix, PhInfo, PhUser } from '@phosphor-icons/vue'
+import {
+  PhClockCounterClockwise,
+  PhGearSix,
+  PhMagnifyingGlass,
+  PhUser,
+  PhX,
+  PhBookmarkSimple,
+  PhBooks,
+  PhChatCircleDots,
+  PhDownloadSimple,
+  PhCaretDown,
+} from '@phosphor-icons/vue'
 import DownloadedPane from './panes/DownloadedPane/DownloadedPane.vue'
 import { useStore } from './store.ts'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import RankingPane from './panes/RankingPane.vue'
 import CommentsPane from './panes/CommentsPane.vue'
 import WeeklySerialPane from './panes/WeeklySerialPane.vue'
-import HistoryPopover from './dialogs/HistoryPopover.vue'
+import HistoryDrawer from './dialogs/HistoryDrawer.vue'
 import NovelPane from './panes/NovelPane.vue'
-import ComicReader from './reader/ComicReader.vue'
-import NovelReader from './reader/NovelReader.vue'
-import DownloadStatusBar from './components/DownloadStatusBar.vue'
-import CoverPreview from './components/CoverPreview.vue'
+import type { CurrentTabName } from './types.ts'
+import { openComicDetail } from './openComicDetail.ts'
 import SettingsDialog from './dialogs/SettingsDialog/SettingsDialog.vue'
 import LoadingSpinner from './components/LoadingSpinner.vue'
 import { useI18n } from './i18n.ts'
@@ -33,91 +42,75 @@ import { refreshFavoriteFolders } from './favoriteFolders.ts'
 const store = useStore()
 const { t, locale, setLocale } = useI18n()
 
-const mainTabsThemeOverrides = { tabGapSmallLine: '24px' }
-
 const message = useMessage()
 setErrorNotifier(useNotification())
 listenLogErrors()
 
-const readerShowing = ref<boolean>(false)
-/// 小说阅读浮层：与漫画阅读器并列，跟 store.novelReaderTarget 一起开关
-const novelReaderShowing = ref<boolean>(false)
-const loginDialogShowing = ref<boolean>(false)
-
-// 任何页面把 store.readerTarget 设上就会打开阅读器
-watch(
-  () => store.readerTarget,
-  (target) => {
-    if (target !== undefined) {
-      readerShowing.value = true
-    }
-  },
-)
-
-// 阅读器自己关闭后清掉目标，组件随之卸载
-watch(readerShowing, (value) => {
-  if (!value) {
-    store.readerTarget = undefined
-  }
-})
-
-// 小说阅读浮层：和漫画一样的开关方式
-watch(
-  () => store.novelReaderTarget,
-  (target) => {
-    if (target !== undefined) {
-      novelReaderShowing.value = true
-    }
-  },
-)
-
-watch(novelReaderShowing, (value) => {
-  if (!value) {
-    store.novelReaderTarget = undefined
-  }
-})
-const historyPanelShowing = ref<boolean>(false)
-
-/// 顶栏下拉面板一次只能开一个：点按钮切换；点面板外关闭
-const historyPanelRef = ref<HTMLElement | undefined>(undefined)
-
-/// 面板宽 320：优先与按钮左边缘对齐；右边放不下就右对齐（不超出窗口）
-const HISTORY_PANEL_WIDTH = 320
-const historyPanelLeft = ref<number>(0)
-
-function toggleHistoryPanel() {
-  const next = !historyPanelShowing.value
-  if (next) {
-    const wrapper = historyPanelRef.value as HTMLElement | undefined
-    const button = wrapper?.querySelector('button')
-    const rect = button?.getBoundingClientRect()
-    const wrapperLeft = wrapper?.getBoundingClientRect().left ?? 0
-    if (rect !== undefined) {
-      const maxLeft = window.innerWidth - HISTORY_PANEL_WIDTH - 8
-      // 先按按钮左边缘对齐，右边放不下再往左收
-      const absoluteLeft = Math.max(8, Math.min(rect.left, maxLeft))
-      historyPanelLeft.value = absoluteLeft - wrapperLeft
-    }
-  }
-  historyPanelShowing.value = next
+const loginDialogShowing = ref(false)
+const active = ref<CurrentTabName>('search')
+const panel = ref<'history' | 'settings' | 'tasks'>()
+const panelOpen = computed(() => panel.value !== undefined)
+function togglePanel(name: 'history' | 'settings' | 'tasks') {
+  panel.value = panel.value === name ? undefined : name
 }
 
-function onDocumentPointerDown(event: PointerEvent) {
-  if (!historyPanelShowing.value) {
-    return
-  }
-  const target = event.target as Node | null
-  if (historyPanelRef.value !== undefined && target !== null && historyPanelRef.value.contains(target)) {
-    return
-  }
-  historyPanelShowing.value = false
+const details = computed(() => store.currentTabName === 'chapter')
+const discover = computed(() => [
+  { key: 'search', label: t('tab.search') },
+  { key: 'weekly', label: t('tab.ranking') },
+  { key: 'serial', label: t('mobile.weeklyUpdate') },
+  { key: 'novel', label: t('tab.novel') },
+])
+const discovery = computed(() => discover.value.find((item) => item.key === active.value))
+const mainLinks = [
+  { key: 'favorite', icon: PhBookmarkSimple, label: 'tab.favorite' },
+  { key: 'downloaded', icon: PhBooks, label: 'desktop.local' },
+  { key: 'comments', icon: PhChatCircleDots, label: 'common.comments' },
+] as const
+const panes = {
+  search: SearchPane,
+  weekly: RankingPane,
+  serial: WeeklySerialPane,
+  novel: NovelPane,
+  favorite: FavoritePane,
+  comments: CommentsPane,
+  downloaded: DownloadedPane,
 }
 
-onMounted(() => document.addEventListener('pointerdown', onDocumentPointerDown, true))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocumentPointerDown, true))
+// 详情面板保留来源页的滚动位置，仍允许作者、标签和历史记录沿用原来的跳转。
+watch(
+  () => store.currentTabName,
+  (tab) => {
+    if (tab !== 'chapter') active.value = tab
+    panel.value = undefined
+  },
+  { flush: 'sync' },
+)
+function navigate(tab: CurrentTabName) {
+  panel.value = undefined
+  store.currentTabName = tab
+}
+function dismiss(event: KeyboardEvent) {
+  if (
+    event.key !== 'Escape' ||
+    event.defaultPrevented ||
+    document.querySelector('.n-modal-mask, .n-modal, .n-drawer, .n-base-select-menu, .n-dropdown-menu, .n-dialog')
+  )
+    return
+  closeTopPane()
+}
+function closeTopPane() {
+  if (panel.value) panel.value = undefined
+  else if (details.value) navigate(active.value)
+}
+onMounted(() => {
+  window.addEventListener('keydown', dismiss)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', dismiss)
+})
 
 const aboutDialogShowing = ref<boolean>(false)
-const settingsDialogShowing = ref<boolean>(false)
 
 const { hasUnreadNotification, refreshNotifications } = useNotifications()
 /// 登录后刷新通知与收藏夹缓存
@@ -132,12 +125,9 @@ watch(
   { immediate: true },
 )
 /// 打开配置页时再刷新一次（不做常驻轮询）
-watch(settingsDialogShowing, (showing) => {
-  if (showing) {
-    void refreshNotifications()
-  }
+watch(panel, (name) => {
+  if (name === 'settings') void refreshNotifications()
 })
-
 let saveTimer: number | undefined
 // 上一次成功保存的内容，用来跳过"其实没变"的保存（比如刚启动把配置读进来那一次）
 let lastSavedConfig = ''
@@ -161,12 +151,6 @@ async function saveConfigNow() {
     showError(result.error)
     return
   }
-
-  // 只有"在配置弹窗里改"才提示保存成功：
-  // 选导出目录、切本地库存来源这类操作不需要提示
-  if (settingsDialogShowing.value) {
-    message.success(t('app.saveConfigSuccess'))
-  }
 }
 
 watch(
@@ -183,7 +167,7 @@ watch(
   { deep: true },
 )
 
-/// 主窗口尺寸记进配置：换网格档位时窗口会跟着缩放，下次启动也用这个尺寸
+/// 记住用户调整后的窗口尺寸
 function rememberWindowSize() {
   if (store.config === undefined) {
     return
@@ -213,7 +197,11 @@ async function refreshSignStatus() {
 }
 
 // 登录（含启动时的自动登录、切换账号）后查一次，退出登录后状态复位、按钮随之消失
-watch(() => store.userProfile, () => void refreshSignStatus(), { immediate: true })
+watch(
+  () => store.userProfile,
+  () => void refreshSignStatus(),
+  { immediate: true },
+)
 
 /// 签到：成功后按钮立即消失；今天已经签过时后端也返回 Ok（already_signed），同样收起来
 async function signInNow() {
@@ -306,173 +294,378 @@ onMounted(async () => {
   <div v-if="store.config === undefined" class="h-screen flex items-center justify-center text-orange">
     <loading-spinner :size="16" />
   </div>
-  <div v-else class="h-screen flex flex-col overflow-hidden">
-    <!-- 全局工具条 -->
-    <div class="flex items-center gap-1 px-2 py-1 shrink-0 border-b border-gray-2">
-      <n-button type="primary" size="small" @click="loginDialogShowing = true">
-        <template #icon>
-          <n-icon>
-            <PhUser />
-          </n-icon>
-        </template>
-        {{ t('app.login') }}
-      </n-button>
-
-      <n-button size="small" @click="aboutDialogShowing = true">
-        <template #icon>
-          <n-icon size="18">
-            <PhInfo />
-          </n-icon>
-        </template>
-        {{ t('app.about') }}
-      </n-button>
-      <!-- 红点用绝对定位贴在按钮右上角，不占位、不改按钮尺寸 -->
-      <span class="relative inline-flex">
-        <n-button size="small" @click="settingsDialogShowing = true">
-          <template #icon>
-            <n-icon size="18">
-              <PhGearSix />
-            </n-icon>
-          </template>
-          {{ t('app.settings') }}
-        </n-button>
-        <span
-          v-if="hasUnreadNotification"
-          class="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-red-500"
-          :title="t('account.notificationNew')" />
-      </span>
-      <!-- 浏览历史：自己控制的下拉面板（naive-ui 弹层在窄窗口里定位不稳） -->
-      <div class="relative" ref="historyPanelRef">
-        <n-button size="small" @click="toggleHistoryPanel">
-          <template #icon>
-            <n-icon size="18">
-              <PhClockCounterClockwise />
-            </n-icon>
-          </template>
-          {{ t('tab.history') }}
-        </n-button>
-        <div
-          v-if="historyPanelShowing"
-          class="absolute top-full mt-1 z-50"
-          :style="{ left: historyPanelLeft + 'px' }">
-          <HistoryPopover :active="historyPanelShowing" @close="historyPanelShowing = false" />
-        </div>
+  <div v-else class="desktop-shell">
+    <nav class="rail">
+      <div class="brand">
+        <PhBooks :size="23" weight="duotone" />
+        <span>{{ t('desktop.shelf') }}</span>
       </div>
-      <div v-if="store.userProfile !== undefined" class="flex items-center gap-1 ml-auto overflow-hidden">
-        <!-- 签到按钮只在「已登录且今天还没签到」时占位，签完（v-if 转 false）整块从布局里移除 -->
-        <n-button v-if="signedToday === false" size="small" :loading="signingIn" @click="signInNow">
-          {{ t('sign.button') }}
-        </n-button>
-        <n-avatar
-          class="flex-shrink-0"
-          round
-          :size="26"
-          :src="store.userProfile.photo"
-          fallback-src="https://cdn-msp.18comic.vip/templates/frontend/airav/img/title-png/more-ms-jm.webp?v=2" />
-        <span class="text-sm whitespace-nowrap text-ellipsis overflow-hidden" :title="store.userProfile.username">
-          {{ store.userProfile.username }}
-        </span>
+      <n-dropdown
+        trigger="hover"
+        placement="bottom-start"
+        :options="discover"
+        :show-arrow="false"
+        :delay="120"
+        :duration="180"
+        @select="navigate">
+        <button
+          class="link"
+          :class="{ active: discovery }"
+          aria-haspopup="menu"
+          @click="navigate('search')"
+          :aria-label="t('desktop.discover')">
+          <PhMagnifyingGlass :size="18" />
+          {{ discovery?.label ?? t('tab.search') }}
+          <PhCaretDown :size="12" />
+        </button>
+      </n-dropdown>
+      <button
+        v-for="item in mainLinks"
+        :key="item.key"
+        class="link"
+        :class="{ active: active === item.key }"
+        @click="navigate(item.key)">
+        <component :is="item.icon" :size="18" />
+        {{ t(item.label) }}
+      </button>
+      <div class="spacer" />
+      <button
+        class="link"
+        :class="{ active: panel === 'history' }"
+        :title="t('tab.history')"
+        @click="togglePanel('history')">
+        <PhClockCounterClockwise :size="19" />
+        <span>{{ t('tab.history') }}</span>
+      </button>
+      <button
+        class="link"
+        :class="{ active: panel === 'tasks' }"
+        :title="t('desktop.tasks')"
+        @click="togglePanel('tasks')">
+        <PhDownloadSimple :size="19" />
+        <span>{{ t('desktop.tasks') }}</span>
+        <b v-if="store.taskCounts.unfinished" class="task-count" :class="{ failed: store.taskCounts.failed }">
+          {{ store.taskCounts.unfinished > 99 ? '99+' : store.taskCounts.unfinished }}
+        </b>
+      </button>
+      <button
+        class="link"
+        :class="{ active: panel === 'settings' }"
+        :title="t('mobile.menuSettings')"
+        @click="togglePanel('settings')">
+        <PhGearSix :size="19" />
+        <span>{{ t('mobile.menuSettings') }}</span>
+        <i v-if="hasUnreadNotification" />
+      </button>
+      <n-dropdown
+        trigger="click"
+        :options="[
+          ...(signedToday === false ? [{ key: 'sign', label: t('sign.button'), disabled: signingIn }] : []),
+          { key: 'login', label: store.userProfile ? t('account.switchAccount') : t('app.login') },
+          { key: 'about', label: t('app.about') },
+        ]"
+        @select="(key:string)=> key==='sign' ? signInNow() : key==='login' ? loginDialogShowing=true : aboutDialogShowing=true">
+        <button class="link account" :title="store.userProfile?.username ?? t('app.login')">
+          <n-avatar v-if="store.userProfile" round :size="23" :src="store.userProfile.photo" />
+          <PhUser v-else :size="19" />
+          <span>{{ store.userProfile?.username ?? t('app.login') }}</span>
+          <i v-if="signedToday === false" />
+        </button>
+      </n-dropdown>
+    </nav>
+    <main class="workspace">
+      <div :key="locale" class="pages" :inert="details || panelOpen">
+        <section v-for="(pane, key) in panes" :hidden="active !== key" :key="key" class="page">
+          <component :is="pane" />
+        </section>
       </div>
-    </div>
-
-    <!-- 内容区：占满整个宽度 -->
-    <n-tabs
-      class="flex-1 min-h-0"
-      v-model:value="store.currentTabName"
-      type="line"
-      size="small"
-      animated
-      :theme-overrides="mainTabsThemeOverrides">
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="search"
-        :tab="t('tab.search')"
-        :key="locale"
-        display-directive="show">
-        <SearchPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="favorite"
-        :tab="t('tab.favorite')"
-        :key="locale"
-        display-directive="show">
-        <FavoritePane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="weekly"
-        :tab="t('tab.ranking')"
-        :key="locale"
-        display-directive="show">
-        <RankingPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="comments"
-        :tab="t('tab.comments')"
-        :key="locale"
-        display-directive="show">
-        <CommentsPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="serial"
-        :tab="t('mobile.weeklyUpdate')"
-        :key="locale"
-        display-directive="show">
-        <WeeklySerialPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="novel"
-        :tab="t('tab.novel')"
-        :key="locale"
-        display-directive="show">
-        <NovelPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="downloaded"
-        :tab="t('tab.downloaded')"
-        :key="locale"
-        display-directive="show">
-        <DownloadedPane />
-      </n-tab-pane>
-      <n-tab-pane
-        class="h-full overflow-auto p-0!"
-        name="chapter"
-        :tab="t('tab.chapter')"
-        :key="locale"
-        display-directive="show">
-        <ChapterPane />
-      </n-tab-pane>
-    </n-tabs>
-    <!-- 底部：常驻状态栏 + 可展开的下载/导出抽屉（v-show 保证监听器一直活着） -->
-    <div class="shrink-0 border-t border-gray-2">
-      <download-status-bar v-model:expanded="store.progressDrawerExpanded" />
-      <div v-show="store.progressDrawerExpanded" class="h-80 flex flex-col border-t border-gray-1 overflow-hidden">
-        <ProgressesPane />
-      </div>
-    </div>
-    <!-- 列表模式下封面悬停预览的大图 -->
-    <CoverPreview v-if="store.coverPreview && store.comicLayout === 'list'" />
-    <comic-reader
-      v-if="store.readerTarget !== undefined"
-      v-model:showing="readerShowing"
-      :comic="store.readerTarget?.comic"
-      :comic-id="store.readerTarget?.comicId" />
-    <novel-reader
-      v-if="store.novelReaderTarget !== undefined"
-      v-model:showing="novelReaderShowing"
-      :target="store.novelReaderTarget" />
-    <SettingsDialog v-model:showing="settingsDialogShowing" />
+      <transition name="fade">
+        <button v-if="details || panelOpen" class="shade" :aria-label="t('desktop.close')" @click="closeTopPane" />
+      </transition>
+      <transition name="slide">
+        <aside v-if="details" class="side-pane detail-pane" :inert="panelOpen">
+          <div class="pane-title">
+            {{ t('tab.chapter') }}
+            <button class="link" :title="t('desktop.close')" @click="navigate(active)"><PhX :size="17" /></button>
+          </div>
+          <div v-if="store.detailRequest" class="pending-detail" :aria-busy="!store.detailRequest.failed" role="status">
+            <template v-if="store.detailRequest.failed">
+              <span>{{ t('desktop.detailFailed') }}</span>
+              <button class="link active" @click="openComicDetail(store.detailRequest.id)">
+                {{ t('common.retry') }}
+              </button>
+            </template>
+            <template v-else>
+              <LoadingSpinner :size="16" />
+              <span>{{ t('common.loading') }}</span>
+            </template>
+            <small>JM{{ store.detailRequest.id }}</small>
+          </div>
+          <div v-else class="pane-body"><ChapterPane /></div>
+        </aside>
+      </transition>
+      <transition name="slide">
+        <aside v-if="panel === 'history'" class="side-pane history-pane" :aria-label="t('tab.history')">
+          <HistoryDrawer @close="panel = undefined" />
+        </aside>
+      </transition>
+      <transition name="slide">
+        <aside v-if="panel === 'settings'" class="side-pane preferences">
+          <div class="pane-title">
+            {{ t('mobile.menuSettings') }}
+            <button class="link" :title="t('desktop.close')" @click="panel = undefined">
+              <PhX :size="17" />
+            </button>
+          </div>
+          <SettingsDialog />
+        </aside>
+      </transition>
+      <!-- 下载、导出事件由任务面板监听，关闭抽屉时保留组件。 -->
+      <transition name="slide">
+        <aside v-show="panel === 'tasks'" class="side-pane tasks">
+          <ProgressesPane @close="panel = undefined" />
+        </aside>
+      </transition>
+    </main>
     <LoginDialog v-model:showing="loginDialogShowing" />
     <AboutDialog v-model:showing="aboutDialogShowing" />
   </div>
 </template>
 
 <style scoped>
+.desktop-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: white;
+  color: #292a2d;
+}
+.rail,
+.link,
+.brand,
+.pane-title {
+  display: flex;
+  align-items: center;
+}
+.rail {
+  flex: none;
+  padding: 9px 12px;
+  gap: 3px;
+  border-bottom: 1px solid #eeedeb;
+  z-index: 20;
+  background: white;
+}
+.brand {
+  margin: 0 8px 0 3px;
+  color: #ef751c;
+  font-size: 18px;
+  font-weight: 700;
+  gap: 9px;
+}
+.spacer {
+  flex: 1;
+}
+.link {
+  position: relative;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  color: inherit;
+  border-radius: 8px;
+  gap: 6px;
+  padding: 0 10px;
+  height: 36px;
+  font: inherit;
+  white-space: nowrap;
+}
+.link:hover {
+  background: #f5f5f4;
+}
+.link.active {
+  background: #fff1e6;
+  color: #c35609;
+  font-weight: 600;
+}
+.task-count {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 12px;
+  font: 600 11px/16px system-ui;
+  color: #a74a04;
+  background: #ffead6;
+}
+.task-count.failed {
+  color: #ac3530;
+  background: #ffe5e2;
+}
+@media (width < 712px) {
+  .task-count {
+    position: absolute;
+    right: -5px;
+    top: -1px;
+    line-height: 14px;
+    padding: 0 4px;
+  }
+}
+.link i {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  background: #ef7418;
+  border-radius: 50%;
+}
+.rail .brand span,
+.rail .link > span:not(.n-avatar) {
+  display: none;
+}
+.workspace {
+  overflow: hidden;
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.pages,
+.pane-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.pages {
+  padding: 6px 8px 0;
+}
+.page {
+  height: 100%;
+  overflow: auto;
+}
+.page :deep(.comic-grid) {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 128px), 1fr));
+  align-content: start;
+}
+.side-pane {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(540px, 96%);
+  box-sizing: border-box;
+  background: white;
+  z-index: 5;
+  border-left: 1px solid #eee;
+  box-shadow: -6px 0 22px #2328300b;
+}
+.pending-detail {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #757575;
+}
+.pending-detail small {
+  color: #999;
+}
+.detail-pane[inert] {
+  pointer-events: none;
+  visibility: hidden;
+}
+.slide-enter-active,
+.slide-leave-active {
+  transition: transform 0.2s ease;
+}
+.slide-enter-from,
+.slide-leave-to {
+  transform: translateX(100%);
+}
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.18s;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .slide-enter-active,
+  .slide-leave-active,
+  .fade-enter-active,
+  .fade-leave-active {
+    transition: none;
+  }
+}
+.pane-body {
+  overflow: auto;
+}
+.pane-title {
+  justify-content: space-between;
+  padding: 7px 10px 5px 16px;
+  font-weight: 600;
+  border-bottom: 1px solid #eee;
+}
+.shade {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: #20293c25;
+  z-index: 4;
+}
+.tasks {
+  padding: 14px 8px 0;
+  width: min(560px, 96%);
+}
+/* 五列最低宽度为 5 × 128 + 4 × 10，加两层左右内边距 32，隐藏滚动条后无需预留槽位。 */
+@media (min-width: 712px) {
+  .desktop-shell {
+    flex-direction: row;
+  }
+  .rail {
+    flex-direction: column;
+    /* 窄窗口先给四列卡片留足空间，随窗口逐渐展开侧栏。 */
+    box-sizing: border-box;
+    width: clamp(132px, 45vw - 195px, 173px);
+    align-items: stretch;
+    background: #fafaf9;
+    border: 0;
+    border-right: 1px solid #eeedeb;
+    padding: 20px clamp(6px, 5vw - 30px, 10px);
+    gap: 6px;
+  }
+  .brand {
+    margin: 0 10px 20px;
+  }
+  .brand span {
+    color: #292a2d;
+  }
+  .rail .brand span,
+  .rail .link > span:not(.n-avatar) {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rail .link {
+    width: 100%;
+    height: 40px;
+    gap: 10px;
+    padding: 0 12px;
+  }
+  .rail .link :deep(svg) {
+    flex: none;
+  }
+  .rail .account {
+    border-top: 1px solid #efeeed;
+    padding-top: 6px;
+  }
+  .pages {
+    padding: 12px clamp(8px, 7vw - 43px, 14px) 0;
+  }
+}
 :global(.n-notification-main__header) {
   @apply break-words;
 }

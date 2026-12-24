@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::time::Duration;
 
 use eyre::{eyre, WrapErr};
@@ -6,12 +5,11 @@ use tauri::AppHandle;
 use tokio::time::sleep;
 use tracing::instrument;
 
-use crate::config::{ExportSkipMode, LocalLibrarySource};
+use crate::config::ExportSkipMode;
 use crate::errors::{CommandError, CommandResult};
 use crate::export::manager::{ExportTaskKind, ExportTaskState};
 use crate::extensions::{AppHandleExt, EyreReportToMessage};
 use crate::local_index;
-use crate::quick_reader::QuickReaderCandidate;
 use crate::types::Comic;
 use crate::{export, utils};
 /// 导出目录的「更新库存」：去接口拉每本导出漫画的最新章节，只补导还没导出过的那些
@@ -20,7 +18,10 @@ use crate::{export, utils};
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
 pub async fn update_exported_comics(app: AppHandle) -> CommandResult<u32> {
-    let interval_sec = app.get_config().read().update_downloaded_comics_interval_sec;
+    let interval_sec = app
+        .get_config()
+        .read()
+        .update_downloaded_comics_interval_sec;
     let exported_comics = local_index::export_comics(&app);
     if exported_comics.is_empty() {
         return Ok(0);
@@ -52,84 +53,6 @@ pub async fn update_exported_comics(app: AppHandle) -> CommandResult<u32> {
     }
 
     Ok(updated)
-}
-
-/// 导出「单文件 HTML」快速阅读器：图片以 base64 内嵌，一个文件就能读
-/// - 手机浏览器禁止 file:// 页面读取子目录图片，只有内嵌才能在手机上直接打开
-/// - split_by_chapter = true 时每章一个文件
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all, fields(source = ?source, target_dir = ?target_dir, split_by_chapter = split_by_chapter))]
-pub async fn export_quick_reader_single_file(
-    app: AppHandle,
-    source: LocalLibrarySource,
-    keys: Vec<String>,
-    target_dir: Option<String>,
-    split_by_chapter: bool,
-) -> CommandResult<Vec<PathBuf>> {
-    let app_for_task = app.clone();
-    let files = tauri::async_runtime::spawn_blocking(move || {
-        crate::quick_reader::export_quick_reader_single_file(
-            &app_for_task,
-            source,
-            keys,
-            target_dir,
-            split_by_chapter,
-        )
-    })
-    .await
-    .map_err(|err| CommandError::from("导出单文件阅读器失败", eyre::Report::from(err)))?
-    .map_err(|err| CommandError::from("导出单文件阅读器失败", err))?;
-
-    tracing::debug!("单文件阅读器已导出 {} 个文件", files.len());
-    Ok(files)
-}
-
-/// 列出某个目录里可以导出进快速阅读器的漫画（给前端勾选）
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all, fields(source = ?source))]
-pub async fn list_quick_reader_candidates(
-    app: AppHandle,
-    source: LocalLibrarySource,
-) -> CommandResult<Vec<QuickReaderCandidate>> {
-    let app_for_task = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::quick_reader::list_candidates(&app_for_task, source)
-    })
-    .await
-    .map_err(|err| CommandError::from("读取漫画列表失败", eyre::Report::from(err)))?
-    .map_err(|err| CommandError::from("读取漫画列表失败", err))
-}
-
-/// 导出一份可以在浏览器里直接打开的快速阅读器（分享包）
-/// - source = 从哪个目录收集漫画（导出目录 / 下载目录）
-/// - keys = 选中的漫画（相对来源目录的路径）；为空表示全部
-/// - dir_name = 阅读器文件夹名，重名会自动加 -2、-3 后缀
-/// - target_dir = 写到哪个目录（绝对路径）；为空则写到来源目录
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all, fields(source = ?source, dir_name = ?dir_name, target_dir = ?target_dir))]
-pub async fn export_quick_reader(
-    app: AppHandle,
-    source: LocalLibrarySource,
-    keys: Vec<String>,
-    dir_name: Option<String>,
-    target_dir: Option<String>,
-) -> CommandResult<PathBuf> {
-    let app_for_task = app.clone();
-    let dir = tauri::async_runtime::spawn_blocking(move || {
-        crate::quick_reader::export_quick_reader(&app_for_task, source, keys, dir_name, target_dir)
-    })
-    .await
-    .map_err(|err| CommandError::from("导出快速阅读器失败", eyre::Report::from(err)))?
-    .map_err(|err| CommandError::from("导出快速阅读器失败", err))?;
-
-    tracing::debug!("快速阅读器已导出到 {}", dir.display());
-    Ok(dir)
 }
 
 #[tauri::command(async)]
@@ -171,8 +94,8 @@ pub fn export_cbz(app: AppHandle, comic: Comic) -> CommandResult<()> {
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub fn export_pdf(app: AppHandle, comic: Comic) -> CommandResult<()> {
-    export::pdf(&app, &comic).map_err(|err| CommandError::from("导出pdf失败", err))?;
+pub fn export_pdf(app: AppHandle, comic: Comic, task_id: String) -> CommandResult<()> {
+    export::pdf(&app, &comic, task_id).map_err(|err| CommandError::from("导出pdf失败", err))?;
     Ok(())
 }
 
@@ -224,14 +147,14 @@ pub fn export_pdf_chapters(
     app: AppHandle,
     comic: Comic,
     chapter_ids: Vec<i64>,
+    task_id: String,
 ) -> CommandResult<()> {
     let comic_title = comic.name.clone();
-    export::pdf_chapters(&app, &comic, chapter_ids)
+    export::pdf_chapters(&app, &comic, chapter_ids, task_id)
         .wrap_err(format!("漫画`{comic_title}`导出指定章节pdf失败"))
         .map_err(|err| CommandError::from("导出指定章节pdf失败", err))?;
     Ok(())
 }
-
 
 /// 暂停导出任务：当前章节做完后停下，任务留在暂停状态
 #[tauri::command(async)]
@@ -332,10 +255,7 @@ fn load_local_comic(app: &AppHandle, comic_id: i64) -> Option<Comic> {
 #[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
-pub async fn export_cbz_without_download(
-    app: AppHandle,
-    comic_ids: Vec<i64>,
-) -> CommandResult<()> {
+pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) -> CommandResult<()> {
     export::export_cbz_without_download(app, comic_ids)
         .await
         .map_err(|err| CommandError::from("导出cbz失败", err))?;
@@ -355,7 +275,9 @@ pub async fn export_cbz_chapters_without_download(
     // 后台跑完整导出，命令立即返回，和下载一致
     let comic_title = comic.name.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = export::export_cbz_chapters_without_download(app, comic, chapter_ids).await {
+        if let Err(err) =
+            export::export_cbz_chapters_without_download(app, comic, chapter_ids).await
+        {
             let err_title = format!("漫画`{comic_title}`导出指定章节cbz失败");
             tracing::error!(err_title, message = err.to_message());
         }

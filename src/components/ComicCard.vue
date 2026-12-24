@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { NCard, NSpin } from 'naive-ui'
+import { enqueuePdf } from '../pdfTasks.ts'
+import { computed, h, ref } from 'vue'
+import { NDropdown, NInput, useDialog, useMessage, type DropdownOption } from 'naive-ui'
 import { showError } from '../errors.ts'
-import { CategoryRespData, CategorySubRespData, commands } from '../bindings.ts'
+import { commands } from '../bindings.ts'
 import { openComicDetail } from '../openComicDetail.ts'
 import { useStore } from '../store.ts'
-import IconButton from './IconButton.vue'
+import { getProgress } from '../reader/progress.ts'
+import { useFavoriteGroups } from '../mobile/useFavoriteGroups.ts'
+import { refreshFavoriteFolders } from '../favoriteFolders.ts'
 import FavoriteButton from './FavoriteButton.vue'
-import AuthorLinks from './AuthorLinks.vue'
-import { localCoverUrl } from '../reader/protocol.ts'
-import { PhBookOpen, PhDownloadSimple, PhFileZip, PhFolderOpen } from '@phosphor-icons/vue'
-import { hoverCover, unhoverCover } from './coverPreview.ts'
-import { ComicLayout } from '../types.ts'
+import GridCover from './GridCover.vue'
+import BookmarkIcon from './BookmarkIcon.vue'
+import { PhCheck } from '@phosphor-icons/vue'
 import { useI18n } from '../i18n.ts'
 import { useConfirmWholeComic } from '../confirmWholeComic.ts'
 
@@ -24,38 +25,147 @@ const props = withDefaults(
     comicId: number
     comicTitle: string
     comicAuthor: string
-    comicCategory: CategoryRespData
-    comicCategorySub: CategorySubRespData
     comicDownloaded: boolean
     comicDownloadDir: string
     isFavorite?: boolean
-    layout?: ComicLayout
+    hideBookmark?: boolean
+    selectable?: boolean
+    localComic?: import('../bindings.ts').Comic
+    local?: boolean
+    selected?: boolean
+    picking?: boolean
   }>(),
-  { layout: 'list', isFavorite: false },
+  { isFavorite: undefined },
 )
 
-const emit = defineEmits<{ favoriteChanged: [] }>()
-
-function onFavoriteChanged() {
-  emit('favoriteChanged')
+const emit = defineEmits<{
+  favoriteChanged: []
+  select: [multi: boolean]
+  read: []
+  detail: []
+  delete: []
+  page: []
+}>()
+const dialog = useDialog()
+const message = useMessage()
+const { groups, createFavoriteGroup, addComicsToGroup } = useFavoriteGroups()
+const pos = ref<{ x: number; y: number }>()
+const progress = computed(() => getProgress(props.comicId))
+function context(event: MouseEvent) {
+  ;(event.currentTarget as HTMLElement).focus({ preventScroll: true })
+  pos.value = { x: event.clientX, y: event.clientY }
+  void refreshFavoriteFolders()
+}
+function detail() {
+  if (props.local) emit('detail')
+  else void openComicDetail(props.comicId)
+}
+function click(event: MouseEvent) {
+  if (props.selectable && (props.picking || event.ctrlKey || event.metaKey)) emit('select', true)
+  else detail()
+}
+function options(favorites: DropdownOption[]): DropdownOption[] {
+  const line = (key: string) => ({ type: 'divider' as const, key })
+  const list: DropdownOption[] = [
+    { key: 'read', label: t(progress.value ? 'comic.continue' : 'comic.read'), disabled: openingReader.value },
+    { key: 'detail', label: t('desktop.details') },
+    line('a'),
+    { key: 'favorite', label: t('favoriteButton.titleFavorite'), children: favorites },
+    {
+      key: 'groups',
+      label: t('favorite.groups.addTo'),
+      children: [
+        ...groups.value.map((g) => ({ key: 'group:' + g.id, label: g.name })),
+        { key: 'new', label: t('favorite.groups.create') },
+      ],
+    },
+  ]
+  if (props.selectable)
+    list.push(
+      { key: 'choose', label: t('desktop.choose') },
+      { key: 'multi', label: t('desktop.select') },
+      { key: 'page', label: t('desktop.selectPage') },
+    )
+  list.push(
+    line('b'),
+    { key: 'download', label: t('comic.downloadAllChapters') },
+    { key: 'cbz', label: t('downloaded.exportCbz') },
+    { key: 'pdf', label: t('downloaded.exportPdf') },
+    line('c'),
+    { key: 'title', label: t('desktop.copyTitle') },
+    { key: 'id', label: t('desktop.copyId') },
+  )
+  if (props.comicDownloadDir) list.push({ key: 'open', label: t('desktop.openFolder') })
+  if (props.local) list.push(line('d'), { key: 'delete', label: t('downloaded.delete') })
+  return list
+}
+async function act(key: string, favorite: (key: string) => Promise<void>) {
+  pos.value = undefined
+  const id = props.comicId
+  const meta = { [id]: { name: props.comicTitle, author: props.comicAuthor } }
+  try {
+    switch (key) {
+      case 'detail':
+        return detail()
+      case 'read':
+        return props.local ? emit('read') : readComic()
+      case 'choose':
+      case 'multi':
+        return emit('select', key === 'multi')
+      case 'page':
+        return emit('page')
+      case 'delete':
+        return emit('delete')
+      case 'open':
+        return await showComicDownloadDirInFileManager()
+      case 'download':
+        return downloadComic()
+      case 'cbz':
+        return exportCbzWithoutDownload()
+      case 'pdf': {
+        const book = props.localComic && props.comicDownloaded ? props.localComic : { id, name: props.comicTitle }
+        message.info(t('exportProgress.pdfQueued'))
+        const result = await enqueuePdf(book)
+        if (result.status === 'error') return showError(result.error)
+        message.success(t('mobile.pdfExported', { count: 1 }))
+        return
+      }
+      case 'title':
+      case 'id':
+        await navigator.clipboard.writeText(key === 'title' ? props.comicTitle : String(id))
+        message.success(t('common.copied'))
+        return
+      case 'new': {
+        let name = ''
+        dialog.create({
+          title: t('favorite.groups.create'),
+          content: () =>
+            h(NInput, {
+              placeholder: t('favorite.groups.namePlaceholder'),
+              'onUpdate:value': (v: string) => (name = v),
+            }),
+          positiveText: t('common.confirm'),
+          negativeText: t('common.cancel'),
+          onPositiveClick: () => {
+            if (!name.trim()) return false
+            createFavoriteGroup(name, [id], meta)
+          },
+        })
+        return
+      }
+    }
+    if (key.startsWith('group:')) {
+      const group = groups.value.find((g) => g.id === key.slice(6))
+      if (group)
+        message.info(t('favorite.groups.addPartial', { name: group.name, ...addComicsToGroup(group.id, [id], meta) }))
+    } else await favorite(key)
+  } catch (error) {
+    message.error(String(error))
+  }
 }
 
-/// 正在取详情：卡片上盖一层 spinner，同时挡住重复点击（连点只发一次 get_comic）
-const picking = ref(false)
 /// 正在打开阅读器：同一个目标打开过程中按钮禁用 + spinner
 const openingReader = computed(() => store.isOpeningReader({ comicId: props.comicId }))
-
-async function pickComic() {
-  if (picking.value) {
-    return
-  }
-  picking.value = true
-  try {
-    await openComicDetail(props.comicId)
-  } finally {
-    picking.value = false
-  }
-}
 
 function downloadComic() {
   void confirmWholeComic(props.comicId, 'download', startDownload)
@@ -72,13 +182,11 @@ async function startDownload() {
     showError(result.error)
     return
   }
-  store.showProgressesTab('uncompleted')
+  message.success(t('desktop.sent'))
 }
 
 async function startExportCbz() {
-  // 让底部抽屉切到「导出进度」，方便看进度
-  store.showProgressesTab('uncompleted')
-
+  message.info(t('mobile.exportStarted'))
   const result = await commands.exportCbzWithoutDownload([props.comicId])
   if (result.status === 'error') {
     showError(result.error)
@@ -100,91 +208,96 @@ async function showComicDownloadDirInFileManager() {
     console.error(result.error)
   }
 }
-
-/// 网格模式下封面已经够大，不需要悬停预览
-function onCoverPointerEnter(event: PointerEvent) {
-  if (props.layout !== 'list' || !store.coverPreview) {
-    return
-  }
-  hoverCover(event.currentTarget as HTMLElement)
-}
 </script>
 
 <template>
-  <n-card content-style="padding: 0.25rem;" hoverable>
-    <div
-      class="relative"
-      :class="layout === 'list' ? 'flex' : 'group flex flex-col'">
-      <img
-        :class="
-          layout === 'list'
-            ? 'w-18 object-cover mr-3 cursor-pointer transition-transform duration-200 hover:scale-106'
-            : 'w-full aspect-[3/4] object-cover rounded cursor-pointer transition-transform duration-200 group-hover:scale-105'
-        "
-        :data-cover-id="comicId"
-        :data-cover-dir="comicDownloadDir"
-        loading="lazy"
-        :src="localCoverUrl(comicId, comicDownloadDir)"
-        alt=""
-        referrerpolicy="no-referrer"
-        @click="pickComic"
-        @pointerenter="onCoverPointerEnter"
-        @pointerleave="unhoverCover" />
-      <!-- 取详情期间盖一层 spinner：点击后立刻有反馈，同时挡住连点 -->
-      <div
-        v-if="picking"
-        class="absolute inset-0 z-10 flex items-center justify-center rounded bg-white/60"
-        aria-busy="true">
-        <n-spin :size="16" />
-      </div>
-      <div :class="layout === 'list' ? 'flex flex-col w-full justify-between' : 'flex flex-col w-full'">
-        <div class="flex flex-col">
-          <span
-            :class="[
-              'font-bold line-clamp-2 cursor-pointer transition-colors duration-200 hover:text-blue-5',
-              layout === 'list' ? 'text-base' : 'text-sm mt-1',
-            ]"
-            :title="comicTitle"
-            @click="pickComic">
-            {{ comicTitle }}
-          </span>
-          <author-links
-            class="text-xs text-red"
-            :class="layout === 'list' ? '' : 'truncate'"
-            :author="comicAuthor" />
-          <span v-if="layout === 'list'" class="text-xs text-gray">
-            {{ t('comic.category') }}{{ comicCategory.title }} {{ comicCategorySub.title }}
-          </span>
-        </div>
-        <div :class="layout === 'list' ? 'flex' : 'flex opacity-0 transition-opacity duration-150 group-hover:opacity-100'">
-          <!-- 调用方自己的操作（历史页的删除）插在左侧，不传就什么都不渲染，收藏夹/本地库存行为不变 -->
-          <slot name="extra-actions" />
-          <IconButton
-            v-if="comicDownloaded"
-            :title="t('comic.openDownloadDir')"
-            @click="showComicDownloadDirInFileManager">
-            <PhFolderOpen :size="20" />
-          </IconButton>
-          <IconButton
-            class="ml-auto"
-            :title="t('comic.exportCbzDirect')"
-            @click="exportCbzWithoutDownload">
-            <PhFileZip :size="20" />
-          </IconButton>
-          <IconButton :title="t('comic.downloadAllChapters')" @click="downloadComic">
-            <PhDownloadSimple :size="20" />
-          </IconButton>
-          <IconButton
-            :title="t('comic.read')"
-            :disabled="openingReader"
-            :aria-busy="openingReader"
-            @click="readComic">
-            <n-spin v-if="openingReader" :size="14" />
-            <PhBookOpen v-else :size="20" />
-          </IconButton>
-          <FavoriteButton :comic-id="comicId" :is-favorite="isFavorite" @favorite-changed="onFavoriteChanged" />
-        </div>
-      </div>
+  <div
+    class="book-card"
+    :class="{ marked: selected }"
+    tabindex="-1"
+    @contextmenu.stop.prevent="context"
+    @click.stop="click"
+    @keydown.esc="pos = undefined">
+    <div class="relative">
+      <GridCover :id="comicId" :dir="comicDownloadDir" :title="comicTitle" />
+      <PhCheck v-if="selected" class="mark left-1" :size="16" weight="bold" />
+      <BookmarkIcon v-if="!hideBookmark && store.isBookmarked(comicId, isFavorite)" filled class="cover-bookmark" />
+      <span
+        v-if="progress"
+        class="progress"
+        :style="{ width: Math.min(100, (100 * (progress.chapter + 1)) / Math.max(1, progress.totalChapters)) + '%' }" />
     </div>
-  </n-card>
+    <strong :title="comicTitle">{{ comicTitle }}</strong>
+    <small :title="comicAuthor">{{ comicAuthor }}</small>
+    <FavoriteButton
+      :comic="localComic"
+      :comic-id="comicId"
+      :is-favorite="isFavorite"
+      show-temp
+      @favorite-changed="emit('favoriteChanged')"
+      v-slot="{ options: favorites, select }">
+      <n-dropdown
+        v-if="pos"
+        trigger="manual"
+        :x="pos.x"
+        :y="pos.y"
+        show
+        size="small"
+        :options="options(favorites)"
+        :on-clickoutside="() => (pos = undefined)"
+        @select="(key: string) => act(key, select)" />
+    </FavoriteButton>
+  </div>
 </template>
+<style scoped>
+.book-card {
+  position: relative;
+  min-width: 0;
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 4px;
+  border: 1px solid #efefef;
+  transition: background 0.15s;
+  user-select: none;
+}
+.book-card:hover {
+  background: #fafafa;
+}
+.book-card.marked {
+  border-color: #ff841a;
+  background: #fff4e8;
+}
+.book-card strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.4;
+  margin-top: 5px;
+}
+.book-card small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: #888;
+}
+.mark {
+  position: absolute;
+  top: 5px;
+  pointer-events: none;
+  padding: 2px;
+  border-radius: 6px;
+  background: #ed7416;
+  color: white;
+}
+.progress {
+  position: absolute;
+  bottom: 0;
+  height: 2px;
+  background: #ff8b23;
+  pointer-events: none;
+}
+</style>

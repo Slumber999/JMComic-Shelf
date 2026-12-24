@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhArrowUp, PhBooks, PhCrop, PhSquaresFour, PhTrash } from '@phosphor-icons/vue'
 import { useDialog, useMessage } from 'naive-ui'
 import { commands, type GalleryItem } from '../../bindings.ts'
@@ -7,6 +7,8 @@ import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { PROTOCOL_BASE } from '../../reader/protocol.ts'
 import { useOverlayLayer } from '../useNavStack.ts'
+import { useGalleryViewer } from './useGalleryViewer.ts'
+import { aspect, cropPixels, galleryColumns } from '../galleryLayout.ts'
 import { useScreenScroll } from '../useScrollHost.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 
@@ -30,32 +32,93 @@ const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarge
 const { t } = useI18n()
 const message = useMessage()
 const dialog = useDialog()
-const { scrollToTop } = useScreenScroll()
+const { host, scrollToTop } = useScreenScroll()
 
 const items = ref<GalleryItem[]>([])
 const loading = ref(false)
 
-/// 双列按「下一张放到当前较矮的一列」排，保证越靠上的越新
-const doubleColumns = computed<GalleryItem[][]>(() => {
-  const columns: GalleryItem[][] = [[], []]
-  const heights = [0, 0]
-  for (const item of items.value) {
-    const column = heights[0] <= heights[1] ? 0 : 1
-    columns[column].push(item)
-    const ratio = item.width > 0 && item.height > 0 ? item.height / item.width : 1.4
-    heights[column] += ratio + 0.06
-  }
-  return columns
+const failed = ref(false)
+const gallery = ref<HTMLElement>()
+const galleryWidth = ref(window.innerWidth - 16)
+const viewportHeight = ref(window.innerHeight)
+const doubleColumns = computed(() => galleryColumns(items.value, galleryWidth.value, viewportHeight.value))
+const observer = new ResizeObserver(([entry]) => {
+  if (entry.contentRect.width) galleryWidth.value = entry.contentRect.width
 })
+function resize() {
+  viewportHeight.value = window.innerHeight
+}
+
+// 只在切换布局时测量，避免滚动过程中遍历整份画廊。
+function captureAnchor() {
+  const screen = host?.value?.getBoundingClientRect()
+  if (!screen || !gallery.value) return
+  const center = screen.top + screen.height / 2
+  let best: { id: string; fraction: number; distance: number } | undefined
+  // 每一列按纵向位置有序，只需检查中线两侧的图片。
+  for (const column of Array.from(gallery.value.querySelectorAll('.gallery-column'))) {
+    const tiles = column.children
+    let low = 0
+    let high = tiles.length
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2)
+      if (tiles[mid].getBoundingClientRect().bottom < center) low = mid + 1
+      else high = mid
+    }
+    for (const tile of [tiles[low], tiles[low - 1]]) {
+      if (!(tile instanceof HTMLElement)) continue
+      const r = tile.getBoundingClientRect()
+      if (!r.height || r.bottom <= screen.top || r.top >= screen.bottom) continue
+      const fraction = Math.min(1, Math.max(0, (center - r.top) / r.height))
+      const distance = Math.abs(r.top + r.height * fraction - center)
+      if (!best || distance < best.distance) {
+        best = { id: tile.dataset.id!, fraction, distance }
+      }
+    }
+  }
+  return best
+}
+
+function locate(id: string, fraction?: number) {
+  const scroller = host?.value
+  const tile = gallery.value?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)
+  if (!scroller || !tile) return
+  const screen = scroller.getBoundingClientRect()
+  const r = tile.getBoundingClientRect()
+  if (fraction === undefined && r.top >= screen.top + 44 && r.bottom <= screen.bottom) return
+  const y = r.top + r.height * (fraction ?? 0.5)
+  scroller.scrollTop += y - screen.top - screen.height / 2
+}
+
 const mode = ref<GalleryMode>(readMode())
 const selected = ref<GalleryItem>()
 /// 必须是可写 ref：useOverlayLayer 关闭时会写 false，computed 写不进去，返回键就失效
 const viewerShowing = ref(false)
 useOverlayLayer(viewerShowing)
+const {
+  stageEl,
+  immersive,
+  scale,
+  slides,
+  trackStyle,
+  resetViewer,
+  settle,
+  onTouchStart,
+  onTouchMove,
+  onTouchEnd,
+  cancelTouch,
+  onClick,
+} = useGalleryViewer(items, selected)
+let openedId = ''
+let reposition = false
 watch(viewerShowing, (showing) => {
-  if (!showing) {
-    selected.value = undefined
-  }
+  if (showing) return
+  settle()
+  const id = selected.value?.id
+  resetViewer()
+  cancelCrop()
+  selected.value = undefined
+  if (id && (id !== openedId || reposition)) void nextTick(() => locate(id))
 })
 
 const modeOrder: GalleryMode[] = ['single', 'double']
@@ -64,8 +127,10 @@ const modeLabel = computed(() =>
 )
 
 function toggleMode() {
+  const anchor = captureAnchor()
   const index = modeOrder.indexOf(mode.value)
   mode.value = modeOrder[(index + 1) % modeOrder.length]
+  if (anchor) void nextTick(() => locate(anchor.id, anchor.fraction))
   try {
     localStorage.setItem(MODE_KEY, mode.value)
   } catch {
@@ -75,16 +140,18 @@ function toggleMode() {
 
 async function load() {
   loading.value = true
+  failed.value = false
   try {
     const result = await commands.galleryList()
     if (result.status === 'error') {
       showError(result.error)
-      items.value = []
+      failed.value = true
       return
     }
     items.value = result.data
   } catch (error) {
     console.error(error)
+    failed.value = true
     showError({ err_title: t('mobile.galleryLoadFailed'), message: String(error), code: 'unknown' })
   } finally {
     loading.value = false
@@ -95,16 +162,12 @@ function imageUrl(item: GalleryItem): string {
   return `${PROTOCOL_BASE}/gallery/${item.id}?v=${item.updatedAt ?? 0}`
 }
 
-function resetViewerScroll() {
-  const slides = stageEl.value?.querySelectorAll<HTMLElement>('.viewer-slide')
-  slides?.[1]?.scrollTo({ top: 0 })
-}
 function openViewer(item: GalleryItem) {
-  resetZoom()
-  dragX.value = 0
+  resetViewer()
+  openedId = item.id
+  reposition = false
   selected.value = item
   viewerShowing.value = true
-  void nextTick(resetViewerScroll)
 }
 
 function closeViewer() {
@@ -112,6 +175,7 @@ function closeViewer() {
 }
 
 function jumpToComic() {
+  settle()
   const item = selected.value
   if (item === undefined) return
   closeViewer()
@@ -119,6 +183,7 @@ function jumpToComic() {
 }
 
 function removeItem() {
+  settle()
   const item = selected.value
   if (item === undefined) return
   dialog.warning({
@@ -128,7 +193,11 @@ function removeItem() {
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       try {
-        await commands.galleryRemove(item.id)
+        const result = await commands.galleryRemove(item.id)
+        if (result.status === 'error') {
+          showError(result.error)
+          return
+        }
         const removedIndex = items.value.findIndex((entry) => entry.id === item.id)
         items.value = items.value.filter((entry) => entry.id !== item.id)
         if (items.value.length === 0) {
@@ -137,10 +206,10 @@ function removeItem() {
         }
         // 删除后接替原位置：优先下一张，没有就上一张
         const nextIndex = Math.min(Math.max(removedIndex, 0), items.value.length - 1)
+        if (selected.value?.id !== item.id) return
         selected.value = items.value[nextIndex]
-        resetZoom()
-        dragX.value = 0
-        void nextTick(resetViewerScroll)
+        reposition = true
+        resetViewer()
       } catch (error) {
         console.error(error)
         message.error(t('mobile.galleryDeleteFailed'))
@@ -161,7 +230,10 @@ function readAsBase64(blob: Blob): Promise<string> {
   })
 }
 
+const saving = ref(false)
 async function saveToAlbum() {
+  if (saving.value) return
+  settle()
   const item = selected.value
   if (item === undefined) return
   const bridge = galleryBridge()
@@ -170,8 +242,11 @@ async function saveToAlbum() {
     return
   }
   try {
+    saving.value = true
     const response = await fetch(imageUrl(item))
+    if (!response.ok) throw new Error(String(response.status))
     const blob = await response.blob()
+    if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) throw new Error('无效图片')
     const base64 = await readAsBase64(blob)
     const mime = blob.type === '' ? 'image/jpeg' : blob.type
     const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
@@ -186,6 +261,8 @@ async function saveToAlbum() {
   } catch (error) {
     console.error(error)
     message.error(t('mobile.saveFailed'))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -205,15 +282,21 @@ const cropFrameEl = ref<HTMLElement>()
 const cropRect = ref({ left: 0, top: 0, width: 0, height: 0 })
 useOverlayLayer(cropMode)
 
-let cropDrag: {
-  handle: string
-  startX: number
-  startY: number
-  left: number
-  top: number
-  width: number
-  height: number
-} | undefined
+const cropping = ref(false)
+const frameSize = ref({ width: 0, height: 0 })
+const pixels = computed(() => selected.value && cropPixels(cropRect.value, frameSize.value, selected.value))
+let cropDrag:
+  | {
+      pointerId: number
+      handle: string
+      startX: number
+      startY: number
+      left: number
+      top: number
+      width: number
+      height: number
+    }
+  | undefined
 
 const cropBoxStyle = computed(() => ({
   left: `${cropRect.value.left}px`,
@@ -223,30 +306,56 @@ const cropBoxStyle = computed(() => ({
 }))
 
 function startCrop() {
-  resetZoom()
+  settle()
+  resetViewer()
   cropMode.value = true
 }
 
 function cancelCrop() {
   cropMode.value = false
-  cropDrag = undefined
+  endCropDrag()
 }
+
+watch(
+  cropMode,
+  () => {
+    endCropDrag()
+    frameSize.value = { width: 0, height: 0 }
+    resetCrop()
+  },
+  { flush: 'sync' },
+)
 
 function resetCrop() {
-  const frame = cropFrameEl.value
-  if (frame === undefined) return
-  cropRect.value = { left: 0, top: 0, width: frame.clientWidth, height: frame.clientHeight }
+  cropRect.value = { left: 0, top: 0, ...frameSize.value }
 }
 
-function onCropImageLoad() {
-  resetCrop()
-}
+watch(cropFrameEl, (frame, _, cleanup) => {
+  if (!frame) return
+  const measure = new ResizeObserver(() => {
+    if (!frame.clientWidth || !frame.clientHeight) return
+    const { width, height } = frameSize.value
+    frameSize.value = { width: frame.clientWidth, height: frame.clientHeight }
+    if (!width || !height) return resetCrop()
+    endCropDrag()
+    const r = cropRect.value
+    const sx = frame.clientWidth / width
+    const sy = frame.clientHeight / height
+    cropRect.value = { left: r.left * sx, top: r.top * sy, width: r.width * sx, height: r.height * sy }
+  })
+  measure.observe(frame)
+  cleanup(() => measure.disconnect())
+})
 
 function beginCropDrag(event: PointerEvent, handle: string) {
-  if (cropSaving.value) return
+  if (cropSaving.value || cropDrag || event.button !== 0) return
   event.preventDefault()
+  const target = event.currentTarget
+  if (target instanceof HTMLElement && event.isTrusted) target.setPointerCapture(event.pointerId)
+  cropping.value = true
   const rect = cropRect.value
   cropDrag = {
+    pointerId: event.pointerId,
     handle,
     startX: event.clientX,
     startY: event.clientY,
@@ -256,16 +365,19 @@ function beginCropDrag(event: PointerEvent, handle: string) {
     height: rect.height,
   }
   window.addEventListener('pointermove', onCropDrag)
-  window.addEventListener('pointerup', endCropDrag, { once: true })
+  window.addEventListener('pointerup', endCropDrag)
+  window.addEventListener('pointercancel', endCropDrag)
 }
 
 function onCropDrag(event: PointerEvent) {
   const drag = cropDrag
   const frame = cropFrameEl.value
-  if (drag === undefined || frame === undefined) return
+  if (!drag || !frame || event.pointerId !== drag.pointerId) return
   const maxWidth = frame.clientWidth
   const maxHeight = frame.clientHeight
-  const minSize = 32
+  // 旋转屏幕后，已有选框可能小于常规触控下限，继续拖动时不能跳出图片。
+  const minWidth = Math.min(40, drag.width)
+  const minHeight = Math.min(40, drag.height)
   const dx = event.clientX - drag.startX
   const dy = event.clientY - drag.startY
   let left = drag.left
@@ -278,29 +390,28 @@ function onCropDrag(event: PointerEvent) {
     right = left + drag.width
     bottom = top + drag.height
   } else {
-    if (drag.handle.includes('w')) left = Math.min(Math.max(0, drag.left + dx), right - minSize)
-    if (drag.handle.includes('e')) right = Math.max(Math.min(maxWidth, right + dx), left + minSize)
-    if (drag.handle.includes('n')) top = Math.min(Math.max(0, drag.top + dy), bottom - minSize)
-    if (drag.handle.includes('s')) bottom = Math.max(Math.min(maxHeight, bottom + dy), top + minSize)
+    if (drag.handle.includes('w')) left = Math.min(Math.max(0, drag.left + dx), right - minWidth)
+    if (drag.handle.includes('e')) right = Math.max(Math.min(maxWidth, right + dx), left + minWidth)
+    if (drag.handle.includes('n')) top = Math.min(Math.max(0, drag.top + dy), bottom - minHeight)
+    if (drag.handle.includes('s')) bottom = Math.max(Math.min(maxHeight, bottom + dy), top + minHeight)
   }
   cropRect.value = { left, top, width: right - left, height: bottom - top }
 }
 
-function endCropDrag() {
+function endCropDrag(event?: PointerEvent) {
+  if (event && cropDrag?.pointerId !== event.pointerId) return
+  cropping.value = false
+  window.removeEventListener('pointerup', endCropDrag)
+  window.removeEventListener('pointercancel', endCropDrag)
   cropDrag = undefined
   window.removeEventListener('pointermove', onCropDrag)
 }
 
 async function confirmCrop() {
   const item = selected.value
-  const frame = cropFrameEl.value
-  if (item === undefined || frame === undefined || cropSaving.value) return
-  const scaleX = item.width / frame.clientWidth
-  const scaleY = item.height / frame.clientHeight
-  const x = Math.round(cropRect.value.left * scaleX)
-  const y = Math.round(cropRect.value.top * scaleY)
-  const width = Math.max(16, Math.round(cropRect.value.width * scaleX))
-  const height = Math.max(16, Math.round(cropRect.value.height * scaleY))
+  if (!item || !pixels.value || cropSaving.value) return
+  const { x, y, width, height } = pixels.value
+  endCropDrag()
   cropSaving.value = true
   try {
     const result = await commands.galleryCrop(item.id, x, y, width, height)
@@ -308,9 +419,13 @@ async function confirmCrop() {
       showError(result.error)
       return
     }
-    selected.value = result.data
     items.value = items.value.map((entry) => (entry.id === result.data.id ? result.data : entry))
-    cropMode.value = false
+    if (selected.value?.id === item.id) {
+      selected.value = result.data
+      reposition = true
+      cropMode.value = false
+      resetViewer()
+    }
     message.success(t('mobile.galleryCropDone'))
   } catch (error) {
     console.error(error)
@@ -319,220 +434,25 @@ async function confirmCrop() {
     cropSaving.value = false
   }
 }
-// ---------- 双指缩放 ----------
-const scale = ref(1)
-const offsetX = ref(0)
-const offsetY = ref(0)
-const baseSize = ref({ width: 0, height: 0 })
-let pinchDistance = 0
-let pinchStartScale = 1
-let dragStart: { x: number; y: number; offsetX: number; offsetY: number } | undefined
 
-/// 轮播：轨道固定三格（上一张 / 当前 / 下一张），拖动时整条轨道平移
-const stageEl = ref<HTMLElement>()
-const dragX = ref(0)
-const carouselAnimating = ref(false)
-let carouselStartX = 0
-let carouselStartY = 0
-let carouselDragging = false
-let swipeTimer: number | undefined
-let pendingSwipe: GalleryItem | undefined
-
-const currentIndex = computed(() => {
-  const current = selected.value
-  return current === undefined ? -1 : items.value.findIndex((item) => item.id === current.id)
+onMounted(() => {
+  if (gallery.value) observer.observe(gallery.value)
+  window.addEventListener('resize', resize)
+  void load()
 })
-
-const carouselSlides = computed(() => {
-  const index = currentIndex.value
-  if (index < 0) return []
-  return [items.value[index - 1], items.value[index], items.value[index + 1]]
+onBeforeUnmount(() => {
+  observer.disconnect()
+  window.removeEventListener('resize', resize)
+  endCropDrag()
 })
-
-const trackStyle = computed(() => ({
-  transform: `translate3d(calc(-33.3333% + ${dragX.value}px), 0, 0)`,
-  transition: carouselAnimating.value ? 'transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none',
-}))
-
-const imageStyle = computed(() => ({
-  transform: `translate(${offsetX.value}px, ${offsetY.value}px) scale(${scale.value})`,
-}))
-
-function resetZoom() {
-  scale.value = 1
-  offsetX.value = 0
-  offsetY.value = 0
-}
-
-/// 记录当前图在 scale=1 时实际显示尺寸：缩放时用它把左右边界夹住
-function onViewerImageLoad(event: Event, position: number) {
-  if (position !== 1) return
-  const image = event.target as HTMLImageElement
-  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
-  if (image.naturalWidth === 0 || image.naturalHeight === 0) return
-  // 图片按宽度铺满屏幕，长图允许纵向滚动，打开时从顶部开始
-  const displayWidth = stageWidth
-  baseSize.value = {
-    width: displayWidth,
-    height: image.naturalHeight * (displayWidth / image.naturalWidth),
-  }
-}
-
-function clampOffsets() {
-  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
-  const stageHeight = stageEl.value?.clientHeight ?? window.innerHeight
-  const maxX = Math.max(0, (baseSize.value.width * scale.value - stageWidth) / 2)
-  const maxY = Math.max(0, (baseSize.value.height * scale.value - stageHeight) / 2)
-  offsetX.value = Math.min(maxX, Math.max(-maxX, offsetX.value))
-  offsetY.value = Math.min(maxY, Math.max(-maxY, offsetY.value))
-}
-
-function minZoomScale(): number {
-  const stageWidth = stageEl.value?.clientWidth ?? window.innerWidth
-  if (baseSize.value.width <= 0) return 1
-  return Math.max(1, stageWidth / baseSize.value.width)
-}
-
-function distanceOf(touches: TouchList): number {
-  const first = touches[0]
-  const second = touches[1]
-  if (first === undefined || second === undefined) return 0
-  return Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY)
-}
-
-/// 新触摸立即结束上一段吸附动画：不必等动画播完才能滑下一张
-function settleSwipe() {
-  if (swipeTimer !== undefined) {
-    window.clearTimeout(swipeTimer)
-    swipeTimer = undefined
-  }
-  if (pendingSwipe !== undefined) {
-    selected.value = pendingSwipe
-    pendingSwipe = undefined
-    void nextTick(resetViewerScroll)
-  }
-  carouselAnimating.value = false
-  dragX.value = 0
-}
-
-function onTouchStart(event: TouchEvent) {
-  settleSwipe()
-  if (event.touches.length === 2) {
-    pinchDistance = distanceOf(event.touches)
-    pinchStartScale = Math.max(scale.value, minZoomScale())
-    scale.value = pinchStartScale
-    clampOffsets()
-    dragStart = undefined
-    carouselDragging = false
-    return
-  }
-  if (scale.value === 1 && event.touches.length === 1) {
-    carouselStartX = event.touches[0].clientX
-    carouselStartY = event.touches[0].clientY
-    carouselDragging = false
-    dragX.value = 0
-    return
-  }
-  if (scale.value > 1 && event.touches.length === 1) {
-    dragStart = {
-      x: event.touches[0].clientX,
-      y: event.touches[0].clientY,
-      offsetX: offsetX.value,
-      offsetY: offsetY.value,
-    }
-  }
-}
-
-function onTouchMove(event: TouchEvent) {
-  if (event.touches.length === 2 && pinchDistance > 0) {
-    event.preventDefault()
-    const next = (distanceOf(event.touches) / pinchDistance) * pinchStartScale
-    scale.value = Math.min(4, Math.max(minZoomScale(), next))
-    clampOffsets()
-    return
-  }
-  if (scale.value === 1 && event.touches.length === 1 && !carouselDragging) {
-    const dx = event.touches[0].clientX - carouselStartX
-    const dy = event.touches[0].clientY - carouselStartY
-    // 纵向滑动交给页面滚动；横向意图明确后才接管轮播
-    if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-      carouselDragging = true
-    } else {
-      return
-    }
-  }
-  if (carouselDragging && scale.value === 1 && event.touches.length === 1) {
-    event.preventDefault()
-    const width = stageEl.value?.clientWidth ?? window.innerWidth
-    let dx = event.touches[0].clientX - carouselStartX
-    if (dx > 0 && currentIndex.value <= 0) {
-      dx = 0
-    }
-    if (dx < 0 && currentIndex.value >= items.value.length - 1) {
-      dx = 0
-    }
-    dragX.value = Math.max(-width, Math.min(width, dx))
-    return
-  }
-  if (dragStart !== undefined && scale.value > 1 && event.touches.length === 1) {
-    event.preventDefault()
-    offsetX.value = dragStart.offsetX + event.touches[0].clientX - dragStart.x
-    offsetY.value = dragStart.offsetY + event.touches[0].clientY - dragStart.y
-    clampOffsets()
-  }
-}
-
-function onTouchEnd() {
-  dragStart = undefined
-  pinchDistance = 0
-  if (carouselDragging && scale.value === 1) {
-    carouselDragging = false
-    const width = stageEl.value?.clientWidth ?? window.innerWidth
-    const threshold = width * 0.12
-    if (dragX.value < -threshold && currentIndex.value < items.value.length - 1) {
-      commitSwipe(1, width)
-    } else if (dragX.value > threshold && currentIndex.value > 0) {
-      commitSwipe(-1, width)
-    } else {
-      carouselAnimating.value = true
-      dragX.value = 0
-      window.setTimeout(() => {
-        carouselAnimating.value = false
-      }, 280)
-    }
-    return
-  }
-  if (scale.value <= minZoomScale()) {
-    resetZoom()
-  }
-}
-
-function commitSwipe(delta: number, width: number) {
-  const next = items.value[currentIndex.value + delta]
-  if (next === undefined) return
-  pendingSwipe = next
-  carouselAnimating.value = true
-  dragX.value = -delta * width
-  swipeTimer = window.setTimeout(() => {
-    swipeTimer = undefined
-    settleSwipe()
-  }, 200)
-}
-
-onMounted(() => void load())
 </script>
 
 <template>
-  <section class="gallery">
+  <section ref="gallery" class="gallery">
     <div class="meta-row">
       <span class="count">{{ t('mobile.galleryCount', { count: items.length }) }}</span>
       <div class="meta-actions">
-        <button
-          class="mode"
-          type="button"
-          :aria-label="modeLabel"
-          :title="modeLabel"
-          @click="toggleMode">
+        <button class="mode" type="button" :aria-label="modeLabel" :title="modeLabel" @click="toggleMode">
           <ph-books v-if="mode === 'single'" :size="16" />
           <ph-squares-four v-else :size="16" />
         </button>
@@ -548,46 +468,48 @@ onMounted(() => void load())
     </div>
 
     <div v-if="loading" class="empty">{{ t('common.loading') }}</div>
-    <div v-else-if="items.length === 0" class="empty">{{ t('mobile.galleryEmpty') }}</div>
-    <div v-else-if="mode === 'single'" class="gallery-single">
-      <button
-        v-for="item in items"
-        :key="item.id"
-        class="tile"
-        type="button"
-        @click="openViewer(item)">
-        <img :src="imageUrl(item)" alt="" loading="lazy" />
-      </button>
+    <div v-else-if="failed" class="empty">
+      {{ t('mobile.galleryLoadFailed') }}
+      <button type="button" @click="load">{{ t('common.retry') }}</button>
     </div>
-    <div v-else class="gallery-double">
-      <div v-for="(column, columnIndex) in doubleColumns" :key="columnIndex" class="gallery-column">
+    <div v-else-if="items.length === 0" class="empty">{{ t('mobile.galleryEmpty') }}</div>
+    <div v-else :class="mode === 'single' ? 'gallery-single' : 'gallery-double'">
+      <div
+        v-for="(column, columnIndex) in mode === 'single' ? [items] : doubleColumns"
+        :key="columnIndex"
+        class="gallery-column">
         <button
           v-for="item in column"
           :key="item.id"
+          :data-id="item.id"
+          :aria-label="item.comicTitle || 'JM' + item.comicId"
+          :style="{ aspectRatio: String(aspect(item)) }"
           class="tile"
           type="button"
           @click="openViewer(item)">
-          <img :src="imageUrl(item)" alt="" loading="lazy" />
+          <img :src="imageUrl(item)" alt="" loading="lazy" decoding="async" />
         </button>
       </div>
     </div>
 
     <teleport to="body">
-      <div v-if="viewerShowing && selected !== undefined" class="viewer" @click.self="closeViewer">
-        <div v-if="!cropMode" class="viewer-info">
+      <div v-if="viewerShowing && selected !== undefined" class="viewer" @click.self="!cropMode && closeViewer()">
+        <div v-if="!cropMode && !immersive" class="viewer-info">
           <div class="viewer-title">{{ selected.comicTitle || `JM${selected.comicId}` }}</div>
           <div class="viewer-line">
             JM{{ selected.comicId }}
-            <span v-if="selected.chapterTitle !== ''"> · {{ selected.chapterTitle }}</span>
+            <span v-if="selected.chapterTitle !== ''">· {{ selected.chapterTitle }}</span>
             · {{ t('mobile.galleryPage', { page: selected.pageIndex + 1 }) }}
           </div>
         </div>
         <div v-if="cropMode" class="viewer-crop">
+          <div v-if="cropping && pixels" class="crop-size">{{ pixels.width }} × {{ pixels.height }}</div>
           <div ref="cropFrameEl" class="crop-frame">
-            <img :src="imageUrl(selected)" alt="" @load="onCropImageLoad" draggable="false" />
+            <img :src="imageUrl(selected)" alt="" draggable="false" />
             <div
               v-if="cropRect.width > 0"
               class="crop-box"
+              :class="{ adjusting: cropping }"
               :style="cropBoxStyle"
               @pointerdown="beginCropDrag($event, 'move')">
               <span class="crop-grid-v1" />
@@ -612,32 +534,31 @@ onMounted(() => void load())
           :class="{ zoomed: scale > 1 }"
           @touchstart.passive="onTouchStart"
           @touchmove="onTouchMove"
-          @touchend="onTouchEnd">
+          @touchend="onTouchEnd"
+          @touchcancel="cancelTouch"
+          @click="onClick">
           <div class="viewer-track" :style="trackStyle">
-            <div v-for="(item, position) in carouselSlides" :key="position" class="viewer-slide">
-              <div v-if="item !== undefined" class="viewer-slide-inner">
-                <img
-                  :src="imageUrl(item)"
-                  alt=""
-                  :style="position === 1 ? imageStyle : undefined"
-                  @load="onViewerImageLoad($event, position)"
-                  draggable="false"
-                  @dblclick="position === 1 ? (scale = scale > 1 ? 1 : 2.5) : undefined; offsetX = 0; offsetY = 0" />
+            <div v-for="(item, position) in slides" :key="position" class="viewer-slide">
+              <div
+                v-if="item !== undefined"
+                class="viewer-slide-inner"
+                :style="{ width: (position === 1 ? scale : 1) * 100 + '%' }">
+                <img :src="imageUrl(item)" alt="" :style="{ aspectRatio: String(aspect(item)) }" draggable="false" />
               </div>
             </div>
           </div>
         </div>
         <div v-if="cropMode" class="viewer-actions">
-          <button type="button" @click="cancelCrop">{{ t('common.cancel') }}</button>
-          <button type="button" @click="resetCrop">{{ t('mobile.galleryCropReset') }}</button>
-          <button class="primary" type="button" :disabled="cropSaving" @click="confirmCrop">
+          <button type="button" :disabled="cropSaving" @click="cancelCrop">{{ t('common.cancel') }}</button>
+          <button type="button" :disabled="cropSaving" @click="resetCrop">{{ t('mobile.galleryCropReset') }}</button>
+          <button class="primary" type="button" :disabled="cropSaving || !pixels" @click="confirmCrop">
             {{ t('mobile.galleryCropConfirm') }}
           </button>
         </div>
-        <div v-else class="viewer-actions">
+        <div v-else-if="!immersive" class="viewer-actions viewer-toolbar">
           <button type="button" @click="jumpToComic">{{ t('mobile.galleryOpenComic') }}</button>
-          <button type="button" @click="saveToAlbum">{{ t('mobile.gallerySaveAlbum') }}</button>
-          <button class="danger" type="button" @click="removeItem">
+          <button type="button" :disabled="saving" @click="saveToAlbum">{{ t('mobile.gallerySaveAlbum') }}</button>
+          <button class="danger" type="button" :aria-label="t('mobile.galleryDelete')" @click="removeItem">
             <ph-trash :size="15" />
           </button>
           <button class="close" type="button" :aria-label="t('mobile.galleryCrop')" @click="startCrop">
@@ -650,7 +571,6 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
-
 .gallery {
   display: flex;
   flex-direction: column;
@@ -694,12 +614,6 @@ onMounted(() => void load())
   color: #666;
 }
 
-.gallery-single {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .gallery-double {
   display: flex;
   gap: 6px;
@@ -715,6 +629,9 @@ onMounted(() => void load())
 }
 
 .tile {
+  flex: none;
+  position: relative;
+  max-height: 62vh;
   display: block;
   width: 100%;
   margin: 0;
@@ -726,15 +643,16 @@ onMounted(() => void load())
 }
 
 .tile img {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
-  height: auto;
-  max-height: 62vh;
+  height: 100%;
   object-fit: cover;
   object-position: top;
 }
 
-.gallery-single .tile img {
+.gallery-single .tile {
   max-height: 86vh;
 }
 
@@ -761,8 +679,9 @@ onMounted(() => void load())
   touch-action: pan-y;
 }
 
-.viewer-stage.zoomed {
+.viewer-stage.zoomed .viewer-slide {
   touch-action: none;
+  overflow: hidden;
 }
 
 .viewer-track {
@@ -801,14 +720,23 @@ onMounted(() => void load())
   height: auto;
   max-width: none;
   max-height: none;
-  transition: transform 0.05s linear;
+  pointer-events: none;
   user-select: none;
 }
 
+/* 浏览时两栏悬浮，显隐不改变图片视口；裁剪工具栏仍参与布局。 */
+.viewer-info,
+.viewer-toolbar {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 1;
+}
+
 .viewer-info {
-  flex: 0 0 auto;
+  top: 0;
+  pointer-events: none;
   padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
-  background: #000;
+  background: linear-gradient(to bottom, #000, rgb(0 0 0 / 72%) 75%, transparent);
   color: #fff;
 }
 
@@ -839,6 +767,11 @@ onMounted(() => void load())
   background: #000;
 }
 
+.viewer-toolbar {
+  bottom: 0;
+  background: linear-gradient(to top, #000, rgb(0 0 0 / 78%) 82%, transparent);
+}
+
 .viewer-actions button {
   flex: 1;
   display: flex;
@@ -857,6 +790,17 @@ onMounted(() => void load())
   flex: 0 0 38px;
 }
 
+.crop-size {
+  position: absolute;
+  z-index: 1;
+  top: calc(8px + env(safe-area-inset-top));
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgb(0 0 0 / 65%);
+  color: white;
+  font-size: 13px;
+  pointer-events: none;
+}
 
 .viewer-crop {
   flex: 1;
@@ -864,7 +808,7 @@ onMounted(() => void load())
   align-items: center;
   justify-content: center;
   min-height: 0;
-  padding: 0 20px;
+  padding: calc(20px + env(safe-area-inset-top)) 20px 20px;
   overflow: hidden;
   background: #000;
 }
@@ -873,7 +817,8 @@ onMounted(() => void load())
   position: relative;
   display: inline-block;
   max-width: calc(100vw - 40px);
-  max-height: calc(100dvh - 64px);
+  max-height: calc(100vh - 100px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 100px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   line-height: 0;
 }
 
@@ -882,7 +827,8 @@ onMounted(() => void load())
   width: auto;
   height: auto;
   max-width: calc(100vw - 40px);
-  max-height: calc(100dvh - 64px);
+  max-height: calc(100vh - 100px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 100px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   user-select: none;
 }
 
@@ -892,6 +838,10 @@ onMounted(() => void load())
   border: 1px solid #fff;
   box-shadow: 0 0 0 9999px rgb(0 0 0 / 55%);
   touch-action: none;
+}
+
+.crop-box:not(.adjusting) > span:not(.crop-handle) {
+  visibility: hidden;
 }
 
 .crop-grid-v1,
@@ -934,28 +884,57 @@ onMounted(() => void load())
 
 .crop-handle {
   position: absolute;
-  width: 26px;
-  height: 26px;
-  margin: -13px;
+  /* 小选框中相邻热区不重叠，中间仍可拖动。 */
+  width: min(38px, 50%);
+  height: min(38px, 50%);
+  transform: translate(-50%, -50%);
 }
 
 .crop-handle::after {
   content: '';
   position: absolute;
-  inset: 8px;
+  top: 50%;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 1px 4px rgb(0 0 0 / 45%);
 }
 
-.crop-handle.nw { top: 0; left: 0; }
-.crop-handle.n { top: 0; left: 50%; }
-.crop-handle.ne { top: 0; left: 100%; }
-.crop-handle.e { top: 50%; left: 100%; }
-.crop-handle.se { top: 100%; left: 100%; }
-.crop-handle.s { top: 100%; left: 50%; }
-.crop-handle.sw { top: 100%; left: 0; }
-.crop-handle.w { top: 50%; left: 0; }
+.crop-handle.nw {
+  top: 0;
+  left: 0;
+}
+.crop-handle.n {
+  top: 0;
+  left: 50%;
+}
+.crop-handle.ne {
+  top: 0;
+  left: 100%;
+}
+.crop-handle.e {
+  top: 50%;
+  left: 100%;
+}
+.crop-handle.se {
+  top: 100%;
+  left: 100%;
+}
+.crop-handle.s {
+  top: 100%;
+  left: 50%;
+}
+.crop-handle.sw {
+  top: 100%;
+  left: 0;
+}
+.crop-handle.w {
+  top: 50%;
+  left: 0;
+}
 
 .viewer-actions .primary {
   border-color: #ff7a00;

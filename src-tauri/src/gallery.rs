@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Cursor, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -85,13 +85,7 @@ fn index_path(app: &AppHandle) -> eyre::Result<PathBuf> {
 }
 
 fn load_index(app: &AppHandle) -> eyre::Result<GalleryIndex> {
-    let path = index_path(app)?;
-    if !path.exists() {
-        return Ok(GalleryIndex::default());
-    }
-    let text = fs::read_to_string(&path).wrap_err("读取画廊索引失败")?;
-    let mut index: GalleryIndex =
-        serde_json::from_str(&text).wrap_err("解析画廊索引失败")?;
+    let mut index: GalleryIndex = crate::utils::read_json_or_default(&index_path(app)?)?;
     index.version = INDEX_VERSION;
     Ok(index)
 }
@@ -99,7 +93,55 @@ fn load_index(app: &AppHandle) -> eyre::Result<GalleryIndex> {
 fn save_index(app: &AppHandle, index: &GalleryIndex) -> eyre::Result<()> {
     let path = index_path(app)?;
     let text = serde_json::to_string_pretty(index).wrap_err("序列化画廊索引失败")?;
-    fs::write(path, text).wrap_err("写入画廊索引失败")
+    crate::utils::write_file_atomic(&path, &text).wrap_err("写入画廊索引失败")
+}
+
+// 文件名必须完整匹配，避免误删前缀相同的图片或读到临时文件。
+fn find_image(dir: &Path, id: &str) -> eyre::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.file_stem().and_then(|s| s.to_str()) == Some(id) && path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+// 在画廊锁内执行。索引提交前保留原件，失败时还原；暂存文件不进入 images 目录。
+fn change_image(
+    path: &Path,
+    replacement: Option<&[u8]>,
+    commit: impl FnOnce() -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    let dir = path.parent().and_then(Path::parent).ok_or_else(|| eyre!("画廊路径无效"))?;
+    let backup = dir.join(format!("{}.bak", Uuid::new_v4()));
+    let temp = backup.with_extension("tmp");
+    if let Some(bytes) = replacement {
+        if let Err(err) = fs::write(&temp, bytes) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+    }
+    if let Err(err) = fs::rename(path, &backup) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    let result = (|| {
+        if replacement.is_some() {
+            fs::rename(&temp, path)?;
+        }
+        commit()
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp);
+        fs::rename(&backup, path)
+            .wrap_err_with(|| format!("操作失败（{err}），原图保留于 {}", backup.display()))?;
+        return Err(err);
+    }
+    if let Err(err) = fs::remove_file(&backup) {
+        tracing::warn!(%err, path = %backup.display(), "清理画廊暂存文件失败");
+    }
+    Ok(())
 }
 
 fn extension_of(content_type: &str) -> &'static str {
@@ -155,7 +197,7 @@ fn add_image(
         for entry in entries.flatten() {
             let path = entry.path();
             if path != image_path
-                && entry.file_name().to_string_lossy().starts_with(&id)
+                && path.file_stem().and_then(|s| s.to_str()) == Some(id.as_str())
             {
                 let _ = fs::remove_file(path);
             }
@@ -249,20 +291,16 @@ pub fn gallery_remove(app: AppHandle, id: String) -> CommandResult<()> {
         return Ok(());
     };
     let dir = gallery_dir(&app).map_err(|err| CommandError::from("删除画廊记录失败", err))?;
-    // 图片可能已不存在，删除失败不阻塞索引清理
-    let images_dir = dir.join("images");
-    if let Ok(entries) = fs::read_dir(&images_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&item.id) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
+    let path = find_image(&dir.join("images"), &item.id)
+        .map_err(|err| CommandError::from("删除画廊记录失败", err))?;
     index.items.retain(|item| item.id != id);
-    save_index(&app, &index).map_err(|err| CommandError::from("删除画廊记录失败", err))?;
-    Ok(())
+    let save = || save_index(&app, &index);
+    match path {
+        Some(path) => change_image(&path, None, save),
+        None => save(),
+    }
+    .map_err(|err| CommandError::from("删除画廊记录失败", err))
 }
-
 
 /// 前端 canvas 还原后的 PNG 直接入画廊
 #[tauri::command]
@@ -587,11 +625,8 @@ pub fn gallery_crop(app: AppHandle, id: String, x: u32, y: u32, width: u32, heig
         .iter()
         .position(|item| item.id == id)
         .ok_or_else(|| CommandError::from("裁剪画廊图片失败", eyre!("画廊记录不存在")))?;
-    let image_path = fs::read_dir(dir.join("images"))
+    let image_path = find_image(&dir.join("images"), &id)
         .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?
-        .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(&id))
-        .map(|entry| entry.path())
         .ok_or_else(|| CommandError::from("裁剪画廊图片失败", eyre!("原图不存在")))?;
     let ext = image_path
         .extension()
@@ -600,30 +635,19 @@ pub fn gallery_crop(app: AppHandle, id: String, x: u32, y: u32, width: u32, heig
         .to_ascii_lowercase();
     let bytes = fs::read(&image_path).map_err(|err| CommandError::from("读取画廊图片失败", err))?;
     let image = image::load_from_memory(&bytes).map_err(|err| CommandError::from("解码画廊图片失败", err))?;
-    if width < 16 || height < 16 || x + width > image.width() || y + height > image.height() {
+    if width < 16 || height < 16 || width > image.width().saturating_sub(x)
+        || height > image.height().saturating_sub(y) {
         return Err(CommandError::from("裁剪画廊图片失败", eyre!("裁剪区域不合法")));
     }
     let cropped = image.crop_imm(x, y, width, height);
     let encoded = encode_cropped(&cropped, &ext)?;
-    let tmp_path = image_path.with_extension(format!("{ext}.crop"));
-    fs::write(&tmp_path, &encoded).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
-    let backup_path = image_path.with_extension(format!("{ext}.bak"));
-    if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
-    }
-    fs::rename(&image_path, &backup_path).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
-    if let Err(err) = fs::rename(&tmp_path, &image_path) {
-        let _ = fs::rename(&backup_path, &image_path);
-        return Err(CommandError::from("裁剪画廊图片失败", err));
-    }
-    let _ = fs::remove_file(&backup_path);
-
     let item = &mut index.items[item_index];
     item.width = width;
     item.height = height;
     item.updated_at = now_ms();
     let updated = item.clone();
-    save_index(&app, &index).map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
+    change_image(&image_path, Some(&encoded), || save_index(&app, &index))
+        .map_err(|err| CommandError::from("裁剪画廊图片失败", err))?;
     Ok(updated)
 }
 
@@ -663,15 +687,34 @@ pub fn handle_request(app: &AppHandle, path: &str) -> Option<tauri::http::Respon
     let index = load_index(app).ok()?;
     let item = index.items.iter().find(|item| item.id == id)?.clone();
     let dir = gallery_dir(app).ok()?;
-    let original = || -> Option<(PathBuf, &'static str)> {
-        let images_dir = dir.join("images");
-        let entry = fs::read_dir(&images_dir).ok()?.flatten().find(|entry| {
-            entry.file_name().to_string_lossy().starts_with(&item.id)
-        })?;
-        let content_type = content_type_of(&entry.file_name().to_string_lossy());
-        Some((entry.path(), content_type))
-    };
-    let (file, content_type) = original()?;
+    let file = find_image(&dir.join("images"), &item.id).ok()??;
+    let content_type = content_type_of(file.file_name()?.to_str()?);
     let bytes = fs::read(file).ok()?;
     Some(crate::reader::image_response(bytes, content_type))
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::*;
+
+    #[test]
+    fn image_changes_restore_original_on_index_failure() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let images = dir.join("images");
+        fs::create_dir_all(&images).unwrap();
+        let path = images.join("sample.png");
+        fs::write(&path, b"original").unwrap();
+        assert!(find_image(&images, "sam").unwrap().is_none());
+        for replacement in [Some(&b"cropped"[..]), None] {
+            let result = change_image(&path, replacement, || Err(eyre!("index failure")));
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        change_image(&path, Some(b"new"), || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        change_image(&path, None, || Ok(())).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

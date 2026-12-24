@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { enqueuePdf } from '../pdfTasks.ts'
+import { useFavoriteGroups, type FavoriteGroupMeta } from '../mobile/useFavoriteGroups.ts'
+
+import { computed, h, nextTick, ref, shallowRef, watch } from 'vue'
 import { showError } from '../errors.ts'
 import {
   commands,
@@ -24,13 +27,9 @@ import {
   useMessage,
 } from 'naive-ui'
 import ComicCard from '../components/ComicCard.vue'
-import { useGridColumns } from '../comicGrid.ts'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
-import AuthorLinks from '../components/AuthorLinks.vue'
-import { localCoverUrl } from '../reader/protocol.ts'
 import { useStore } from '../store.ts'
-import DownloadAllFavoriteButton from '../components/DownloadAllFavoriteButton.vue'
-import { PhArrowClockwise, PhCaretDown, PhCheckCircle, PhCircle, PhDownloadSimple, PhFileZip, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
+import { PhArrowClockwise, PhDownloadSimple, PhFileZip, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { useI18n } from '../i18n.ts'
 import { tagExpandLabel, useTagCloudPaging } from '../tagCloudPaging.ts'
 import { hideRareTags, RARE_TAG_MIN_COUNT } from '../hideRareTags.ts'
@@ -49,27 +48,13 @@ const sortSelected = ref<FavoriteSort>('FavoriteTime')
 const pageSelected = ref<number>(1)
 const folderIdSelected = ref<number>(0)
 const listRef = ref<HTMLElement>()
-/// 网格列数跟着窗口宽度走
-const gridStyle = useGridColumns(listRef, () => store.gridItemWidth)
 
 // 多选：选中集合与分页无关，跨页保留
 const selectedIds = ref<Set<number>>(new Set())
 const selectedCount = computed(() => selectedIds.value.size)
 
-// 长列表视图：一次列出收藏夹里的所有漫画，点击一行即可选中
-const listMode = ref<boolean>(false)
-const allComics = ref<ComicInFavorite[]>([])
-const loadingAll = ref<boolean>(false)
-/** 已经取到第几页（从 1 开始） */
-const listPage = ref<number>(0)
-const listTotal = ref<number>(0)
-const listFinished = ref<boolean>(false)
-const loadingMore = ref<boolean>(false)
-/** 总页数，首次请求后算出 */
-const listPageCount = ref<number>(0)
-/** 列表是否已经滚到底部附近 */
-const listBottomReached = ref<boolean>(false)
 const busy = ref<boolean>(false)
+const loading = ref(false)
 
 /// 展示层每页 40 条（卡片模式）
 const PAGE_SIZE = 40
@@ -100,6 +85,7 @@ const tagsExpanded = ref<boolean>(false)
 /// 抽屉里正在勾选的标签（单选多选都行，多选 = 同时包含）
 const tagSelection = ref<Set<string>>(new Set())
 /// 已经生效的筛选标签（点「筛选」时提交）
+let pendingTags = false
 const appliedTags = ref<string[]>([])
 /// 标签云：只统计已取到标签的漫画，按出现次数倒序
 const favoriteTags = shallowRef<LocalTag[]>([])
@@ -125,9 +111,7 @@ const keywordComics = computed<FavoritesIndexComic[]>(() => {
   }
   return comics.filter(
     (comic) =>
-      comic.name.toLowerCase().includes(kw) ||
-      comic.author.toLowerCase().includes(kw) ||
-      String(comic.id).includes(kw),
+      comic.name.toLowerCase().includes(kw) || comic.author.toLowerCase().includes(kw) || String(comic.id).includes(kw),
   )
 })
 
@@ -184,17 +168,16 @@ const tagCheckQueue = computed<FavoritesIndexComic[]>(() => {
   if (appliedTags.value.length > 0) {
     return tagUnknownComics.value
   }
-  return (favoritesIndex.value?.comics ?? []).filter(
-    (comic) => comicTags.value.get(comic.id) === undefined,
-  )
+  return (favoritesIndex.value?.comics ?? []).filter((comic) => comicTags.value.get(comic.id) === undefined)
 })
 
 /// 设置里可隐藏冷门标签：只影响标签筛选的展示
-const filteredFavoriteTags = computed(() =>
-  hideRareTags.value
-    ? favoriteTags.value.filter((tag) => tag.count >= RARE_TAG_MIN_COUNT)
-    : favoriteTags.value,
-)
+const filteredFavoriteTags = computed(() => {
+  const tags = favoriteTags.value.filter(
+    (tag) => tagSelection.value.has(tag.name) || !hideRareTags.value || tag.count >= RARE_TAG_MIN_COUNT,
+  )
+  return tags.sort((a, b) => Number(tagSelection.value.has(b.name)) - Number(tagSelection.value.has(a.name)))
+})
 
 /// 标签云分页：初始 30 个，每次「展开更多」+50，收起回 30
 const {
@@ -245,23 +228,6 @@ const displayedComics = computed<ComicInFavorite[]>(() => {
   }))
 })
 
-/// 长列表模式按同一批命中的 id 过滤（只过滤已经加载出来的那部分）
-const listModeComics = computed(() => {
-  const hits = filteredIndexComics.value
-  if (hits === undefined) {
-    return allComics.value
-  }
-  const ids = new Set(hits.map((comic) => comic.id))
-  return allComics.value.filter((comic) => ids.has(comic.id))
-})
-
-/// 长列表头部计数：筛选时跟着命中数走
-const listModeCount = computed(() =>
-  filteredIndexComics.value === undefined
-    ? listTotal.value || Number(store.getFavoriteResult?.total ?? 0)
-    : listModeComics.value.length,
-)
-
 const favoritePageCount = computed(() => {
   if (store.getFavoriteResult === undefined) {
     return 0
@@ -282,7 +248,6 @@ watch(
     if (store.userProfile === undefined) {
       store.getFavoriteResult = undefined
       selectedIds.value.clear()
-      resetListPaging()
       clearIndexSearch()
       return
     }
@@ -297,8 +262,6 @@ watch(
   { immediate: true },
 )
 
-const loading = ref<boolean>(false)
-
 async function getFavourite(folderId: number, page: number, sort: FavoriteSort) {
   if (store.userProfile === undefined) {
     return
@@ -306,8 +269,6 @@ async function getFavourite(folderId: number, page: number, sort: FavoriteSort) 
   folderIdSelected.value = folderId
   sortSelected.value = sort
   pageSelected.value = page
-  // 切换文件夹/排序后，长列表缓存失效
-  resetListPaging()
   loading.value = true
   // 一页 40 条 = 服务端两页（每页约 20 条）：两页并发发出，再按页序拼起来
   const firstServerPage = (page - 1) * SERVER_PAGES_PER_PAGE + 1
@@ -336,11 +297,6 @@ async function getFavourite(folderId: number, page: number, sort: FavoriteSort) 
     .filter((comic) => (seenIds.has(comic.id) ? false : (seenIds.add(comic.id), true)))
   // count 仍是服务端的每页条数（索引规模估算要用它），只有 list 是合并后的
   store.getFavoriteResult = { ...firstPage, list }
-
-  // 列表模式下换了收藏夹/排序：接着把新收藏夹的第一批取回来
-  if (listMode.value) {
-    await loadNextBatch()
-  }
 }
 
 /// 换页/换筛选：取完数据后把列表滚回顶部
@@ -352,6 +308,7 @@ async function changePage(page: number) {
 
 /// 换收藏夹/排序：索引缓存、关键词和标签一起作废，再读一次新收藏夹的
 async function changeFilter(folderId: number, sort: FavoriteSort) {
+  endPicking()
   await getFavourite(folderId, 1, sort)
   clearIndexSearch()
   await loadFavoritesIndex()
@@ -429,6 +386,7 @@ async function loadFavoriteTags() {
 
 /// 索引缓存、关键词和标签一起作废
 function clearIndexSearch() {
+  pendingTags = false
   keyword.value = ''
   favoritesIndex.value = null
   appliedTags.value = []
@@ -469,37 +427,25 @@ function toggleTag(tag: string) {
     next.add(tag)
   }
   tagSelection.value = next
+  void applyTagFilter()
 }
 
-/// 触发筛选：提交勾选、自动收起抽屉，再按需核对标签
+// 本地索引即时过滤，后台串行补齐最后一次选择的标签。
 async function applyTagFilter() {
-  if (tagSelection.value.size > 0 && favoritesIndex.value === null) {
-    message.warning(t('favorite.tags.needIndex'))
-    return
-  }
-
   appliedTags.value = [...tagSelection.value]
-  tagsExpanded.value = false
+  pendingTags = appliedTags.value.length > 0
+  tagCheckCancelled.value = true
   await nextTick()
   scrollListToTop(listRef.value)
-
-  if (appliedTags.value.length === 0) {
-    return
-  }
-  // 已经取过的标签立刻能筛出结果，剩下没取过的才要核对
-  await loadFavoriteTags()
-  await startTagCheck()
+  if (!tagChecking.value && pendingTags) await startTagCheck()
 }
-
-/// 清空筛选：勾选和已生效的都清掉
-async function clearTagFilter() {
+function clearTagFilter() {
   tagSelection.value = new Set()
-  appliedTags.value = []
-  tagsExpanded.value = false
-  await nextTick()
-  scrollListToTop(listRef.value)
+  void applyTagFilter()
 }
-
+watch(tagChecking, (busy) => {
+  if (!busy && pendingTags) void startTagCheck()
+})
 function setOfficialTagSet(tag: string, ids: Set<number>, complete: boolean) {
   const next = new Map(officialTagSets.value)
   next.set(tag, { ids, complete })
@@ -511,6 +457,7 @@ function setOfficialTagSet(tag: string, ids: Set<number>, complete: boolean) {
 /// - 只有翻到结尾（某页不满）才算完整；到页数上限、或一条结果都没有，都不用排除（宁可不加速也不错杀）
 async function resolveOfficialTagSets(tags: string[]) {
   for (const tag of tags) {
+    if (tagCheckCancelled.value) return
     if (officialTagSets.value.has(tag)) {
       continue
     }
@@ -538,13 +485,17 @@ async function resolveOfficialTagSets(tags: string[]) {
       content.forEach((comic) => ids.add(comic.id))
       complete = content.length < OFFICIAL_PAGE_SIZE
     }
+    if (tagCheckCancelled.value) {
+      officialTagSets.value.delete(tag)
+      return
+    }
     setOfficialTagSet(tag, ids, complete)
   }
 }
 
-
 /// 开始筛选核对：先走官方标签通道收窄，再看还剩多少本要逐本取详情
 async function startTagCheck() {
+  pendingTags = false
   if (tagChecking.value) {
     return
   }
@@ -570,6 +521,7 @@ async function continueTagCheck() {
 }
 
 async function scheduleTagCheck() {
+  if (tagCheckCancelled.value) return
   if (tagCheckQueue.value.length === 0) {
     return
   }
@@ -585,9 +537,7 @@ async function runTagCheck() {
   try {
     let budget = TAG_CHECK_BUDGET
     while (!tagCheckCancelled.value && budget > 0) {
-      const ids = tagCheckQueue.value
-        .slice(0, Math.min(TAG_CHECK_CHUNK, budget))
-        .map((comic) => comic.id)
+      const ids = tagCheckQueue.value.slice(0, Math.min(TAG_CHECK_CHUNK, budget)).map((comic) => comic.id)
       if (ids.length === 0) {
         break
       }
@@ -685,183 +635,8 @@ function clearSelection() {
   selectedIds.value.clear()
 }
 
-function resetListPaging() {
-  allComics.value = []
-  listPage.value = 0
-  listTotal.value = 0
-  listPageCount.value = 0
-  listFinished.value = false
-}
-
-/// 「加载更多」只在还有下一页、且已经滚到底部时出现
-const canLoadMore = computed(() => !listFinished.value && listBottomReached.value)
-
-const sentinelRef = ref<HTMLElement>()
-/// 真正在滚动的元素（列表的滚动容器是外层页签，不在本组件里）
-let scrollContainer: HTMLElement | undefined
-
-/// 从哨兵往上找第一个能滚的祖先
-function findScrollContainer(): HTMLElement | undefined {
-  let node = sentinelRef.value?.parentElement ?? undefined
-  while (node !== undefined) {
-    const overflowY = getComputedStyle(node).overflowY
-    if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight) {
-      return node
-    }
-    node = node.parentElement ?? undefined
-  }
-  return undefined
-}
-
-/// 距离底部 80px 以内就算到底了
-function checkListBottom() {
-  if (scrollContainer === undefined) {
-    scrollContainer = findScrollContainer()
-    scrollContainer?.addEventListener('scroll', checkListBottom)
-  }
-
-  if (scrollContainer !== undefined) {
-    const distanceToBottom =
-      scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight
-    listBottomReached.value = distanceToBottom <= 80
-    return
-  }
-
-  const sentinel = sentinelRef.value
-  listBottomReached.value = sentinel !== undefined && sentinel.getBoundingClientRect().top <= window.innerHeight + 40
-}
-
-function stopWatchingListScroll() {
-  scrollContainer?.removeEventListener('scroll', checkListBottom)
-  scrollContainer = undefined
-  document.removeEventListener('scroll', checkListBottom, true)
-}
-
-watch(listMode, async (entering) => {
-  stopWatchingListScroll()
-  if (!entering) {
-    listBottomReached.value = false
-    return
-  }
-  await nextTick()
-  document.addEventListener('scroll', checkListBottom, true)
-  checkListBottom()
-})
-
-onBeforeUnmount(stopWatchingListScroll)
-
-/// 取第 page 页，并记下总条数与总页数（越界页会返回最后一页，所以只请求有效页）
-async function fetchFavoritePage(page: number): Promise<ComicInFavorite[] | undefined> {
-  const result = await commands.getFavoriteFolder(folderIdSelected.value, page, sortSelected.value)
-  if (result.status === 'error') {
-    showError(result.error)
-    return undefined
-  }
-
-  const total = Number(result.data.total)
-  listTotal.value = total
-  const count = result.data.count
-  if (listPageCount.value === 0 && count > 0 && total > 0) {
-    listPageCount.value = Math.ceil(total / count)
-  }
-  return result.data.list
-}
-
-/// 往后取一批：先取第 1 页拿到总页数，其余页并行发出、按页号顺序接上
-async function loadNextBatch(): Promise<boolean> {
-  if (listFinished.value || loadingMore.value) {
-    return false
-  }
-
-  loadingMore.value = true
-  try {
-    // 还不知道总页数：先取第 1 页
-    if (listPageCount.value === 0) {
-      const first = await fetchFavoritePage(listPage.value + 1)
-      if (first === undefined) {
-        return false
-      }
-      listPage.value += 1
-      allComics.value.push(...first)
-      if (first.length === 0 || (listTotal.value > 0 && allComics.value.length >= listTotal.value)) {
-        listFinished.value = true
-        return allComics.value.length > 0
-      }
-    }
-
-    const firstPage = listPage.value + 1
-    const batchEnd = (Math.floor(listPage.value / SERVER_PAGES_PER_PAGE) + 1) * SERVER_PAGES_PER_PAGE
-    const lastPage = Math.min(batchEnd, listPageCount.value)
-    const pageIndexes = Array.from({ length: Math.max(0, lastPage - firstPage + 1) }, (_, index) => index)
-    const pages: (ComicInFavorite[] | undefined)[] = new Array(pageIndexes.length)
-    let nextToAppend = 0
-    let appended = 0
-
-    /// 按页号顺序接上已经回来的页，保证列表顺序和分页一致
-    function appendReadyPages() {
-      while (!listFinished.value && nextToAppend < pages.length && pages[nextToAppend] !== undefined) {
-        const list = pages[nextToAppend] ?? []
-        allComics.value.push(...list)
-        appended += list.length
-        nextToAppend += 1
-        if (listTotal.value > 0 && allComics.value.length >= listTotal.value) {
-          listFinished.value = true
-        }
-      }
-    }
-
-    await Promise.all(
-      pageIndexes.map(async (index) => {
-        pages[index] = (await fetchFavoritePage(firstPage + index)) ?? []
-        appendReadyPages()
-      }),
-    )
-
-    listPage.value = lastPage
-    if (listPage.value >= listPageCount.value) {
-      listFinished.value = true
-    }
-    return appended > 0
-  } finally {
-    loadingMore.value = false
-    // 追加之后哨兵位置变了，重新判断一次是否还停在底部
-    void nextTick().then(checkListBottom)
-  }
-}
-
-
-
-
-async function toggleListMode() {
-  if (listMode.value) {
-    listMode.value = false
-    return
-  }
-
-  listMode.value = true
-  // 只在第一次进入时拉第一批，之后保留已经加载的部分
-  if (allComics.value.length === 0) {
-    loadingAll.value = true
-    const loaded = await loadNextBatch()
-    loadingAll.value = false
-    if (loaded && allComics.value.length === 0) {
-      message.warning(t('favorite.emptyFolder'))
-    }
-  }
-}
-
-async function selectAll() {
-  // 「全选」选的是整个收藏夹，不只是列表里已经加载出来的那部分
-  const result = await commands.getAllFavoriteComics(folderIdSelected.value, sortSelected.value)
-  if (result.status === 'error') {
-    showError(result.error)
-    return
-  }
-  result.data.forEach((comic) => selectedIds.value.add(comic.id))
-  message.success(t('favorite.selectedComics', { count: result.data.length }))
-}
-
 const actionOptions: DropdownOption[] = [
+  { key: 'export-pdf', label: t('downloaded.exportPdf') },
   {
     label: t('favorite.download'),
     key: 'download',
@@ -877,6 +652,16 @@ const actionOptions: DropdownOption[] = [
 async function handleAction(key: string) {
   if (key === 'download') {
     await downloadSelected()
+  } else if (key === 'export-pdf' && !busy.value) {
+    const names = metadata()
+    const jobs = [...selectedIds.value].map(id => enqueuePdf({ id, name: names[id]?.name || 'JM' + id }))
+    if (!jobs.length) return
+    message.info(t('exportProgress.pdfQueued'))
+    selectedIds.value.clear()
+    const results = await Promise.all(jobs)
+    const failed = results.filter(result => result.status === 'error').length
+    if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
+    else message.success(t('mobile.pdfExported', { count: jobs.length }))
   } else if (key === 'export-cbz') {
     await exportCbz()
   }
@@ -889,8 +674,6 @@ async function downloadSelected() {
   }
 
   const comicIds = [...selectedIds.value]
-  // 让右侧面板切到「未完成」，方便看下载进度
-  store.showProgressesTab('uncompleted')
   busy.value = true
 
   let created = 0
@@ -927,8 +710,6 @@ async function exportCbz() {
   }
 
   const comicIds = [...selectedIds.value]
-  // 让右侧面板切到「导出」，方便看进度
-  store.showProgressesTab('uncompleted')
   busy.value = true
   const result = await commands.exportCbzWithoutDownload(comicIds)
   busy.value = false
@@ -941,208 +722,391 @@ async function exportCbz() {
 
   message.success(t('favorite.exportedMsg', { count: comicIds.length }), { duration: 8000 })
 }
+const {
+  groups,
+  findFavoriteGroup,
+  createFavoriteGroup,
+  addComicsToGroup,
+  removeComicsFromGroup,
+  renameFavoriteGroup,
+  deleteFavoriteGroup,
+} = useFavoriteGroups()
+const localFolder = ref<string>()
+const localGroup = computed(() => (localFolder.value ? findFavoriteGroup(localFolder.value) : undefined))
+const temporary = ref<ComicInFavorite[]>([])
+const localQuery = ref('')
+const localItems = computed(() => {
+  const group = localGroup.value
+  const items = group
+    ? group.comicIds.map((id) => ({
+        id,
+        name: group.meta[id]?.name || 'JM' + id,
+        author: group.meta[id]?.author || '',
+      }))
+    : temporary.value
+  const term = localQuery.value.trim().toLowerCase()
+  return term
+    ? items.filter((item) =>
+        [item.name, item.author, String(item.id)].some((part) => part.toLowerCase().includes(term)),
+      )
+    : items
+})
+const picking = ref(false)
+const groupMenu = computed(() => [
+  { key: 'temp', label: t('favoriteButton.tempFolder') },
+  ...groups.value.map((g) => ({ key: g.id, label: g.name + ' · ' + g.comicIds.length })),
+  { key: 'new', label: '＋ ' + t('favorite.groups.create') },
+])
+const addMenu = computed(() => groupMenu.value.filter((item) => item.key !== 'temp' && item.key !== localFolder.value))
+const savedMeta = new Map<number, FavoriteGroupMeta>()
+function metadata() {
+  const known = new Map(savedMeta)
+  for (const item of [...displayedComics.value, ...localItems.value]) {
+    known.set(item.id, { name: item.name, author: item.author })
+  }
+  return Object.fromEntries([...known].filter(([id]) => selectedIds.value.has(id)))
+}
+function editGroup(rename = false, useSelection = false) {
+  const group = localGroup.value
+  const name = ref(rename ? (group?.name ?? '') : '')
+  dialog.create({
+    title: t(rename ? 'favorite.groups.rename' : 'favorite.groups.create'),
+    content: () =>
+      h(NInput, {
+        value: name.value,
+        placeholder: t('favorite.groups.namePlaceholder'),
+        maxlength: 60,
+        'onUpdate:value': (v: string) => {
+          name.value = v
+        },
+      }),
+    positiveText: t('common.confirm'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: () => {
+      if (!name.value.trim()) {
+        message.warning(t('favorite.groups.nameEmpty'))
+        return false
+      }
+      if (rename && group) return renameFavoriteGroup(group.id, name.value)
+      const created = createFavoriteGroup(
+        name.value,
+        useSelection ? [...selectedIds.value] : [],
+        useSelection ? metadata() : {},
+      )
+      message.success(t('favorite.groups.createSuccess', { name: created.name, count: created.comicIds.length }))
+      if (useSelection) endPicking()
+      else switchLocal(created.id)
+    },
+  })
+}
+function addToGroup(id: string) {
+  if (id === 'new') return editGroup(false, true)
+  const group = findFavoriteGroup(id)
+  if (!group) return
+  const { added, skipped } = addComicsToGroup(id, [...selectedIds.value], metadata())
+  message.success(t('favorite.groups.addPartial', { name: group.name, added, skipped }))
+  endPicking()
+}
+function deleteGroup() {
+  const group = localGroup.value
+  if (!group) return
+  dialog.warning({
+    title: t('favorite.groups.delete'),
+    content: t('favorite.groups.deleteConfirm', { name: group.name }),
+    positiveText: t('common.confirm'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: () => {
+      deleteFavoriteGroup(group.id)
+      switchLocal(undefined)
+    },
+  })
+}
+async function refreshTemporary() {
+  try {
+    temporary.value = await commands.getTempFavorites()
+  } catch (error) {
+    message.error(String(error))
+  }
+}
+function endPicking() {
+  picking.value = false
+  clearSelection()
+  savedMeta.clear()
+}
+function switchLocal(key?: string) {
+  if (key === 'new') return editGroup()
+  endPicking()
+  localQuery.value = ''
+  localFolder.value = key
+  if (key === 'temp') void refreshTemporary()
+}
+watch([() => store.currentTabName, () => store.tempFavoritesRevision], ([tab]) => {
+  if (tab === 'favorite' && localFolder.value === 'temp') void refreshTemporary()
+})
+watch(
+  () => store.userProfile,
+  () => switchLocal(undefined),
+)
+function selectVisible() {
+  picking.value = true
+  const items = localFolder.value ? localItems.value : displayedComics.value
+  for (const item of items) {
+    selectedIds.value.add(item.id)
+    savedMeta.set(item.id, { name: item.name, author: item.author })
+  }
+}
+function choose(comic: Pick<ComicInFavorite, 'id' | 'author' | 'name'>, multi: boolean) {
+  if (!multi) endPicking()
+  picking.value = true
+  toggleSelect(comic.id)
+  if (!selectedIds.value.size) return endPicking()
+  savedMeta.set(comic.id, { name: comic.name, author: comic.author })
+}
+function removeFromGroup() {
+  if (!localGroup.value) return
+  removeComicsFromGroup(localGroup.value.id, [...selectedIds.value])
+  endPicking()
+}
 </script>
 
 <template>
-  <div class="h-full flex flex-col gap-2">
-    <div
-      v-if="store.getFavoriteResult !== undefined"
-      class="flex items-center gap-2 box-border px-2 pt-2">
-      <n-select
-        v-model:value="folderIdSelected"
-        class="w-28 shrink-0"
-        :options="folderOptions"
-        :show-checkmark="false"
-        size="small"
-        @update-value="changeFilter($event, sortSelected)" />
-      <n-select
-        v-model:value="sortSelected"
-        class="w-24 shrink-0"
-        :options="sortOptions"
-        :show-checkmark="false"
-        size="small"
-        @update-value="changeFilter(folderIdSelected, $event)" />
-      <n-input
-        v-model:value="keyword"
-        class="flex-1 min-w-30"
-        size="small"
-        clearable
-        :loading="indexBuilding"
-        :placeholder="indexBuilding ? t('favorite.index.building') : t('favorite.index.searchPlaceholder')"
-        @focus="onSearchFocus">
-        <template #prefix>
-          <n-icon size="16">
-            <PhMagnifyingGlass />
-          </n-icon>
-        </template>
-      </n-input>
-      <n-button
-        class="shrink-0"
-        size="small"
-        type="primary"
-        secondary
-        :title="t('favorite.syncFavorite')"
-        :loading="syncing"
-        @click="syncFavoriteFolder">
-        <template #icon>
-          <n-icon size="18">
-            <PhArrowClockwise />
-          </n-icon>
-        </template>
-      </n-button>
-      <n-button
-        class="shrink-0"
-        size="small"
-        :loading="loadingAll"
-        @click="toggleListMode">
-        {{ listMode ? t('favorite.backToCards') : t('favorite.listAll') }}
-      </n-button>
-    </div>
-
-    <!-- 常用标签抽屉：默认收起，点「筛选」触发后自动收起 -->
-    <div
-      v-if="store.getFavoriteResult !== undefined"
-      class="flex items-center gap-2 flex-wrap box-border px-2">
-      <div
-        class="flex items-center gap-1 text-xs text-gray-500 cursor-pointer select-none"
-        @click="toggleTagsDrawer">
-        <n-icon size="14">
-          <PhTag />
-        </n-icon>
-        <span>{{ t('favorite.tags.header', { count: filteredFavoriteTags.length }) }}</span>
-        <span v-if="appliedTags.length > 0" class="text-orange">
-          {{ t('favorite.tags.applied', { count: appliedTags.length }) }}
-        </span>
-        <span class="text-gray-4">{{ tagsExpanded ? t('common.collapse') : t('common.expand') }}</span>
-      </div>
-
-      <span v-if="tagChecking" class="flex items-center gap-1 text-xs text-gray-500">
-        <loading-spinner :size="10" />
-        {{ tagProgressText }}
-        <n-button size="tiny" @click="cancelTagCheck">{{ t('favorite.tags.cancelFetch') }}</n-button>
-      </span>
-      <template v-else-if="appliedTags.length > 0">
-        <span class="text-xs text-gray-500">{{ tagProgressText }}</span>
-        <n-button v-if="tagCheckQueue.length > 0" size="tiny" @click="continueTagCheck">
-          {{ t('favorite.tags.checkMore') }}
+  <div class="h-full flex flex-col gap-2" @keydown.esc="endPicking" @click.self="endPicking">
+    <div class="fav-tools">
+      <template v-if="picking">
+        <b>{{ t('favorite.selected', { count: selectedCount }) }}</b>
+        <n-button size="small" @click="selectVisible">
+          {{
+            t('mobile.selectPage', {
+              count: localFolder ? localItems.length : displayedComics.length,
+            })
+          }}
         </n-button>
+        <n-dropdown trigger="click" :options="addMenu" @select="addToGroup">
+          <n-button size="small" :disabled="!selectedCount">{{ t('favorite.groups.addTo') }}</n-button>
+        </n-dropdown>
+        <n-button v-if="localGroup" size="small" :disabled="!selectedCount" @click="removeFromGroup">
+          {{ t('favorite.groups.removeSelected') }}
+        </n-button>
+        <n-dropdown trigger="click" :options="actionOptions" @select="handleAction">
+          <n-button size="small" type="primary" :disabled="!selectedCount" :loading="busy">
+            {{ t('favorite.downloadExport', { count: selectedCount }) }}
+          </n-button>
+        </n-dropdown>
+        <n-button class="ml-auto" size="small" quaternary @click="endPicking">{{ t('common.cancel') }}</n-button>
       </template>
-      <span v-if="!tagChecking && tagCheckFailed > 0" class="text-xs text-orange">
-        {{ t('favorite.tags.fetchFailed', { count: tagCheckFailed }) }}
-      </span>
-    </div>
-
-    <!-- 抽屉内容：标签按出现次数倒序，显示计数，可单选可多选 -->
-    <div
-      v-if="store.getFavoriteResult !== undefined && tagsExpanded"
-      class="flex flex-col gap-1 box-border px-2">
-      <div v-if="favoritesIndex === null" class="flex items-center gap-2 text-xs text-gray-500">
-        <span>{{ t('favorite.tags.noIndex') }}</span>
-        <n-button size="tiny" @click="onSearchFocus">{{ t('favorite.tags.buildIndex') }}</n-button>
-      </div>
       <template v-else>
-        <div v-if="filteredFavoriteTags.length === 0" class="text-xs text-gray-500">
-          {{ t('favorite.tags.empty') }}
-        </div>
-        <div v-else class="flex flex-wrap items-center gap-1">
-          <n-button
-            v-for="tag in visibleFavoriteTags"
-            :key="tag.name"
-            size="tiny"
-            secondary
-            :type="tagSelection.has(tag.name) ? 'primary' : 'default'"
-            @click="toggleTag(tag.name)">
-            {{ tag.name }}
-            <span class="ml-1 text-[10px] opacity-60">{{ tag.count }}</span>
-          </n-button>
-          <span
-            v-if="hasMoreFavoriteTags"
-            class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
-            @click="loadMoreFavoriteTags">
-            {{ tagExpandLabel(t, remainingFavoriteTags) }}
-          </span>
-          <span
-            v-if="canCollapseFavoriteTags"
-            class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
-            @click="collapseFavoriteTags">
-            {{ t('common.collapse') }}
-          </span>
-        </div>
-
-        <div class="flex items-center gap-2 flex-wrap">
-          <n-button size="tiny" type="primary" :disabled="tagSelection.size === 0" @click="applyTagFilter">
-            {{ t('favorite.tags.search') }}
-          </n-button>
-          <n-button
-            size="tiny"
-            :disabled="tagSelection.size === 0 && appliedTags.length === 0"
-            @click="clearTagFilter">
-            {{ t('favorite.tags.clear') }}
-          </n-button>
-          <n-button
-            v-if="tagCheckQueue.length > 0 && appliedTags.length === 0"
-            size="tiny"
-            :loading="tagChecking"
-            @click="continueTagCheck">
-            {{ t('favorite.tags.fetchButton', { count: tagCheckQueue.length }) }}
-          </n-button>
-          <span class="text-xs text-gray-400">
-            {{ t('favorite.tags.cachedCount', { cached: tagCached, total: tagTotal }) }}
-          </span>
-        </div>
+        <template v-if="!localFolder && store.getFavoriteResult">
+          <n-select
+            v-model:value="folderIdSelected"
+            class="w-28 shrink-0"
+            :options="folderOptions"
+            :show-checkmark="false"
+            size="small"
+            @update-value="changeFilter($event, sortSelected)" />
+          <n-select
+            v-model:value="sortSelected"
+            class="w-24 shrink-0"
+            :options="sortOptions"
+            :show-checkmark="false"
+            size="small"
+            @update-value="changeFilter(folderIdSelected, $event)" />
+        </template>
+        <n-button v-if="localFolder" size="small" quaternary @click="switchLocal()">
+          ← {{ t('favorite.groups.back') }}
+        </n-button>
+        <n-dropdown trigger="click" :options="groupMenu" @select="switchLocal">
+          <button class="group-menu">
+            {{
+              localGroup?.name ??
+              (localFolder ? t('favoriteButton.tempFolder') : t('favorite.groups.toggle', { count: groups.length }))
+            }}
+            ▾
+          </button>
+        </n-dropdown>
+        <n-dropdown
+          v-if="localGroup"
+          trigger="click"
+          :options="[
+            { key: 'edit', label: t('favorite.groups.rename') },
+            { key: 'delete', label: t('favorite.groups.delete') },
+          ]"
+          @select="(key: string) => (key === 'edit' ? editGroup(true) : deleteGroup())">
+          <n-button size="small" quaternary>•••</n-button>
+        </n-dropdown>
+        <n-input
+          v-if="localFolder"
+          v-model:value="localQuery"
+          clearable
+          size="small"
+          class="flex-1"
+          :placeholder="t('search.keywordLabel')" />
       </template>
     </div>
-
-    <!-- 选择与批量操作只在列表模式下出现 -->
-    <div
-      v-if="store.getFavoriteResult !== undefined && listMode"
-      class="flex items-center gap-2 box-border px-2">
-      <span class="text-sm text-gray-500 whitespace-nowrap">
-        {{ t('favorite.selected', { count: selectedCount }) }}
-      </span>
-      <n-button size="small" :loading="loadingAll" @click="selectAll">{{ t('favorite.selectAll') }}</n-button>
-      <n-button size="small" :disabled="selectedCount === 0" @click="clearSelection">
-        {{ t('favorite.clearSelection') }}
-      </n-button>
-      <download-all-favorite-button />
-      <n-dropdown
-        class="ml-auto"
-        trigger="click"
-        :options="actionOptions"
-        :show-arrow="true"
-        @select="handleAction">
-        <n-button type="primary" size="small" :loading="busy" :disabled="selectedCount === 0">
-          {{ t('favorite.downloadExport', { count: selectedCount }) }}
-          <n-icon class="ml-1" size="14">
-            <PhCaretDown />
-          </n-icon>
-        </n-button>
-      </n-dropdown>
+    <div v-if="localFolder" class="overflow-auto px-2 comic-grid" @click.self="endPicking">
+      <div v-if="!localItems.length" class="py-10 text-center text-gray-5 col-span-full">
+        {{ t(localGroup ? 'favorite.groups.empty' : 'favorite.emptyFolder') }}
+      </div>
+      <ComicCard
+        hide-bookmark
+        v-for="item in localItems"
+        :key="item.id"
+        :comic-id="item.id"
+        :comic-title="item.name"
+        :comic-author="item.author"
+        :comic-downloaded="false"
+        comic-download-dir=""
+        selectable
+        :selected="selectedIds.has(item.id)"
+        :picking="picking"
+        @select="choose(item, $event)"
+        @page="selectVisible"
+        @favorite-changed="refreshTemporary" />
     </div>
+    <div v-else-if="!store.userProfile" class="text-center py-10 text-gray-5">{{ t('favoriteButton.needLogin') }}</div>
+    <template v-else>
+      <div
+        v-show="!picking"
+        v-if="store.getFavoriteResult !== undefined"
+        class="flex items-center gap-2 box-border px-2 pt-2">
+        <n-input
+          v-model:value="keyword"
+          class="flex-1 min-w-30"
+          size="small"
+          clearable
+          :loading="indexBuilding"
+          :placeholder="indexBuilding ? t('favorite.index.building') : t('favorite.index.searchPlaceholder')"
+          @focus="onSearchFocus">
+          <template #prefix>
+            <n-icon size="16">
+              <PhMagnifyingGlass />
+            </n-icon>
+          </template>
+        </n-input>
+        <n-button
+          class="shrink-0"
+          size="small"
+          type="primary"
+          secondary
+          :title="t('favorite.syncFavorite')"
+          :loading="syncing"
+          @click="syncFavoriteFolder">
+          <template #icon>
+            <n-icon size="18">
+              <PhArrowClockwise />
+            </n-icon>
+          </template>
+        </n-button>
+        <div class="flex items-center gap-1 text-xs text-gray-500 cursor-pointer select-none" @click="toggleTagsDrawer">
+          <n-icon size="14">
+            <PhTag />
+          </n-icon>
+          <span>{{ t('favorite.tags.header', { count: filteredFavoriteTags.length }) }}</span>
+          <span v-if="appliedTags.length > 0" class="text-orange">
+            {{ t('favorite.tags.applied', { count: appliedTags.length }) }}
+          </span>
+          <span class="text-gray-4">{{ tagsExpanded ? t('common.collapse') : t('common.expand') }}</span>
+        </div>
+      </div>
+      <div v-if="tagChecking || appliedTags.length" class="flex flex-wrap items-center gap-1 px-2">
+        <n-button v-for="tag in appliedTags" :key="tag" size="tiny" secondary type="primary" @click="toggleTag(tag)">
+          {{ tag }} ×
+        </n-button>
+        <span v-if="tagChecking" class="flex items-center gap-1 text-xs text-gray-500">
+          <loading-spinner :size="10" />
+          {{ tagProgressText }}
+          <n-button size="tiny" @click="cancelTagCheck">{{ t('favorite.tags.cancelFetch') }}</n-button>
+        </span>
+        <template v-else-if="appliedTags.length > 0">
+          <span class="text-xs text-gray-500">{{ tagProgressText }}</span>
+          <n-button v-if="tagCheckQueue.length > 0" size="tiny" @click="continueTagCheck">
+            {{ t('favorite.tags.checkMore') }}
+          </n-button>
+        </template>
+        <span v-if="!tagChecking && tagCheckFailed > 0" class="text-xs text-orange">
+          {{ t('favorite.tags.fetchFailed', { count: tagCheckFailed }) }}
+        </span>
+      </div>
 
+      <!-- 抽屉内容：标签按出现次数倒序，显示计数，可单选可多选 -->
+      <div
+        v-if="store.getFavoriteResult !== undefined && tagsExpanded"
+        class="flex flex-col gap-1 box-border px-2 max-h-50 overflow-auto shrink-0">
+        <div v-if="favoritesIndex === null" class="flex items-center gap-2 text-xs text-gray-500">
+          <span>{{ t('favorite.tags.noIndex') }}</span>
+          <n-button size="tiny" @click="onSearchFocus">{{ t('favorite.tags.buildIndex') }}</n-button>
+        </div>
+        <template v-else>
+          <div v-if="filteredFavoriteTags.length === 0" class="text-xs text-gray-500">
+            {{ t('favorite.tags.empty') }}
+          </div>
+          <div v-else class="flex flex-wrap items-center gap-1">
+            <n-button
+              v-for="tag in visibleFavoriteTags"
+              :key="tag.name"
+              size="tiny"
+              secondary
+              :type="tagSelection.has(tag.name) ? 'primary' : 'default'"
+              @click="toggleTag(tag.name)">
+              {{ tag.name }}
+              <span class="ml-1 text-[10px] opacity-60">{{ tag.count }}</span>
+            </n-button>
+            <span
+              v-if="hasMoreFavoriteTags"
+              class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
+              @click="loadMoreFavoriteTags">
+              {{ tagExpandLabel(t, remainingFavoriteTags) }}
+            </span>
+            <span
+              v-if="canCollapseFavoriteTags"
+              class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
+              @click="collapseFavoriteTags">
+              {{ t('common.collapse') }}
+            </span>
+          </div>
 
-    <template v-if="!listMode">
+          <div class="flex items-center gap-2 flex-wrap">
+            <n-button
+              size="tiny"
+              :disabled="tagSelection.size === 0 && appliedTags.length === 0"
+              @click="clearTagFilter">
+              {{ t('favorite.tags.clear') }}
+            </n-button>
+            <n-button
+              v-if="tagCheckQueue.length > 0 && appliedTags.length === 0"
+              size="tiny"
+              :loading="tagChecking"
+              @click="continueTagCheck">
+              {{ t('favorite.tags.fetchButton', { count: tagCheckQueue.length }) }}
+            </n-button>
+            <span class="text-xs text-gray-400">
+              {{ t('favorite.tags.cachedCount', { cached: tagCached, total: tagTotal }) }}
+            </span>
+          </div>
+        </template>
+      </div>
+
       <div v-if="loading" class="flex flex-col items-center gap-3 py-16 text-orange">
         <loading-spinner :size="14" />
         <span class="text-sm text-gray-500">{{ t('favorite.loadingFolder') }}</span>
       </div>
 
-
       <div
         ref="listRef"
         v-if="!loading && store.getFavoriteResult !== undefined"
-        class="overflow-auto box-border px-2"
-        :class="store.comicLayout === 'list' ? 'flex flex-col gap-row-2' : 'grid gap-2 content-start'"
-        :style="store.comicLayout === 'grid' ? gridStyle : undefined">
+        class="overflow-auto box-border px-2 comic-grid"
+        @click.self="endPicking">
         <ComicCard
+          hide-bookmark
           v-for="comicInFavorite in displayedComics"
           :key="comicInFavorite.id"
-          :layout="store.comicLayout"
+          selectable
+          :picking="picking"
+          :selected="selectedIds.has(comicInFavorite.id)"
+          @select="choose(comicInFavorite, $event)"
+          @page="selectVisible"
           :comic-id="comicInFavorite.id"
           :comic-title="comicInFavorite.name"
           :comic-author="comicInFavorite.author"
-          :comic-category="comicInFavorite.category"
-          :comic-category-sub="comicInFavorite.categorySub"
           :comic-downloaded="comicInFavorite.isDownloaded"
           :comic-download-dir="comicInFavorite.comicDownloadDir"
           :is-favorite="true"
@@ -1165,59 +1129,25 @@ async function exportCbz() {
           @update:page="changePage($event)" />
       </div>
     </template>
-
-    <div v-else class="flex flex-col overflow-auto box-border px-2 pb-2">
-      <div class="text-xs text-gray-500 px-1 pb-1">
-        {{ t('favorite.allCount', { count: listModeCount }) }}
-      </div>
-      <div
-        v-for="comic in listModeComics"
-        :key="comic.id"
-        class="flex items-center gap-2 px-1 py-1 rounded cursor-pointer select-none transition-colors hover:bg-gray-1"
-        :class="selectedIds.has(comic.id) ? 'bg-blue-1' : ''"
-        @click="toggleSelect(comic.id)">
-        <n-icon size="20" :color="selectedIds.has(comic.id) ? '#2080f0' : '#c8c8c8'">
-          <PhCheckCircle v-if="selectedIds.has(comic.id)" />
-          <PhCircle v-else />
-        </n-icon>
-        <img
-          class="w-8 h-11 object-cover rounded shrink-0"
-          loading="lazy"
-          :src="localCoverUrl(comic.id, comic.comicDownloadDir)"
-          alt=""
-          referrerpolicy="no-referrer"
-          :draggable="false" />
-        <div class="flex flex-col overflow-hidden">
-          <span class="line-clamp-1">{{ comic.name }}</span>
-          <author-links
-            class="text-xs text-gray-500 line-clamp-1"
-            :author="comic.author"
-            :prefix="false" />
-        </div>
-        <!-- 用图标标记，别占漫画名的宽度 -->
-        <div class="ml-auto flex items-center gap-1 shrink-0">
-          <span
-            v-if="comic.isDownloaded"
-            class="flex items-center justify-center w-5 h-5 rounded bg-green-1 text-green-6"
-            :title="t('favorite.downloaded')">
-            <PhDownloadSimple :size="12" />
-          </span>
-          <span
-            v-if="comic.isExported"
-            class="flex items-center justify-center w-5 h-5 rounded bg-blue-1 text-blue-6"
-            :title="t('favorite.exported')">
-            <PhFileZip :size="12" />
-          </span>
-        </div>
-      </div>
-      <div ref="sentinelRef" class="flex justify-center">
-        <n-button v-if="canLoadMore" class="my-2" size="small" :loading="loadingMore" @click="loadNextBatch">
-          {{ t('favorite.loadMore') }}
-        </n-button>
-        <span v-else-if="listFinished && allComics.length > 0" class="my-2 text-xs text-gray-500">
-          {{ t('favorite.allLoaded') }}
-        </span>
-      </div>
-    </div>
   </div>
 </template>
+<style scoped>
+.fav-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 8px 0;
+}
+.group-menu {
+  cursor: pointer;
+  background: none;
+  border: none;
+  font-size: 16px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+</style>

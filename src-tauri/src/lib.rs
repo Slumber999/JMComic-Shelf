@@ -1,8 +1,8 @@
 #![allow(clippy::used_underscore_binding)]
 
 use events::{
-    DownloadAllFavoritesEvent, DownloadEvent, ExportCbzEvent, ExportPdfEvent, ExportTaskEvent,
-    ExportQuickReaderEvent, LogEvent, UpdateDownloadedComicsEvent,
+    DownloadEvent, ExportCbzEvent, ExportPdfEvent, ExportTaskEvent,
+    LogEvent, UpdateDownloadedComicsEvent,
 };
 use eyre::WrapErr;
 use parking_lot::RwLock;
@@ -17,7 +17,7 @@ use crate::export::ComicExportLock;
 use crate::jm_client::JmClient;
 use crate::reader::ReaderState;
 use crate::reader_window::{
-    get_reader_window_target, open_reader_window, MainWindowInitialSize, ReaderWindowTargetState,
+    get_reader_window_target, open_reader_window, ReaderWindowTargetState,
     READER_WINDOW_LABEL,
 };
 
@@ -42,7 +42,6 @@ mod reader_window;
 mod local_index;
 mod logger;
 mod measure;
-mod quick_reader;
 mod reader;
 mod responses;
 mod session;
@@ -97,7 +96,6 @@ pub fn run() {
             login,
             logout,
             take_session_expired,
-            blocked_comic_ids,
             get_notifications,
             mark_notification_read,
             search,
@@ -128,6 +126,7 @@ pub fn run() {
             remove_from_favorites_index,
             get_favorites_tags,
             get_favorite_tags,
+            update_favorite_tags,
             fetch_comic_tags,
             get_comic_tags,
             get_weekly_info,
@@ -143,7 +142,6 @@ pub fn run() {
             delete_download_task,
             sync_download_tasks,
             download_comic,
-            download_all_favorites,
             update_downloaded_comics,
             update_exported_comics,
             show_path_in_file_manager,
@@ -166,16 +164,12 @@ pub fn run() {
             resume_export_task,
             delete_export_task,
             sync_export_tasks,
-            list_quick_reader_candidates,
-            export_quick_reader,
-            export_quick_reader_single_file,
             export_pdf,
             export_cbz_chapters,
             export_pdf_chapters,
             get_storage_stats,
             get_storage_entries,
             clean_storage_leftovers,
-            clean_storage_quick_readers,
             clean_storage_logs,
             delete_local_comic,
             get_synced_comic,
@@ -213,11 +207,9 @@ pub fn run() {
         ])
         .events(tauri_specta::collect_events![
             DownloadEvent,
-            DownloadAllFavoritesEvent,
             UpdateDownloadedComicsEvent,
             ExportCbzEvent,
             ExportPdfEvent,
-            ExportQuickReaderEvent,
             ExportTaskEvent,
             LogEvent,
         ]);
@@ -387,14 +379,9 @@ pub fn run() {
                     };
                     restore_main_window_size(&window, width, height);
 
-                    // 记下主窗口启动时的尺寸：阅读窗口按它开，不跟随之后的变化
-                    let scale_factor = window.scale_factor().unwrap_or(1.0);
                     if let Ok(size) = window.inner_size() {
-                        let initial = (
-                            f64::from(size.width) / scale_factor,
-                            f64::from(size.height) / scale_factor,
-                        );
-                        app.manage(MainWindowInitialSize::new(initial));
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        app.manage(reader_window::ReaderInitialHeight(f64::from(size.height) / scale));
                     }
                 }
             }

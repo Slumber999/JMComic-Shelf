@@ -1,9 +1,17 @@
 <script setup lang="ts">
+import { useTagLibrary } from '../search/useFavoriteTags.ts'
 import { useStore } from '../store.ts'
 import { useI18n } from '../i18n.ts'
 
 const { t } = useI18n()
 const store = useStore()
+const tagLibrary = useTagLibrary()
+function openMenu(tag: string, e: MouseEvent) {
+  if (props.target !== 'comic') return
+  e.preventDefault()
+  e.stopPropagation()
+  tagLibrary.panel = { kind: 'quick', tag, x: e.clientX, y: e.clientY }
+}
 
 const props = withDefaults(
   defineProps<{
@@ -32,6 +40,7 @@ function searchTag(tag: string, event: MouseEvent) {
       <span
         class="cursor-pointer transition-colors duration-200 hover:text-blue-5"
         :title="t('tag.searchTitle', { name: tag })"
+        @contextmenu="openMenu(tag, $event)"
         @click="(event) => searchTag(tag, event)">
         {{ tag }}
       </span>

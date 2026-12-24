@@ -176,7 +176,7 @@ impl Comic {
         };
 
         let Some(comic_download_dir) = self.comic_download_dir.clone() else {
-            return Err(eyre!("`comic_download_dir`字段为`None`"));
+            return Ok(export_dir.join(utils::filename_filter(&self.name)));
         };
 
         let relative_dir = comic_download_dir

@@ -1,32 +1,50 @@
 import { defineStore } from 'pinia'
+import { CurrentTabName, ExportProgressData, NovelReaderTarget, ProgressData, ProgressesPaneTabName } from './types.ts'
+import { showError } from './errors.ts'
+import { clearPendingNovelTarget, setPendingNovelTarget } from './reader/novelTarget.ts'
 import {
-  ComicLayout,
-  CurrentTabName,
-  ExportProgressData,
-  GridSize,
-  NovelReaderTarget,
-  ProgressData,
-  ProgressesPaneTabName,
-} from './types.ts'
-import { setPendingNovelTarget } from './reader/novelTarget.ts'
-import { GRID_ITEM_WIDTHS, resizeMainWindowForGridSize } from './comicGrid.ts'
-import { CategoryResp, Comic, commands, Config, GetFavoriteResult, GetUserProfileRespData, GetWeeklyResult, LocalLibrarySource, NovelMeta, SearchResult } from './bindings.ts'
+  CategoryResp,
+  Comic,
+  commands,
+  Config,
+  GetFavoriteResult,
+  GetUserProfileRespData,
+  GetWeeklyResult,
+  LocalLibrarySource,
+  NovelMeta,
+  SearchResult,
+} from './bindings.ts'
 
-/// 本地库存读哪个目录：这是"看哪个目录"的视图偏好，存 localStorage，
-/// 不写进 config.json（切一下目录不该触发保存配置，也不该弹"保存配置成功"）
-/// 漫画列表布局与封面悬停预览也是视图偏好，同样不写进 config.json
-const COMIC_LAYOUT_KEY = 'view:comicLayout'
-const GRID_SIZE_KEY = 'view:gridSize'
-const COVER_PREVIEW_KEY = 'view:coverPreview'
-/// 封面悬停预览的放大倍数范围（2 倍 ~ 3 倍）
-export const COVER_PREVIEW_SCALE_MIN = 2
-export const COVER_PREVIEW_SCALE_MAX = 3
-const COVER_PREVIEW_SCALE_KEY = 'view:coverPreviewScale'
-import { computed, nextTick, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 
 export const useStore = defineStore('store', () => {
   const config = ref<Config>()
   const userProfile = ref<GetUserProfileRespData>()
+  // 当前会话的收藏变更优先于列表加载时的旧快照。
+  const favoriteChanges = reactive(new Map<number, boolean>())
+  const indexedFavorites = ref(new Set<number>())
+  watch(
+    () => userProfile.value?.uid,
+    async (uid, _, onCleanup) => {
+      favoriteChanges.clear()
+      indexedFavorites.value.clear()
+      if (!uid) return
+      let stale = false
+      onCleanup(() => {
+        stale = true
+      })
+      try {
+        const index = await commands.getFavoritesIndex(0)
+        if (!stale && index) indexedFavorites.value = new Set(index.comics.map((item) => item.id))
+      } catch (error) {
+        console.error(error)
+      }
+    },
+    { flush: 'sync' },
+  )
+  function isBookmarked(id: number, value?: boolean) {
+    return favoriteChanges.get(id) ?? value ?? indexedFavorites.value.has(id)
+  }
   const pickedComic = ref<Comic>()
   /// 「详情」页签显示哪本小说：和 pickedComic 共用同一个页签，同一时间只有一个有值
   const pickedNovel = ref<NovelMeta>()
@@ -38,20 +56,25 @@ export const useStore = defineStore('store', () => {
   const progresses = ref<Map<number, ProgressData>>(new Map())
   /// 导出进度：和下载进度并排放在「未完成 / 已完成」两个页签里
   const exportProgresses = ref<Map<string, ExportProgressData>>(new Map())
+  const taskCounts = computed(() => {
+    let completed = 0
+    let failed = 0
+    for (const { state } of progresses.value.values()) {
+      if (state === 'Completed') completed++
+      if (state === 'Failed') failed++
+    }
+    for (const { state } of exportProgresses.value.values()) {
+      if (state === 'End') completed++
+      if (state === 'Error') failed++
+    }
+    return { completed, failed, unfinished: progresses.value.size + exportProgresses.value.size - completed }
+  })
   const getFavoriteResult = ref<GetFavoriteResult>()
   const searchResult = ref<SearchResult>()
   const progressesPaneTabName = ref<ProgressesPaneTabName>('uncompleted')
-  // 底部下载/导出抽屉是否展开（程序主动切到某个进度页时会自动展开）
-  const progressDrawerExpanded = ref<boolean>(false)
-
-  /// 切到指定进度页，并展开抽屉
-  function showProgressesTab(tab: ProgressesPaneTabName) {
-    progressesPaneTabName.value = tab
-    progressDrawerExpanded.value = true
-  }
-  /// 「全站评论」看到第几页：记住它，跳去看漫画再回来能接着往下看
-  const commentsPage = ref<number>(1)
   const getWeeklyResult = ref<GetWeeklyResult>()
+  const localFilesRevision = ref(0)
+  const tempFavoritesRevision = ref(0)
   const downloadedComics = ref<Comic[]>([])
   // 阅读器目标：传 comic = 本地优先；只传 comicId = 可以从网络读；chapterIndex 可选（手机端直接定位章节）
   const readerTarget = ref<{ comic?: Comic; comicId?: number; chapterIndex?: number }>()
@@ -61,12 +84,15 @@ export const useStore = defineStore('store', () => {
   const categoryResp = ref<CategoryResp>()
   // 本地库存读「下载目录」还是「导出目录」
   const localLibrarySource = ref<LocalLibrarySource>('DownloadDir')
-  const comicLayout = ref<ComicLayout>('list')
-  const gridSize = ref<GridSize>('small')
-  /// 网格列宽和主窗口尺寸都跟着它
-  const gridItemWidth = computed(() => GRID_ITEM_WIDTHS[gridSize.value])
-  const coverPreview = ref<boolean>(true)
-  const coverPreviewScale = ref<number>(COVER_PREVIEW_SCALE_MIN)
+
+  const detailRequest = ref<{ id: number; failed: boolean }>()
+  watch(
+    currentTabName,
+    (tab) => {
+      if (tab !== 'chapter') detailRequest.value = undefined
+    },
+    { flush: 'sync' },
+  )
 
   /// 跳到搜索页搜这个关键词（点作者名用）
   function searchByKeyword(keyword: string) {
@@ -81,6 +107,7 @@ export const useStore = defineStore('store', () => {
   }
 
   function pickComic(comic: Comic) {
+    detailRequest.value = undefined
     pickedComic.value = comic
     pickedNovel.value = undefined
     currentTabName.value = 'chapter'
@@ -88,6 +115,7 @@ export const useStore = defineStore('store', () => {
 
   /// 在「详情」页签看这本小说：只带列表里那本，详情由页签自己去取
   function pickNovel(novel: NovelMeta) {
+    detailRequest.value = undefined
     pickedNovel.value = novel
     pickedComic.value = undefined
     currentTabName.value = 'chapter'
@@ -111,16 +139,12 @@ export const useStore = defineStore('store', () => {
     }
     openingReaderKeys.add(key)
     try {
-      // 独立窗口的目标结构里没有章节字段：指定了起始章节就走内嵌阅读器，手机端才能直接定位
-      if (config.value?.splitReader === true && target.chapterIndex === undefined) {
+      if (desktopReader) {
         const result = await commands.openReaderWindow({
           comic: target.comic ?? null,
           comicId: target.comicId ?? null,
         })
-        // 独立窗口没开成功（比如移动端不支持）就退回内嵌浮层，保证点了一定有反应
-        if (result.status === 'error') {
-          readerTarget.value = target
-        }
+        if (result.status === 'error') showError(result.error)
         return
       }
       readerTarget.value = target
@@ -132,35 +156,22 @@ export const useStore = defineStore('store', () => {
     }
   }
 
-  /// 打开小说阅读器：和漫画一样，开了「阅读器独立窗口」就走独立窗口。
-  /// 后端只会把漫画目标推给阅读窗口，小说的目标写进 localStorage 让阅读窗口自己取；
-  /// 独立窗口没开成功（后端拒绝空目标等）就退回内嵌浮层，保证点章节一定有反应
+  // 由桌面外壳指定，旧配置中的 splitReader 不再决定当前平台的行为。
+  let desktopReader = false
+  function useDesktopReader() {
+    desktopReader = true
+  }
+
   async function openNovelReader(target: NovelReaderTarget) {
-    if (config.value?.splitReader === true) {
-      setPendingNovelTarget(target)
-      const result = await commands.openReaderWindow({ comic: null, comicId: null })
-      if (result.status === 'error') {
-        novelReaderTarget.value = target
-      }
+    if (!desktopReader) {
+      novelReaderTarget.value = target
       return
     }
-    novelReaderTarget.value = target
-  }
-
-  /// 视图偏好读写：localStorage 不可用（隐私模式）时静默跳过，界面照常跑
-  function readPreference(key: string): string | undefined {
-    try {
-      return localStorage.getItem(key) ?? undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  function writePreference(key: string, value: string): void {
-    try {
-      localStorage.setItem(key, value)
-    } catch {
-      // 忽略 localStorage 写入失败：内存里仍然生效
+    setPendingNovelTarget(target)
+    const result = await commands.openReaderWindow({ comic: null, comicId: null })
+    if (result.status === 'error') {
+      clearPendingNovelTarget()
+      showError(result.error)
     }
   }
 
@@ -168,57 +179,12 @@ export const useStore = defineStore('store', () => {
     localLibrarySource.value = source
   }
 
-  function setComicLayout(layout: ComicLayout) {
-    comicLayout.value = layout
-    writePreference(COMIC_LAYOUT_KEY, layout)
-  }
-
-  function setGridSize(size: GridSize) {
-    if (size === gridSize.value) {
-      return
-    }
-    const previous = gridSize.value
-    gridSize.value = size
-    writePreference(GRID_SIZE_KEY, size)
-    // 主窗口大小跟着档位走
-    void resizeMainWindowForGridSize(previous, size)
-  }
-
-  function setCoverPreview(enabled: boolean) {
-    coverPreview.value = enabled
-    writePreference(COVER_PREVIEW_KEY, enabled ? '1' : '0')
-  }
-
-  function setCoverPreviewScale(scale: number) {
-    const clamped = Math.min(COVER_PREVIEW_SCALE_MAX, Math.max(COVER_PREVIEW_SCALE_MIN, scale))
-    coverPreviewScale.value = clamped
-    writePreference(COVER_PREVIEW_SCALE_KEY, String(clamped))
-  }
-
-  function loadViewPreferences() {
-    const layout = readPreference(COMIC_LAYOUT_KEY)
-    if (layout === 'list' || layout === 'grid') {
-      comicLayout.value = layout
-    }
-    const gridSizeSaved = readPreference(GRID_SIZE_KEY)
-    if (gridSizeSaved === 'small' || gridSizeSaved === 'medium' || gridSizeSaved === 'large') {
-      gridSize.value = gridSizeSaved
-    }
-    const preview = readPreference(COVER_PREVIEW_KEY)
-    if (preview === '0' || preview === '1') {
-      coverPreview.value = preview === '1'
-    }
-    const scale = Number.parseFloat(readPreference(COVER_PREVIEW_SCALE_KEY) ?? '')
-    if (Number.isFinite(scale) && scale >= COVER_PREVIEW_SCALE_MIN && scale <= COVER_PREVIEW_SCALE_MAX) {
-      coverPreviewScale.value = scale
-    }
-  }
-
-  loadViewPreferences()
-
   return {
+    detailRequest,
     config,
     userProfile,
+    favoriteChanges,
+    isBookmarked,
     pickedComic,
     pickedNovel,
     pickComic,
@@ -230,15 +196,16 @@ export const useStore = defineStore('store', () => {
     searchNovelsByKeyword,
     progresses,
     exportProgresses,
+    taskCounts,
     getFavoriteResult,
     searchResult,
     progressesPaneTabName,
-    progressDrawerExpanded,
-    showProgressesTab,
-    commentsPage,
     getWeeklyResult,
+    localFilesRevision,
+    tempFavoritesRevision,
     downloadedComics,
     readerTarget,
+    useDesktopReader,
     openReader,
     isOpeningReader,
     novelReaderTarget,
@@ -246,14 +213,5 @@ export const useStore = defineStore('store', () => {
     categoryResp,
     localLibrarySource,
     setLocalLibrarySource,
-    comicLayout,
-    setComicLayout,
-    gridSize,
-    gridItemWidth,
-    setGridSize,
-    coverPreview,
-    setCoverPreview,
-    coverPreviewScale,
-    setCoverPreviewScale,
   }
 })

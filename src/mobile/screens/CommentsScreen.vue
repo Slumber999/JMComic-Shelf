@@ -1,165 +1,44 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PhShieldSlash } from '@phosphor-icons/vue'
-import { useMessage } from 'naive-ui'
-import { commands } from '../../bindings.ts'
 import type { Comment } from '../../bindings.ts'
-import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { useStore } from '../../store.ts'
-import { filterComments, useCommentKeywords } from '../../commentBlock.ts'
+import { useCommentFeed, type CommentFeedSnapshot } from '../../comments/useCommentFeed.ts'
 import CommentBlockSheet from '../components/CommentBlockSheet.vue'
 import PullRefreshBar from '../components/PullRefreshBar.vue'
 import { clearListCache, readListCache, writeListCache } from '../listCache.ts'
-import { retryResult } from '../netRetry.ts'
 import { usePullRefresh } from '../usePullRefresh.ts'
 import { useScreenScroll } from '../useScrollHost.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 
 /// 已加载的评论 + 位置记在模块级缓存里：从详情返回时不用重拉第一页
-interface CommentsCache {
-  raw: Comment[]
-  total: number
-  page: number
-  finished: boolean
+interface CommentsCache extends CommentFeedSnapshot {
   scrollTop: number
 }
 
 const CACHE_KEY = 'comments'
-
-/// 每轮「加载更多」至少补足这么多条可见评论：后端一页约 30 条，屏蔽词多时一页只剩两三条，
-/// 所以和桌面端一样连续翻页，过滤后凑够一批再一起显示（桌面端一批 40 条，手机屏幕小取 15 条）
-const BATCH_VISIBLE = 15
-const MAX_SCAN_PAGES = 5
+const cache = readListCache<CommentsCache>(CACHE_KEY)
 
 const { t } = useI18n()
-const message = useMessage()
 const store = useStore()
 const { host, scrollToTop } = useScreenScroll()
 const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarget] }>()
 
-/// 后端原始列表：关键词过滤只作用在显示层，删词后已加载的评论不用重新请求就回来了
-const rawComments = ref<Comment[]>([])
-const total = ref(0)
-const page = ref(1)
-/// 只看自己发表过的评论
-const myMode = ref(false)
-const loading = ref(false)
-const finished = ref(false)
-const failed = ref(false)
-/// 本轮连续补页仍凑不够时提示「已扫描 N 条，命中 K 条」；只针对这一轮，下一轮重新统计
-const scanNotice = ref<{ scanned: number; blocked: number }>()
-/// 补页还没结束就下拉刷新：这一轮收尾后再从第一页重建，别把旧响应写回刚清空的列表
-const rebuildPending = ref(false)
-
-/// 与评论抽屉共用同一份关键词，嵌套回复的过滤由 filterComments 处理（只隐藏命中的那条）
-const { keywords, blockHighFreq } = useCommentKeywords()
 const blockSettingsShowing = ref(false)
-/// 全站评论里 JM 号为 0 的记录没有目标漫画，不展示
-const filtered = computed(() =>
-  filterComments(
-    rawComments.value.filter((comment) => Number(comment.AID) > 0),
-    keywords.value,
-    blockHighFreq.value,
-  ),
-)
-const visibleComments = computed(() => filtered.value.comments)
-const blockedCount = computed(() => filtered.value.blocked)
-
-async function load(reset = false) {
-  if (loading.value) {
-    // 刷新撞上正在补页：等这一轮收尾后由 refresh 重建
-    if (reset) rebuildPending.value = true
-    return
-  }
-
-  loading.value = true
-  failed.value = false
-  scanNotice.value = undefined
-  // 已经有内容时失败只弹轻提示，不把列表清空
-  const hadData = rawComments.value.length > 0
-  /// 这一轮累积的原始评论：被屏蔽的也留着，「已屏蔽」按扫过的条数统计
-  const merged: Comment[] = reset ? [] : [...rawComments.value]
-  /// 跨页按 CID 去重：官方页码越界时会重复返回最后一页，别把同一条评论拉两遍
-  const seen = new Set(merged.map((comment) => comment.CID))
-  let nextPage = reset ? 1 : page.value + 1
-  let added = 0
-  let scanned = 0
-  let blocked = 0
-  let scannedPages = 0
-
-  try {
-    // 循环补页直到过滤后凑够一批可见评论，或达到页数上限 / 官方列表到底
-    while (added < BATCH_VISIBLE && scannedPages < MAX_SCAN_PAGES && !finished.value) {
-      if (rebuildPending.value) break
-
-      const result = myMode.value
-        ? await retryResult(() => commands.getMyComments(Number(store.userProfile?.uid ?? 0), nextPage))
-        : await retryResult(() => commands.getComments(null, nextPage, null))
-      if (result.status === 'error') {
-        if (scannedPages === 0 && !hadData) {
-          showError(result.error)
-          failed.value = true
-        } else {
-          message.warning(t('mobile.loadMoreFailedApi', { api: t('tab.comments') }))
-        }
-        break
-      }
-
-      scannedPages++
-      const data = result.data
-      const list = data.list ?? []
-      total.value = data.total ?? total.value
-      if (list.length === 0) {
-        finished.value = true
-        break
-      }
-
-      const fresh = list.filter((comment) => !seen.has(comment.CID))
-      if (fresh.length === 0) {
-        finished.value = true
-        break
-      }
-      for (const comment of fresh) seen.add(comment.CID)
-
-      merged.push(...fresh)
-      scanned += fresh.length
-      const pageFiltered = filterComments(fresh, keywords.value, blockHighFreq.value)
-      blocked += pageFiltered.blocked
-      added += pageFiltered.comments.length
-
-      page.value = nextPage
-      nextPage++
-      if (total.value > 0 && merged.length >= total.value) {
-        finished.value = true
-      }
-    }
-
-    if (!finished.value && scannedPages >= MAX_SCAN_PAGES && added < BATCH_VISIBLE) {
-      // 连续 5 页也凑不够：提示关键词可能太严格，本轮到此为止，不无限翻页
-      scanNotice.value = { scanned, blocked }
-      finished.value = true
-    }
-  } catch (error) {
-    console.error(error)
-    if (hadData) {
-      message.warning(t('mobile.loadMoreFailedApi', { api: t('tab.comments') }))
-    } else {
-      failed.value = true
-    }
-  } finally {
-    if (!rebuildPending.value) {
-      rawComments.value = merged
-      // 后端 total 可能偏小：已扫到的原始条数不能比它少
-      total.value = Math.max(total.value, merged.length)
-    }
-    loading.value = false
-    if (rebuildPending.value) {
-      rebuildPending.value = false
-      void refresh()
-    }
-  }
-}
+const {
+  comments: visibleComments,
+  blockedCount,
+  total,
+  myMode,
+  loading,
+  failed,
+  paused,
+  hasMore,
+  loadMore,
+  refresh: resetFeed,
+  snapshot,
+} = useCommentFeed(15, false, cache)
 
 function openComic(comment: Comment) {
   const aid = comment.AID
@@ -170,68 +49,33 @@ function openComic(comment: Comment) {
   emit('navigate', 'detail', { comicId, title: `JM${aid}` })
 }
 
-/// 下拉刷新：丢掉已加载的评论、页码与位置记忆，重新拉第一页
 function toggleMyMode() {
-  if (store.userProfile === undefined) {
-    return
-  }
+  if (!store.userProfile || loading.value) return
   myMode.value = !myMode.value
-  clearListCache(CACHE_KEY)
-  rawComments.value = []
-  total.value = 0
-  page.value = 1
-  finished.value = false
-  failed.value = false
-  scanNotice.value = undefined
-  scrollToTop()
-  void load(true)
+  void refresh()
 }
 
-async function refresh() {
+function refresh() {
   clearListCache(CACHE_KEY)
-  rawComments.value = []
-  total.value = 0
-  page.value = 1
-  finished.value = false
-  failed.value = false
-  scanNotice.value = undefined
   scrollToTop()
-  if (loading.value) {
-    rebuildPending.value = true
-    return
-  }
-  await load(true)
+  return resetFeed()
 }
 
 const { pullDistance, refreshing } = usePullRefresh(refresh)
 
-const cache = readListCache<CommentsCache>(CACHE_KEY)
-
 onMounted(async () => {
-  if (cache === undefined) {
-    void load(true)
+  if (!cache || !cache.page) {
+    void loadMore()
     return
   }
-  // 有缓存：直接恢复条数与滚动位置，不重新请求
-  rawComments.value = cache.raw
-  total.value = cache.total
-  page.value = cache.page
-  finished.value = cache.finished
   await nextTick()
   host?.value?.scrollTo({ top: cache.scrollTop })
 })
 
 onBeforeUnmount(() => {
-  if (myMode.value) {
-    return
+  if (!myMode.value) {
+    writeListCache<CommentsCache>(CACHE_KEY, { ...snapshot(), scrollTop: host?.value?.scrollTop ?? 0 })
   }
-  writeListCache<CommentsCache>(CACHE_KEY, {
-    raw: [...rawComments.value],
-    total: total.value,
-    page: page.value,
-    finished: finished.value,
-    scrollTop: host?.value?.scrollTop ?? 0,
-  })
 })
 </script>
 
@@ -248,7 +92,7 @@ onBeforeUnmount(() => {
         class="mine-button"
         :class="{ active: myMode }"
         type="button"
-        :disabled="store.userProfile === undefined"
+        :disabled="loading || store.userProfile === undefined"
         @click="toggleMyMode">
         {{ t('comments.mine') }}
       </button>
@@ -262,15 +106,11 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <p v-if="loading && rawComments.length === 0" class="hint">{{ t('comments.loading') }}</p>
-    <p v-else-if="failed && rawComments.length === 0" class="hint">
-      {{ t('mobile.loadFailedApi', { api: t('tab.comments') }) }}
-      <button class="retry" type="button" @click="load(true)">{{ t('mobile.retry') }}</button>
-    </p>
-    <p v-else-if="visibleComments.length === 0 && blockedCount > 0" class="hint">
+    <p v-if="loading && visibleComments.length === 0" class="hint">{{ t('comments.loading') }}</p>
+    <p v-else-if="!failed && !paused && visibleComments.length === 0 && blockedCount > 0" class="hint">
       {{ t('comments.blockedEmpty', { count: blockedCount }) }}
     </p>
-    <p v-else-if="visibleComments.length === 0" class="hint">{{ t('comments.empty') }}</p>
+    <p v-else-if="!failed && !paused && visibleComments.length === 0" class="hint">{{ t('comments.empty') }}</p>
 
     <div class="list">
       <button
@@ -291,19 +131,25 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <p v-if="scanNotice !== undefined" class="notice">
-      {{ t('comments.scanLimit', { scanned: scanNotice.scanned, blocked: scanNotice.blocked }) }}
-    </p>
-
+    <p v-if="failed" class="notice">{{ t('mobile.loadMoreFailedApi', { api: t('tab.comments') }) }}</p>
+    <p v-else-if="paused" class="notice">{{ t('comments.scanPaused') }}</p>
     <button
-      v-if="!finished && rawComments.length > 0"
+      v-if="hasMore && (!loading || visibleComments.length)"
       class="load-more"
       type="button"
       :disabled="loading"
-      @click="load(false)">
-      {{ loading ? t('mobile.loading') : t('comments.loadMore') }}
+      @click="loadMore">
+      {{
+        loading
+          ? t('mobile.loading')
+          : failed
+            ? t('common.retry')
+            : paused
+              ? t('comments.continueLoading')
+              : t('comments.loadMore')
+      }}
     </button>
-    <p v-else-if="finished && visibleComments.length > 0" class="no-more">{{ t('comments.noMore') }}</p>
+    <p v-else-if="!hasMore && visibleComments.length > 0" class="no-more">{{ t('comments.noMore') }}</p>
 
     <comment-block-sheet v-model:showing="blockSettingsShowing" />
   </section>
@@ -455,16 +301,6 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.5;
   text-align: center;
-}
-
-.retry {
-  margin-left: 6px;
-  padding: 4px 12px;
-  border: 1px solid #ffd0a6;
-  border-radius: 999px;
-  background: #fff;
-  color: #d96200;
-  font-size: 12px;
 }
 
 .load-more {

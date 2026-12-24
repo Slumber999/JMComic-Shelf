@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NIcon } from 'naive-ui'
 import { PhArrowClockwise, PhCalendarDots, PhX } from '@phosphor-icons/vue'
+import { useStore } from '../store.ts'
+import { getProgress, progressLabel } from '../reader/progress.ts'
 import { commands, WatchHistoryItem } from '../bindings.ts'
 import { showError } from '../errors.ts'
 import { openComicDetail } from '../openComicDetail.ts'
 import { useI18n } from '../i18n.ts'
-import { coverUrl } from '../reader/protocol.ts'
+import { coverThumbUrl } from '../reader/protocol.ts'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
 import {
   formatHistoryTime,
@@ -16,10 +18,13 @@ import {
 } from '../reader/history.ts'
 import { historySource } from '../historySource.ts'
 
-/// 顶部「浏览历史」下拉：一行一本（封面 + 标题 + 作者），打开面板才拉取
-const props = defineProps<{ active: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
+const store = useStore()
+function resumeLabel(id: number) {
+  const progress = getProgress(id)
+  return progress ? progressLabel(progress) : ''
+}
 
 const items = ref<WatchHistoryItem[]>([])
 const localItems = ref<LocalHistoryEntry[]>([])
@@ -67,13 +72,16 @@ const canGoPrevMonth = computed(() => {
   if (earliest === undefined) {
     return false
   }
-  return calendarYear.value > earliest.getFullYear() ||
+  return (
+    calendarYear.value > earliest.getFullYear() ||
     (calendarYear.value === earliest.getFullYear() && calendarMonth.value > earliest.getMonth())
+  )
 })
 
-const canGoNextMonth = computed(() =>
-  calendarYear.value < today.getFullYear() ||
-  (calendarYear.value === today.getFullYear() && calendarMonth.value < today.getMonth()),
+const canGoNextMonth = computed(
+  () =>
+    calendarYear.value < today.getFullYear() ||
+    (calendarYear.value === today.getFullYear() && calendarMonth.value < today.getMonth()),
 )
 
 function shiftMonth(delta: number) {
@@ -118,74 +126,85 @@ const filteredLocalItems = computed(() =>
 const displayCount = computed(() => (isLocal.value ? filteredLocalItems.value.length : items.value.length))
 const PAGE_STEP = 20
 const visibleCount = ref<number>(PAGE_STEP)
-const shownLocalItems = computed(() => filteredLocalItems.value.slice(0, visibleCount.value))
-const shownItems = computed(() => items.value.slice(0, visibleCount.value))
+const shownItems = computed(() =>
+  isLocal.value
+    ? filteredLocalItems.value.slice(0, visibleCount.value).map((entry) => ({
+        id: entry.comicId,
+        title: entry.comicTitle,
+        subtitle: [entry.totalChapters > 1 ? localHistoryChapterLabel(entry) : '', formatHistoryTime(entry.lastAt)]
+          .filter(Boolean)
+          .join(' · '),
+        image: undefined,
+      }))
+    : items.value.slice(0, visibleCount.value).map((item) => ({
+        id: item.id,
+        title: item.name,
+        subtitle: item.author,
+        image: item.image,
+      })),
+)
 const hasMore = computed(() => displayCount.value > visibleCount.value)
+function toggleOngoing() {
+  onlyOngoing.value = !onlyOngoing.value
+  visibleCount.value = PAGE_STEP
+}
 function showMore() {
   visibleCount.value += PAGE_STEP
 }
 const loading = ref(false)
 const failed = ref(false)
 
+let requestId = 0
+onBeforeUnmount(() => {
+  requestId++
+})
+
 async function load() {
-  if (loading.value) {
-    return
-  }
-  if (isLocal.value) {
-    localItems.value = listLocalHistory()
-    loading.value = false
-    failed.value = false
-    return
-  }
+  const id = ++requestId
   loading.value = true
   failed.value = false
   try {
+    if (isLocal.value) {
+      localItems.value = listLocalHistory()
+      return
+    }
     const result = await commands.getWatchHistory(1)
+    if (id !== requestId) return
     if (result.status === 'error') {
       showError(result.error)
       failed.value = true
       return
     }
     items.value = result.data.list ?? []
+  } catch (error) {
+    if (id !== requestId) return
+    failed.value = true
+    console.error(error)
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
 watch(
-  () => props.active,
-  (active) => {
-    if (active) {
-      void load()
-    }
+  historySource,
+  () => {
+    clearDate()
+    void load()
   },
   { immediate: true },
 )
 
-watch(historySource, () => {
-  selectedDate.value = undefined
-  calendarOpen.value = false
-  if (props.active) {
-    void load()
-  }
-})
-
-async function open(item: WatchHistoryItem) {
+function open(id: number) {
   emit('close')
-  await openComicDetail(item.id)
-}
-
-async function openLocal(entry: LocalHistoryEntry) {
-  emit('close')
-  await openComicDetail(entry.comicId)
+  void openComicDetail(id)
 }
 </script>
 
 <template>
-  <div class="w-[320px] flex flex-col overflow-hidden rounded bg-white border border-gray-2 hist-panel">
-    <div class="flex items-center gap-2 px-3 h-10 border-b border-gray-2 shrink-0">
-      <span class="text-sm font-medium text-gray-700">{{ t('history.title') }}</span>
-      <n-button v-if="isLocal" size="tiny" :type="onlyOngoing ? 'primary' : 'default'" @click="onlyOngoing = !onlyOngoing; visibleCount = PAGE_STEP">
+  <div class="flex flex-col h-full min-h-0 overflow-hidden">
+    <div class="flex items-center gap-2 px-4 h-12 border-b border-gray-2 shrink-0">
+      <span class="font-semibold text-gray-800">{{ t('history.title') }}</span>
+      <n-button v-if="isLocal" size="small" :type="onlyOngoing ? 'primary' : 'default'" @click="toggleOngoing">
         {{ t('history.onlyOngoing') }}
       </n-button>
       <span v-if="displayCount > 0" class="text-xs text-gray-400">
@@ -194,18 +213,24 @@ async function openLocal(entry: LocalHistoryEntry) {
       <span class="ml-auto flex items-center gap-0.5">
         <n-button
           v-if="isLocal"
-          size="tiny"
+          size="small"
           quaternary
           :type="selectedDate !== undefined || calendarOpen ? 'primary' : 'default'"
           :title="t('history.dateFilter')"
           @click="calendarOpen ? (calendarOpen = false) : openCalendar()">
-          <template #icon><n-icon :size="15"><PhCalendarDots /></n-icon></template>
+          <template #icon>
+            <n-icon :size="18"><PhCalendarDots /></n-icon>
+          </template>
         </n-button>
-        <n-button size="tiny" quaternary :loading="loading" :title="t('common.refresh')" @click="load">
-          <template #icon><n-icon :size="15"><PhArrowClockwise /></n-icon></template>
+        <n-button size="small" quaternary :loading="loading" :title="t('common.refresh')" @click="load">
+          <template #icon>
+            <n-icon :size="18"><PhArrowClockwise /></n-icon>
+          </template>
         </n-button>
-        <n-button size="tiny" quaternary :title="t('common.cancel')" @click="emit('close')">
-          <template #icon><n-icon :size="15"><PhX /></n-icon></template>
+        <n-button size="small" quaternary :title="t('desktop.close')" @click="emit('close')">
+          <template #icon>
+            <n-icon :size="18"><PhX /></n-icon>
+          </template>
         </n-button>
       </span>
     </div>
@@ -238,67 +263,60 @@ async function openLocal(entry: LocalHistoryEntry) {
       </div>
     </div>
 
-    <div v-if="loading && items.length === 0" class="flex items-center justify-center gap-2 py-10 text-xs text-gray-500">
-      <loading-spinner :size="12" />{{ t('history.loading') }}
+    <div
+      v-if="loading && items.length === 0"
+      class="flex items-center justify-center gap-2 py-10 text-xs text-gray-500">
+      <loading-spinner :size="12" />
+      {{ t('history.loading') }}
     </div>
 
     <div v-else-if="failed" class="flex flex-col items-center gap-2 py-10">
       <span class="text-xs text-gray-500">{{ t('history.failed') }}</span>
-      <n-button size="tiny" @click="load">{{ t('history.retry') }}</n-button>
+      <n-button size="small" @click="load">{{ t('history.retry') }}</n-button>
     </div>
 
     <div v-else-if="displayCount === 0" class="py-10 text-center text-xs text-gray-500">
       {{ t('history.empty') }}
     </div>
 
-    <div v-else-if="isLocal" class="max-h-[420px] flex flex-col gap-0.5 overflow-auto p-1">
-      <button
-        v-for="entry in shownLocalItems"
-        :key="entry.comicId"
-        type="button"
-        class="w-full flex items-center gap-2.5 rounded px-2 py-1.5 text-left bg-transparent border-0 cursor-pointer transition-colors hover:bg-gray-1"
-        @click="openLocal(entry)">
-        <img :src="coverUrl(entry.comicId)" alt="" class="w-9 h-12 rounded-sm object-cover shrink-0 bg-gray-1" />
-        <span class="min-w-0 flex-1">
-          <span class="block text-[13px] leading-snug text-gray-800 truncate" :title="entry.comicTitle">
-            {{ entry.comicTitle || 'JM' + entry.comicId }}
+    <div v-else class="flex-1 min-h-0 flex flex-col gap-1 overflow-auto p-2">
+      <div v-for="item in shownItems" :key="item.id" class="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          class="min-w-0 flex-1 flex items-center gap-3 rounded-lg px-2 py-2 text-left bg-transparent border-0 cursor-pointer transition-colors hover:bg-gray-1"
+          @click="open(item.id)">
+          <img
+            loading="lazy"
+            :src="item.image || coverThumbUrl(item.id, 160)"
+            alt=""
+            class="w-14 h-19 rounded object-cover shrink-0 bg-gray-1" />
+          <span class="min-w-0 flex-1">
+            <span class="block text-sm leading-snug text-gray-800 line-clamp-2 mb-1" :title="item.title || ''">
+              {{ item.title || 'JM' + item.id }}
+            </span>
+            <span class="block text-xs leading-snug text-gray-500 truncate" :title="item.subtitle ?? ''">
+              {{ item.subtitle ?? '' }}
+            </span>
           </span>
-          <span class="block text-xs leading-snug text-gray-500 truncate">
-            {{ entry.totalChapters > 1 ? localHistoryChapterLabel(entry) + ' · ' + formatHistoryTime(entry.lastAt) : formatHistoryTime(entry.lastAt) }}
-          </span>
-        </span>
-      </button>
-      <n-button v-if="hasMore" size="tiny" quaternary @click="showMore">{{ t('common.loadMore') }}</n-button>
-    </div>
-
-    <div v-else class="max-h-[420px] flex flex-col gap-0.5 overflow-auto p-1">
-      <button
-        v-for="item in shownItems"
-        :key="item.id"
-        type="button"
-        class="w-full flex items-center gap-2.5 rounded px-2 py-1.5 text-left bg-transparent border-0 cursor-pointer transition-colors hover:bg-gray-1"
-        @click="open(item)">
-        <img
-          :src="item.image !== undefined && item.image !== '' ? item.image : coverUrl(item.id)"
-          alt=""
-          class="w-9 h-12 rounded-sm object-cover shrink-0 bg-gray-1" />
-        <span class="min-w-0 flex-1">
-          <span class="block text-[13px] leading-snug text-gray-800 truncate" :title="item.name ?? ''">
-            {{ item.name ?? 'JM' + item.id }}
-          </span>
-          <span class="block text-xs leading-snug text-gray-500 truncate" :title="item.author ?? ''">
-            {{ item.author ?? '' }}
-          </span>
-        </span>
-      </button>
-      <n-button v-if="hasMore" size="tiny" quaternary @click="showMore">{{ t('common.loadMore') }}</n-button>
+        </button>
+        <n-button
+          size="small"
+          secondary
+          :title="resumeLabel(item.id)"
+          :loading="store.isOpeningReader({ comicId: item.id })"
+          @click="store.openReader({ comicId: item.id })">
+          {{ t(resumeLabel(item.id) ? 'comic.continue' : 'comic.read') }}
+        </n-button>
+      </div>
+      <n-button v-if="hasMore" size="small" quaternary @click="showMore">{{ t('common.loadMore') }}</n-button>
     </div>
   </div>
 </template>
 <style scoped>
-/* 和 naive-ui 弹层一致的阴影，别用灰底 */
 .hist-calendar {
-  padding: 8px 10px 10px;
+  overflow-y: auto;
+  max-height: 50%;
+  padding: 8px 16px 12px;
   border-bottom: 1px solid #f0f0f0;
 }
 
@@ -381,12 +399,5 @@ async function openLocal(entry: LocalHistoryEntry) {
 
 .cal-blank {
   height: 26px;
-}
-
-.hist-panel {
-  box-shadow:
-    0 3px 6px -4px rgb(0 0 0 / 12%),
-    0 6px 16px 0 rgb(0 0 0 / 8%),
-    0 9px 28px 8px rgb(0 0 0 / 5%);
 }
 </style>

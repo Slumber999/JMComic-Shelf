@@ -22,21 +22,36 @@ export type CommentChapterOption = { title: string; id?: number }
 /// total 是调用方手上的章节数：和整本章节数一致时下标才能直接对齐。
 export type CommentChapter = { title: string; index: number; total: number; id?: number }
 
-const comicCache = new Map<number, Comic>()
+// 同一本的并发请求共享详情，限制常驻缓存，失败后允许重试。
+const comicCache = new Map<number, Promise<Comic | undefined>>()
+const MAX_CACHED_COMICS = 32
 
-async function loadComic(albumId: number): Promise<Comic | undefined> {
-  const cached = comicCache.get(albumId)
-  if (cached !== undefined) {
-    return cached
-  }
-  const result = await commands.getComic(albumId)
-  if (result.status === 'error') {
-    // 详情拉不到就退回整本评论，不要让评论抽屉因此打不开
+async function fetchComic(albumId: number): Promise<Comic | undefined> {
+  try {
+    const result = await commands.getComic(albumId)
+    if (result.status === 'ok') return result.data
     console.error(result.error)
-    return undefined
+  } catch (error) {
+    console.error(error)
   }
-  comicCache.set(albumId, result.data)
-  return result.data
+  // 详情拉不到就退回整本评论
+  return undefined
+}
+
+function loadComic(albumId: number) {
+  const cached = comicCache.get(albumId)
+  if (cached) return cached
+
+  const request = fetchComic(albumId).then((comic) => {
+    if (!comic && comicCache.get(albumId) === request) comicCache.delete(albumId)
+    return comic
+  })
+  comicCache.set(albumId, request)
+  if (comicCache.size > MAX_CACHED_COMICS) {
+    const oldest = comicCache.keys().next().value
+    if (oldest !== undefined) comicCache.delete(oldest)
+  }
+  return request
 }
 
 /// 下载目录名会过一遍 filename_filter（Windows 非法字符换成全角）：
@@ -102,42 +117,30 @@ export function useComments(options: {
     const page = options.page.value
     loading.value = true
 
-    // 章节评论：先把「第几话」解析成章节 id（可能要先拉一次漫画详情）
-    let chapterId: number | undefined
     resolvedChapterId.value = undefined
-    if (target !== null && target.kind === 'comic') {
-      const chapter = options.chapter?.()
-      if (chapter !== undefined) {
-        chapterId = await resolveChapterId(target.id, chapter)
-        resolvedChapterId.value = chapterId
-        // 期间又发起了新请求：这份响应已过期，不写任何状态
-        if (seq !== requestSeq) {
-          return
-        }
-      }
-    }
+    try {
+      const chapter = target?.kind === 'comic' ? options.chapter?.() : undefined
+      const chapterId = target && chapter ? await resolveChapterId(target.id, chapter) : undefined
+      if (seq !== requestSeq) return
+      resolvedChapterId.value = chapterId
 
-    const result =
-      target === null
-        ? await commands.getComments(null, page, null)
-        : target.kind === 'novel'
+      const result =
+        target?.kind === 'novel'
           ? await commands.getNovelComments(target.id, page)
-          : await commands.getComments(target.id, page, chapterId ?? null)
-
-    // 期间又发起了新请求：这份响应已过期，不写任何状态
-    if (seq !== requestSeq) {
-      return
+          : await commands.getComments(target?.id ?? null, page, chapterId ?? null)
+      if (seq !== requestSeq) return
+      if (result.status === 'error') {
+        console.error(result.error)
+        showError(result.error)
+        return
+      }
+      comments.value = result.data.list ?? []
+      total.value = result.data.total ?? 0
+    } catch (error) {
+      console.error(error)
+    } finally {
+      if (seq === requestSeq) loading.value = false
     }
-    loading.value = false
-
-    if (result.status === 'error') {
-      console.error(result.error)
-      showError(result.error)
-      return
-    }
-
-    comments.value = result.data.list ?? []
-    total.value = result.data.total ?? 0
   }
 
   function goToPage(next: number) {

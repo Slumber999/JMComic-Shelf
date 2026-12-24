@@ -258,7 +258,7 @@ fn take_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> u128 {
     value
 }
 
-/// 路径的文件名（拿不到就是空串）；快速阅读器扫描目录也用这一份
+/// 路径的文件名（拿不到就是空串）
 pub(crate) fn file_name_string(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().to_string())

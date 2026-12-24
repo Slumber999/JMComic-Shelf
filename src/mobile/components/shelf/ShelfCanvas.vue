@@ -145,11 +145,14 @@ function spineTexture(book: ShelfBook, index: number, spine: number, bodyH: numb
   if (!g) return canvas
   g.scale(scale, scale)
 
-  const tint = tints.get(book.id)
+  // 宽而柔和的受光面，靠装订处略收暗，保留纸质书脊的底色。
+  const tint = tints.get(book.id) ?? [196, 190, 178]
   const grad = g.createLinearGradient(0, 0, spine, 0)
-  grad.addColorStop(0, tint ? shade(tint, 1.06) : '#ffffff')
-  grad.addColorStop(0.42, tint ? paperMix(tint, 0.88) : '#f7f7f7')
-  grad.addColorStop(1, tint ? shade(tint, 0.94) : '#ececec')
+  grad.addColorStop(0, paperMix(tint, 0.28))
+  grad.addColorStop(0.12, paperMix(tint, 0.63))
+  grad.addColorStop(0.32, paperMix(tint, 0.76))
+  grad.addColorStop(0.78, paperMix(tint, 0.68))
+  grad.addColorStop(1, paperMix(tint, 0.36))
   g.fillStyle = grad
   g.fillRect(0, 0, spine, bodyH)
 
@@ -162,11 +165,12 @@ function spineTexture(book: ShelfBook, index: number, spine: number, bodyH: numb
   g.fillStyle = 'rgba(70,70,70,0.72)'
   const glyphs = [...book.name].slice(0, 9)
   glyphs.forEach((glyph, i) => g.fillText(glyph, spine / 2 + 1, 30 + i * 12))
-  g.fillStyle = 'rgba(0,0,0,0.12)'
-  g.fillRect(spine / 2 - 4, bodyH - 20, 10, 1)
-  // 底部一道主色条：书脊上唯一的颜色来源
-  g.fillStyle = tint ? shade(tint, 0.92) : 'rgba(0,0,0,0.12)'
-  g.fillRect(0, bodyH - 3, spine, 3)
+  // 书脚的细线与色带沿用封面色，印在缓存纹理里。
+  g.fillStyle = shade(tint, 0.94)
+  g.fillRect(0, bodyH - 7, spine, 0.7)
+  g.fillRect(0, bodyH - 5, spine, 3)
+  g.fillStyle = 'rgba(70,55,38,0.16)'
+  g.fillRect(0, bodyH - 0.7, spine, 0.7)
 
   spineTextures.set(book.id, { key, canvas, tinted })
   return canvas
@@ -357,6 +361,34 @@ function slotLayout(slot: number) {
   return { x, topY, d, weight, spine, cover, bodyH }
 }
 
+// 同一排书共用一张纸页纹理，随书本尺寸更新。页纹沿封面方向延伸。
+let pageBlock: HTMLCanvasElement | undefined
+function pageTexture(spine: number, cover: number) {
+  const w = Math.round(spine * 2)
+  const h = Math.round(cover * 2)
+  if (pageBlock?.width === w && pageBlock.height === h) return pageBlock
+
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const g = canvas.getContext('2d')!
+  const paper = g.createLinearGradient(0, 0, 0, h)
+  paper.addColorStop(0, '#e5dfd6')
+  paper.addColorStop(0.12, '#faf8f3')
+  paper.addColorStop(1, '#eeeae2')
+  g.fillStyle = paper
+  g.fillRect(0, 0, w, h)
+  g.fillStyle = 'rgba(116,95,65,0.16)'
+  for (const ratio of [0.14, 0.27, 0.33, 0.52, 0.7, 0.82, 0.91]) {
+    g.fillRect(Math.round(w * ratio), 0, 1, h)
+  }
+  g.fillStyle = '#fffefa'
+  g.fillRect(0, 0, 2, h)
+  g.fillRect(w - 2, 0, 2, h)
+  pageBlock = canvas
+  return canvas
+}
+
 function drawBook(book: ShelfBook, slot: number, bookIndex: number) {
   if (!ctx) return
   const { x, topY, weight, spine, cover, bodyH } = slotLayout(slot)
@@ -408,39 +440,27 @@ function drawBook(book: ShelfBook, slot: number, bookIndex: number) {
     ctx.fillStyle = 'rgba(0,0,0,0.14)'
     ctx.fillRect(0, 0, 1, bodyH)
 
-    // 左侧压边阴影：相邻封面才分得开
-    const edge = ctx.createLinearGradient(0, 0, 14, 0)
-    edge.addColorStop(0, 'rgba(0,0,0,0.14)')
-    edge.addColorStop(1, 'rgba(0,0,0,0)')
+    // 压痕的一暗一亮落在原有装订留白内，不改变封面裁切。
+    const edge = ctx.createLinearGradient(0, 0, 12, 0)
+    edge.addColorStop(0, 'rgba(59,42,28,0.12)')
+    edge.addColorStop(0.25, 'rgba(59,42,28,0.04)')
+    edge.addColorStop(0.31, 'rgba(59,42,28,0.19)')
+    edge.addColorStop(0.4, 'rgba(255,255,255,0.24)')
+    edge.addColorStop(1, 'rgba(255,255,255,0)')
     ctx.fillStyle = edge
-    ctx.fillRect(0, 0, Math.min(14, visibleW), bodyH)
-    // 书口的页纹：一道亮边 + 细虚线
-    if (visibleW >= cover - 1) {
-      ctx.fillStyle = 'rgba(255,255,255,0.82)'
-      ctx.fillRect(cover - 2, 0, 2, bodyH)
-      ctx.fillStyle = 'rgba(0,0,0,0.07)'
-      for (let y = 5; y < bodyH - 5; y += 4) {
-        ctx.fillRect(cover - 3, y, 1, 1)
-      }
-    }
+    ctx.fillRect(0, 0, 12, bodyH)
+    ctx.fillStyle = 'rgba(255,255,255,0.72)'
+    ctx.fillRect(cover - 1.5, 0, 1.5, bodyH)
     ctx.restore()
   }
 
-  // 顶面：每本书都有，纸白 → 浅灰，给书一点厚度
-  const topGrad = ctx.createLinearGradient(x, topY, baseX + depthX, baseY + depthY)
-  topGrad.addColorStop(0, '#ffffff')
-  topGrad.addColorStop(1, '#e9e9e9')
-  ctx.beginPath()
-  ctx.moveTo(x, topY)
-  ctx.lineTo(baseX, baseY)
-  ctx.lineTo(baseX + depthX, baseY + depthY)
-  ctx.lineTo(x + depthX, topY + depthY)
-  ctx.closePath()
-  ctx.fillStyle = topGrad
-  ctx.fill()
-  ctx.strokeStyle = 'rgba(0,0,0,0.06)'
-  ctx.lineWidth = 0.6
-  ctx.stroke()
+  ctx.save()
+  ctx.transform(1, 0.1, DEPTH_X, DEPTH_Y, x, topY)
+  ctx.drawImage(pageTexture(spine, cover), 0, 0, spine, cover)
+  ctx.strokeStyle = 'rgba(80,61,40,0.12)'
+  ctx.lineWidth = 0.7
+  ctx.strokeRect(0, 0, spine, cover)
+  ctx.restore()
 
   const texture = spineTexture(book, bookIndex, spine, bodyH)
   ctx.save()

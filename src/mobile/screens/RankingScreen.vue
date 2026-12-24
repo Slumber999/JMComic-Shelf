@@ -373,6 +373,8 @@ onBeforeUnmount(() => {
         <comic-grid>
           <comic-grid-card
             v-for="(comic, index) in result?.content ?? []"
+            :comic-id="comic.id"
+            :favorite="comic.isFavorite"
             :key="comic.id"
             :image="coverThumbUrl(comic.id)"
             :title="comic.name"
@@ -428,6 +430,8 @@ onBeforeUnmount(() => {
         <comic-grid>
           <comic-grid-card
             v-for="(comic, index) in weeklyComics"
+            :comic-id="comic.id"
+            :favorite="comic.is_favorite"
             :key="comic.id"
             :image="coverThumbUrl(comic.id)"
             :title="comic.name"

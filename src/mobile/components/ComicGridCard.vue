@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import BookmarkIcon from '../../components/BookmarkIcon.vue'
+import { useStore } from '../../store.ts'
 import { PhBookOpen, PhCheckCircle } from '@phosphor-icons/vue'
 
-/// 3 列卡片放封面、标题和作者；分类/标记在 3 列下放不下，不显示
+const store = useStore()
 const props = withDefaults(
   defineProps<{
+    comicId?: number
+    favorite?: boolean
     image?: string
     title: string
     author?: string
@@ -12,7 +16,7 @@ const props = withDefaults(
     selectable?: boolean
     eager?: boolean
   }>(),
-  { image: '', author: '', selected: false, selectable: false, eager: false },
+  { comicId: undefined, favorite: undefined, image: '', author: '', selected: false, selectable: false, eager: false },
 )
 const emit = defineEmits<{ select: []; longpress: [] }>()
 
@@ -204,7 +208,8 @@ onBeforeUnmount(() => {
         referrerpolicy="no-referrer"
         @error="imageFailed = true" />
       <ph-book-open v-else :size="18" />
-      <span v-if="selectable || selected" class="check" :class="{ checked: selected }">
+      <BookmarkIcon v-if="comicId && store.isBookmarked(comicId, favorite)" filled class="cover-bookmark" />
+      <span v-if="selectable || selected"  class="check" :class="{ checked: selected }">
         <ph-check-circle v-if="selected" :size="20" />
       </span>
     </span>

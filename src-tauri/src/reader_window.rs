@@ -26,16 +26,9 @@ pub struct ReaderWindowTarget {
 #[derive(Default)]
 pub struct ReaderWindowTargetState(RwLock<Option<ReaderWindowTarget>>);
 
-/// 主窗口**启动时**的尺寸（逻辑像素）
-/// - 阅读窗口按它开，而不是按主窗口当时的尺寸；
-#[derive(Default)]
-pub struct MainWindowInitialSize(RwLock<Option<(f64, f64)>>);
-
-impl MainWindowInitialSize {
-    pub fn new(size: (f64, f64)) -> Self {
-        Self(RwLock::new(Some(size)))
-    }
-}
+/// 阅读器只沿用启动时的高度，宽度独立于主窗口。
+#[cfg(desktop)]
+pub struct ReaderInitialHeight(pub f64);
 
 #[tauri::command(async)]
 #[specta::specta]
@@ -54,7 +47,6 @@ fn open_reader_window_platform(app: &AppHandle, target: &ReaderWindowTarget) -> 
         return Ok(());
     }
 
-    // 阅读窗口按主窗口「启动时」的尺寸开
     let (width, height) = initial_reader_window_size(app);
 
     WebviewWindowBuilder::new(app, READER_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
@@ -78,32 +70,15 @@ fn open_reader_window_platform(
     ))
 }
 
-/// 阅读窗口的初始尺寸：优先用主窗口启动时记录下来的尺寸
 #[cfg(desktop)]
 fn initial_reader_window_size(app: &AppHandle) -> (f64, f64) {
-    if let Some(size) = app
-        .try_state::<MainWindowInitialSize>()
-        .and_then(|state| *state.0.read())
-    {
-        return size;
-    }
-    main_window_size(app)
-}
-
-/// 主窗口当前的逻辑尺寸；拿不到就用默认值
-#[cfg(desktop)]
-fn main_window_size(app: &AppHandle) -> (f64, f64) {
-    let Some(main_window) = app.get_webview_window("main") else {
-        return (600.0, 720.0);
-    };
-    let Ok(size) = main_window.inner_size() else {
-        return (600.0, 720.0);
-    };
-    let scale_factor = main_window.scale_factor().unwrap_or(1.0);
-    (
-        f64::from(size.width) / scale_factor,
-        f64::from(size.height) / scale_factor,
-    )
+    let height = app.try_state::<ReaderInitialHeight>().map_or(720.0, |h| h.0);
+    let screen_width = app
+        .get_webview_window("main")
+        .and_then(|window| window.current_monitor().ok().flatten())
+        .map(|monitor| f64::from(monitor.size().width) / monitor.scale_factor());
+    let width = screen_width.map_or(640.0, |w| (w - 32.0).clamp(420.0, 640.0));
+    (width, height.max(500.0))
 }
 
 /// 阅读窗口启动时取初始目标（主窗口发事件时它可能还没注册监听）

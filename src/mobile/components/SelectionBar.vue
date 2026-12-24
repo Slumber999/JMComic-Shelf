@@ -1,10 +1,26 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { NDropdown } from 'naive-ui'
 import { useI18n } from '../../i18n.ts'
 
 /// 多选模式顶栏：显示已选数量和进行中的批量操作，具体操作由各列表用插槽填
-const props = withDefaults(defineProps<{ count: number; busyText?: string }>(), { busyText: '' })
-const emit = defineEmits<{ cancel: [] }>()
+const props = withDefaults(
+  defineProps<{ count: number; busyText?: string; disabled: boolean; pageCount: number }>(),
+  { busyText: '' },
+)
+const emit = defineEmits<{ cancel: []; page: [invert: boolean]; clear: [] }>()
 const { t } = useI18n()
+const options = computed(() => [
+  { key: 'page', label: t('mobile.selectPage', { count: props.pageCount }) },
+  { key: 'invert', label: t('mobile.invertPage') },
+  { key: 'clear', label: t('mobile.clearSelection'), disabled: props.count === 0 },
+])
+
+function select(key: string) {
+  if (props.disabled) return
+  if (key === 'clear') emit('clear')
+  else if (key === 'page' || key === 'invert') emit('page', key === 'invert')
+}
 </script>
 
 <template>
@@ -17,6 +33,9 @@ const { t } = useI18n()
       </button>
     </div>
     <div class="actions">
+      <n-dropdown trigger="click" placement="bottom-start" :options="options" :disabled="disabled" @select="select">
+        <button type="button" :disabled="disabled" aria-haspopup="menu">{{ t('mobile.selectAll') }} ▾</button>
+      </n-dropdown>
       <slot />
     </div>
   </div>

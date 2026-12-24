@@ -2,7 +2,6 @@
 //!
 //! 统计下载目录 / 导出目录 / 日志目录的占用，并找出可以安全清理的东西：
 //! - **下载残留**：`.下载中-*`（下载中断留下的临时章节目录）
-//! - **快速阅读器分享包**：带 `index.html` + `使用说明.txt` 的目录（图片是复制出来的，很占地方）
 //! - **旧日志**：只保留最近 24 小时内的（正在写的那份永远保留）
 //! - **占用最大的漫画**：下载目录和导出目录分开列，可以单独删掉某一本
 //!
@@ -29,10 +28,6 @@ const BIGGEST_COMIC_COUNT: usize = 3;
 const LOG_KEEP_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// 下载中断留下的临时目录前缀（见 chapter_info.rs）
 const TEMP_DIR_PREFIX: &str = ".下载中-";
-/// 快速阅读器分享包里的两个文件名：扫描和清理都靠它们认出分享包目录
-pub(crate) const READER_HTML_FILE: &str = "index.html";
-pub(crate) const READER_GUIDE_FILE: &str = "使用说明.txt";
-
 /// 某个目录的占用情况
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -62,8 +57,6 @@ pub struct StorageStats {
     pub download: SizeStat,
     pub export: SizeStat,
     pub logs: SizeStat,
-    /// 快速阅读器分享包（下载目录 + 导出目录里的）
-    pub quick_readers: Vec<StorageEntry>,
     /// 下载残留的临时目录
     pub leftovers: Vec<StorageEntry>,
     /// 占用最大的几本漫画
@@ -75,7 +68,6 @@ struct TreeScan {
     bytes: u64,
     comic_count: u32,
     leftovers: Vec<StorageEntry>,
-    quick_readers: Vec<StorageEntry>,
     size_by_comic: HashMap<PathBuf, u64>,
 }
 
@@ -91,14 +83,6 @@ pub fn stats(app: &AppHandle) -> eyre::Result<StorageStats> {
 
     let download_scan = scan_tree(&download_dir, &comic_dirs);
     let export_scan = scan_tree(&export_dir, &export_comic_dirs);
-
-    // 快速阅读器可能两个目录里都有，按路径去重
-    let mut quick_readers = download_scan.quick_readers.clone();
-    for entry in &export_scan.quick_readers {
-        if !quick_readers.iter().any(|item| item.path == entry.path) {
-            quick_readers.push(entry.clone());
-        }
-    }
 
     // 下载和导出分开列：同一本两边都有就是两行，删的时候各删各的
     let mut biggest_comics: Vec<StorageEntry> = comics
@@ -133,7 +117,6 @@ pub fn stats(app: &AppHandle) -> eyre::Result<StorageStats> {
             count: export_scan.comic_count,
         },
         logs: logs_stat(app)?,
-        quick_readers,
         leftovers: download_scan.leftovers,
         biggest_comics,
     })
@@ -194,36 +177,6 @@ pub fn clean_leftovers(app: &AppHandle) -> eyre::Result<u64> {
             }
             Err(err) => {
                 tracing::error!(path = %path.display(), message = %err, "清理下载残留失败，已跳过");
-            }
-        }
-    }
-
-    local_index::invalidate();
-    Ok(freed)
-}
-
-/// 清理快速阅读器分享包，返回释放的字节数
-/// - 只接受"在下载/导出目录内 + 确实带阅读器标识文件"的目录
-pub fn clean_quick_readers(app: &AppHandle, paths: Vec<String>) -> eyre::Result<u64> {
-    let (download_dir, export_dir) = dirs(app);
-
-    let mut freed = 0;
-    for path in paths {
-        let path = PathBuf::from(path);
-        let allowed = is_inside(&download_dir, &path) || is_inside(&export_dir, &path);
-        if !allowed || !is_quick_reader_dir(&path) {
-            tracing::warn!(path = %path.display(), "跳过：不在下载/导出目录内，或不是快速阅读器目录");
-            continue;
-        }
-
-        let bytes = dir_size(&path);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {
-                freed += bytes;
-                tracing::info!(path = %path.display(), bytes, "已清理快速阅读器分享包");
-            }
-            Err(err) => {
-                tracing::error!(path = %path.display(), message = %err, "清理快速阅读器分享包失败，已跳过");
             }
         }
     }
@@ -324,7 +277,7 @@ fn dirs(app: &AppHandle) -> (PathBuf, PathBuf) {
     (config.download_dir.clone(), config.export_dir.clone())
 }
 
-/// 一趟遍历拿到：总占用、漫画数、残留临时目录、快速阅读器目录、每本漫画的占用
+/// 一趟遍历拿到：总占用、漫画数、残留临时目录、每本漫画的占用
 fn scan_tree(root: &Path, comic_dirs: &[PathBuf]) -> TreeScan {
     let mut scan = TreeScan::default();
     if !root.exists() {
@@ -336,14 +289,6 @@ fn scan_tree(root: &Path, comic_dirs: &[PathBuf]) -> TreeScan {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(TEMP_DIR_PREFIX) {
                 scan.leftovers.push(StorageEntry {
-                    name,
-                    path: entry.path().to_string_lossy().to_string(),
-                    bytes: dir_size(entry.path()),
-                    comic_id: None,
-                    source: None,
-                });
-            } else if is_quick_reader_dir(entry.path()) {
-                scan.quick_readers.push(StorageEntry {
                     name,
                     path: entry.path().to_string_lossy().to_string(),
                     bytes: dir_size(entry.path()),
@@ -417,11 +362,6 @@ fn dir_size(path: &Path) -> u64 {
         .sum()
 }
 
-/// 是不是上一次导出的快速阅读器分享包目录（导出侧的扫描也用这一份判断）
-pub(crate) fn is_quick_reader_dir(dir: &Path) -> bool {
-    dir.join(READER_HTML_FILE).is_file() && dir.join(READER_GUIDE_FILE).is_file()
-}
-
 fn is_inside(root: &Path, path: &Path) -> bool {
     let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else {
         return false;
@@ -450,20 +390,6 @@ mod tests {
         std::fs::write(dir.join("第1话").join("0001.jpg"), vec![0_u8; 30]).unwrap();
 
         assert_eq!(dir_size(&dir), 130);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn quick_reader_dir_should_require_both_markers() {
-        let dir = temp_dir("reader");
-        assert!(!is_quick_reader_dir(&dir));
-
-        std::fs::write(dir.join(READER_HTML_FILE), b"<html></html>").unwrap();
-        assert!(!is_quick_reader_dir(&dir));
-
-        std::fs::write(dir.join(READER_GUIDE_FILE), b"guide").unwrap();
-        assert!(is_quick_reader_dir(&dir));
-
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -506,27 +432,17 @@ mod tests {
         std::fs::write(comic_b.join("元数据.json"), b"{}").unwrap();
         std::fs::write(comic_b.join("第1话").join("0001.jpg"), vec![0_u8; 400]).unwrap();
 
-        // 快速阅读器分享包
-        let reader = root.join("快速阅读器");
-        std::fs::create_dir_all(reader.join("漫画A")).unwrap();
-        std::fs::write(reader.join("index.html"), b"<html></html>").unwrap();
-        std::fs::write(reader.join("使用说明.txt"), b"guide").unwrap();
-        std::fs::write(reader.join("漫画A").join("0001.jpg"), vec![0_u8; 300]).unwrap();
-
         let comic_dirs = vec![comic_a.clone(), comic_b.clone()];
         let scan = scan_tree(&root, &comic_dirs);
 
         // 总大小 = 所有文件的字节数
-        let expected_total = 2 + 100 + 200 + 50 + 2 + 400 + 13 + 5 + 300;
+        let expected_total = 2 + 100 + 200 + 50 + 2 + 400;
         assert_eq!(scan.bytes, expected_total);
         // 元数据文件数（= 漫画数）
         assert_eq!(scan.comic_count, 2);
         // 下载残留只认了一个，大小只算它自己
         assert_eq!(scan.leftovers.len(), 1);
         assert_eq!(scan.leftovers[0].bytes, 50);
-        // 快速阅读器目录
-        assert_eq!(scan.quick_readers.len(), 1);
-        assert_eq!(scan.quick_readers[0].bytes, 13 + 5 + 300);
         // 每本漫画的占用：残留目录在漫画A里面，所以也算进漫画A
         assert_eq!(scan.size_by_comic.get(&comic_a).copied(), Some(100 + 200 + 50));
         assert_eq!(scan.size_by_comic.get(&comic_b).copied(), Some(400));

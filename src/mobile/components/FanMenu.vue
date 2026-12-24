@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'
 import { PhSquaresFour, PhX } from '@phosphor-icons/vue'
 import { useI18n } from '../../i18n.ts'
@@ -214,7 +214,26 @@ function onItemClick(screen: MobileScreen) {
   closeFan()
 }
 
+// 只观察页面纵向滚动，忽略轮播、弹层和横向标签栏。
+const faded = ref(false)
+let restoreTimer: number | undefined
+const positions = new WeakMap<HTMLElement, number>()
+function onScroll(event: Event) {
+  const node = event.target
+  if (!(node instanceof HTMLElement) || !node.classList.contains('screen-page')) return
+  const y = node.scrollTop
+  const previous = positions.get(node) ?? 0
+  positions.set(node, y)
+  if (previous === y) return
+  clearTimeout(restoreTimer)
+  faded.value = !open.value && y > 40 && y > previous
+  if (faded.value) restoreTimer = window.setTimeout(() => { faded.value = false }, 320)
+}
+
+onMounted(() => document.addEventListener('scroll', onScroll, { capture: true, passive: true }))
 onBeforeUnmount(() => {
+  document.removeEventListener('scroll', onScroll, true)
+  clearTimeout(restoreTimer)
   if (pressTimer !== undefined) clearTimeout(pressTimer)
   if (suppressTimer !== undefined) clearTimeout(suppressTimer)
   if (blockingTimer !== undefined) clearTimeout(blockingTimer)
@@ -260,7 +279,7 @@ onBeforeUnmount(() => {
     <button
       ref="fabEl"
       class="fab"
-      :class="{ 'is-open': open }"
+      :class="{ 'is-open': open, faded: faded && !open }"
       type="button"
       :aria-label="open ? t('mobile.closeMenu') : t('mobile.openMenu')"
       :aria-expanded="open"
@@ -314,7 +333,11 @@ onBeforeUnmount(() => {
   color: #fff;
   box-shadow: 0 6px 18px rgb(255 122 0 / 38%);
   touch-action: none;
-  transition: background 150ms ease-out;
+  transition: background 150ms ease-out, opacity 160ms ease-out;
+}
+
+.fab.faded:not(:active) {
+  opacity: 0.5;
 }
 
 .fab.is-open {

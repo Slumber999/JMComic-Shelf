@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { enqueuePdf } from '../../pdfTasks.ts'
+import { useTagLibrary } from '../../search/useFavoriteTags.ts'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   PhBookOpen,
   PhChatCircleDots,
@@ -17,6 +19,7 @@ import { useStore } from '../../store.ts'
 import { getProgress, getReadChapters, progressLabel } from '../../reader/progress.ts'
 import { localCoverUrl } from '../../reader/protocol.ts'
 import { openReaderForComic } from '../../reader/localReader.ts'
+import BookmarkIcon from '../../components/BookmarkIcon.vue'
 import FavoriteButton from '../../components/FavoriteButton.vue'
 import FormatChooseSheet from '../components/FormatChooseSheet.vue'
 import ChapterChooseSheet from '../components/ChapterChooseSheet.vue'
@@ -107,6 +110,35 @@ const comicId = computed(() => comic.value?.id ?? 0)
 const comicIdLabel = computed(() => (comicId.value === 0 ? '' : `JM${comicId.value}`))
 /// 标签默认只展示前 10 个，超过时给「展开更多」；展开后按钮变成「收起」
 const TAG_PREVIEW_COUNT = 10
+const tagLibrary = useTagLibrary()
+let pressTimer: number | undefined
+let originX = 0
+let originY = 0
+let held = false
+function cancelTagPress() {
+  clearTimeout(pressTimer)
+  pressTimer = undefined
+}
+function openTagMenu(tag: string, event: MouseEvent) {
+  cancelTagPress()
+  if (held || tagLibrary.panel) return
+  held = true
+  tagLibrary.panel = { kind: 'quick', tag, x: event.clientX, y: event.clientY }
+}
+function startTagPress(tag: string, event: PointerEvent) {
+  cancelTagPress()
+  held = false
+  if (!event.isPrimary || event.button !== 0) return
+  originX = event.clientX
+  originY = event.clientY
+  pressTimer = window.setTimeout(() => openTagMenu(tag, event), 480)
+}
+function moveTagPress(event: PointerEvent) {
+  if (pressTimer !== undefined && Math.hypot(event.clientX - originX, event.clientY - originY) > 10) cancelTagPress()
+}
+onBeforeUnmount(cancelTagPress)
+watch(() => props.detail, cancelTagPress)
+
 const tagsExpanded = ref(false)
 const tags = computed(() => comic.value?.tags ?? [])
 const visibleTags = computed(() => (tagsExpanded.value ? tags.value : tags.value.slice(0, TAG_PREVIEW_COUNT)))
@@ -232,12 +264,13 @@ const downloadFormatOptions = computed(() =>
 
 /// 导出格式选项：和下载面板同一个 sheet 外壳，只是列出 PDF / CBZ
 const exportFormatOptions = computed(() => [
+  { value: 'pdf', label: 'PDF' },
   { value: 'cbz', label: 'CBZ', hint: t('mobile.exportCbzHint') },
 ])
 
 function exportWithFormat(value: string) {
-  if (value === 'cbz') {
-    void exportAs()
+  if (value === 'cbz' || value === 'pdf') {
+    void exportAs(value)
   }
 }
 
@@ -354,7 +387,7 @@ async function downloadWithFormat(value: string) {
   }
 }
 
-async function exportAs() {
+async function exportAs(format: 'pdf' | 'cbz') {
   const data = comic.value
   const ids = pickedChapterIds.value
   if (data === undefined || exporting.value || ids.length === 0) {
@@ -363,12 +396,20 @@ async function exportAs() {
 
   exporting.value = true
   try {
+    exportSheetShowing.value = false
+    if (format === 'pdf') {
+      void enqueuePdf(data, { ids }).then(result => {
+        if (result.status === 'error') showError(result.error)
+        else message.success(t('mobile.pdfExported', { count: 1 }))
+      })
+      message.info(t('exportProgress.pdfQueued'))
+      return
+    }
     const result = await retryResult(() => commands.exportCbzChaptersWithoutDownload(data, ids))
     if (result.status === 'error') {
       showError(result.error)
       return
     }
-    exportSheetShowing.value = false
     message.success(t('mobile.exportStarted'))
   } finally {
     exporting.value = false
@@ -452,7 +493,13 @@ async function changePage(next: number) {
           class="tag"
           type="button"
           :title="t('tag.searchTitle', { name: tag })"
-          @click="emit('search', tag)">
+          @pointerdown="startTagPress(tag, $event)"
+          @pointermove="moveTagPress"
+          @pointerup="cancelTagPress"
+          @pointercancel="cancelTagPress"
+          @pointerleave="cancelTagPress"
+          @contextmenu.prevent.stop="openTagMenu(tag, $event)"
+          @click="(!held || $event.detail === 0) && emit('search', tag)">
           {{ tag }}
         </button>
         <button v-if="hiddenTagCount > 0" class="tag-toggle" type="button" @click="tagsExpanded = !tagsExpanded">
@@ -463,17 +510,19 @@ async function changePage(next: number) {
       </div>
 
       <div class="actions">
-        <div class="action action-favorite">
-          <FavoriteButton
-            v-if="favoriteComicId !== 0"
-            :comic-id="favoriteComicId"
-            :is-favorite="comicIsFavorite"
-            :show-temp="true"
-            :comic="comic"
-            variant="button"
-            @favorite-changed="reloadComic" />
-          <span>{{ t('favoriteButton.titleFavorite') }}</span>
-        </div>
+        <FavoriteButton
+          :comic-id="favoriteComicId"
+          :is-favorite="comicIsFavorite"
+          :show-temp="true"
+          :comic="comic"
+          @favorite-changed="reloadComic">
+          <template #trigger="{ favorited }">
+            <button class="action" type="button" :disabled="!favoriteComicId">
+              <BookmarkIcon :filled="favorited" :style="{ color: favorited ? '#ff7900' : undefined }" />
+              <span>{{ t('favoriteButton.titleFavorite') }}</span>
+            </button>
+          </template>
+        </FavoriteButton>
         <button class="action" type="button" @click="commentsShowing = true">
           <ph-chat-circle-dots :size="22" />
           <span>{{ t('common.comments') }}</span>
@@ -693,6 +742,8 @@ async function changePage(next: number) {
 }
 
 .tag {
+  user-select: none;
+  -webkit-touch-callout: none;
   padding: 3px 10px;
   border: 1px solid #ffe0c7;
   border-radius: 999px;
@@ -712,6 +763,8 @@ async function changePage(next: number) {
 
 
 .action {
+  padding: 0;
+  line-height: 15px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -734,48 +787,7 @@ async function changePage(next: number) {
   opacity: 0.55;
 }
 
-/* 收藏复用桌面 FavoriteButton：去掉它自带的外框 / 底色，和评论 / 下载 / 导出同高同内边距 */
-.action-favorite :deep(.n-button) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  background: none;
-  box-shadow: none;
-  color: inherit;
-  line-height: 1;
-}
-
-/* n-button 的外框是内部两个绝对定位层，根节点 border: none 盖不住 */
-.action-favorite :deep(.n-button__border),
-.action-favorite :deep(.n-button__state-border) {
-  display: none;
-}
-
-.action-favorite :deep(.n-button:hover),
-.action-favorite :deep(.n-button:focus),
-.action-favorite :deep(.n-button:active) {
-  border: none;
-  background: none;
-  box-shadow: none;
-}
-
-.action-favorite :deep(.n-icon) {
-  font-size: 22px;
-}
-
-.action-favorite :deep(.n-button__content) {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.action-favorite :deep(.n-button svg) {
+.action > svg {
   width: 22px;
   height: 22px;
 }

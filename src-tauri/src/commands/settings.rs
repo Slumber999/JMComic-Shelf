@@ -249,15 +249,6 @@ pub fn clean_storage_leftovers(app: AppHandle) -> CommandResult<u64> {
     storage::clean_leftovers(&app).map_err(|err| CommandError::from("清理下载残留失败", err))
 }
 
-/// 清理快速阅读器分享包（只删带阅读器标识文件的目录），返回释放的字节数
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all)]
-pub fn clean_storage_quick_readers(app: AppHandle, paths: Vec<String>) -> CommandResult<u64> {
-    storage::clean_quick_readers(&app, paths)
-        .map_err(|err| CommandError::from("清理快速阅读器分享包失败", err))
-}
-
 /// 清理旧日志（保留最近 24 小时内以及最新的一份），返回释放的字节数
 #[tauri::command(async)]
 #[specta::specta]

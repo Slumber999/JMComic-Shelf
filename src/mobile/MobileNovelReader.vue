@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import NovelLayout from '../reader/NovelLayout.vue'
+import { useNovelAppearance } from '../reader/novelAppearance.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
 import { PhArrowClockwise, PhX } from '@phosphor-icons/vue'
@@ -37,6 +39,8 @@ const paragraphs = computed(() => novelParagraphs(content.value))
 const commentTarget = computed<CommentTarget>(() => ({ kind: 'novel', id: props.target.nid }))
 
 const scrollContainer = ref<HTMLElement>()
+const { appearance, readingStyle, layoutOpen, updateAppearance } = useNovelAppearance(scrollContainer, showing)
+useOverlayLayer(layoutOpen)
 const contentEl = ref<HTMLElement | null>(null)
 const commentDrawerShowing = ref<boolean>(false)
 const chapterSheetShowing = ref<boolean>(false)
@@ -321,7 +325,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="showing" class="reader">
+  <div v-if="showing" :style="readingStyle" class="reader">
     <div ref="scrollContainer" class="reader-scroll" @scroll="onScroll" @click="onContentClick">
       <div v-if="opening" class="center-hint">
         <loading-spinner :size="14" />
@@ -340,14 +344,14 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
-    <header class="reader-head" :class="{ hidden: !barVisible }">
+    <header class="reader-head" :class="{ hidden: !barVisible || layoutOpen }">
       <span class="head-title">{{ props.target.novelTitle }}</span>
       <span class="head-chapter">{{ chapterTitle }}</span>
     </header>
 
     <reader-rail
       :hand="readerHand"
-      :hidden="!barVisible"
+      :hidden="!barVisible || layoutOpen"
       :prev-disabled="chapterIndex === 0"
       :next-disabled="chapterIndex >= chapters.length - 1"
       :comments-disabled="false"
@@ -357,7 +361,7 @@ onBeforeUnmount(() => {
       @next="nextChapter" />
 
     <!-- 底部固定栏：进度条紧贴在一排按钮上方，点正文一起收起/唤出 -->
-    <div class="reader-dock" :class="{ hidden: !barVisible }">
+    <div class="reader-dock" :class="{ hidden: !barVisible || layoutOpen }">
       <!-- 单页章节没有可拖动的页进度，直接不显示 -->
       <div v-if="pageCount > 1" class="reader-progress">
         <reader-progress-bar
@@ -373,6 +377,10 @@ onBeforeUnmount(() => {
         <button class="tool" type="button" @click="showing = false">
           <ph-x :size="22" />
           <span>{{ t('mobile.back') }}</span>
+        </button>
+        <button class="tool" type="button" @click="layoutOpen = true">
+          <strong style="font-size: 18px; line-height: 22px">Aa</strong>
+          <span>{{ t('novel.layout') }}</span>
         </button>
         <button class="tool" type="button" @click="retryChapter">
           <ph-arrow-clockwise :size="22" />
@@ -405,6 +413,7 @@ onBeforeUnmount(() => {
     </div>
 
     <MobileCommentSheet v-model:showing="commentDrawerShowing" :target="commentTarget" />
+    <NovelLayout v-if="layoutOpen" mobile :value="appearance" @change="updateAppearance" @close="layoutOpen = false" />
   </div>
 </template>
 
@@ -414,8 +423,8 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 50;
   overflow: hidden;
-  background: #141414;
-  color: #e6e6e6;
+  background: var(--novel-bg);
+  color: var(--novel-text);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -461,22 +470,24 @@ onBeforeUnmount(() => {
 .novel-body {
   box-sizing: border-box;
   width: 100%;
-  padding: 56px 18px calc(132px + env(safe-area-inset-bottom));
-  font-size: 16px;
-  line-height: 2;
+  max-width: 46em;
+  margin-inline: auto;
+  padding: calc(56px + env(safe-area-inset-top)) 18px calc(132px + env(safe-area-inset-bottom));
+  font-size: var(--novel-size);
+  line-height: var(--novel-spacing);
 }
 
 .novel-title {
   margin: 0 0 16px;
-  color: #b9b9b9;
-  font-size: 16px;
+  color: inherit;
+  font-size: 1.15em;
   font-weight: 500;
   text-align: center;
 }
 
 .novel-paragraph {
   margin: 0 0 10px;
-  color: #dcdcdc;
+  color: inherit;
   text-align: justify;
   word-break: break-word;
 }
@@ -496,7 +507,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 1px;
   padding: calc(6px + env(safe-area-inset-top)) 14px 8px;
-  background: linear-gradient(to bottom, rgb(0 0 0 / 82%), rgb(0 0 0 / 0%));
+  background: var(--novel-bg);
+  border-bottom: 1px solid #8883;
   opacity: 1;
   transition: opacity 0.2s ease;
   pointer-events: none;
@@ -508,7 +520,7 @@ onBeforeUnmount(() => {
 
 .head-title {
   overflow: hidden;
-  color: #fff;
+  color: inherit;
   font-size: 13px;
   font-weight: 600;
   text-overflow: ellipsis;
@@ -517,7 +529,8 @@ onBeforeUnmount(() => {
 
 .head-chapter {
   overflow: hidden;
-  color: #a8a8a8;
+  color: inherit;
+  opacity: 0.75;
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;

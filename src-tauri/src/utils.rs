@@ -1,17 +1,46 @@
 use std::{
     collections::HashMap,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
-use eyre::OptionExt;
+use eyre::{OptionExt, WrapErr};
 use tauri::AppHandle;
 use tracing::instrument;
 
-use crate::{
-    extensions::AppHandleExt,
-    local_index,
-    types::Comic,
-};
+use crate::{extensions::AppHandleExt, local_index, types::Comic};
+
+/// 仅缺失时使用默认值，避免读失败后把原文件覆盖成空数据。
+pub fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> eyre::Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .wrap_err_with(|| format!("解析 `{}` 失败", path.display())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(err) => Err(err).wrap_err_with(|| format!("读取 `{}` 失败", path.display())),
+    }
+}
+
+/// 在目标目录内完成写入再替换。并发保存使用各自的临时文件，不预先删除原件。
+pub fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .wrap_err_with(|| format!("创建 `{}` 失败", tmp.display()))?;
+
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).wrap_err_with(|| format!("保存 `{}` 失败", path.display()));
+    }
+    Ok(())
+}
 
 pub fn filename_filter(s: &str) -> String {
     s.chars()
@@ -42,7 +71,7 @@ pub fn md5_hex(data: &str) -> String {
 /// 收藏夹的三处翻页（全部收藏 / 收藏夹索引）共用这一份
 pub fn page_count(total: i64, per_page: i64) -> i64 {
     if per_page > 0 {
-        (total + per_page - 1) / per_page
+        total / per_page + i64::from(total % per_page > 0)
     } else {
         1
     }
@@ -73,4 +102,27 @@ pub async fn get_comic(app: AppHandle, aid: i64) -> eyre::Result<Comic> {
     let comic = Comic::from_comic_resp_data(&app, comic_resp_data)?;
 
     Ok(comic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_broken_json_are_distinct() {
+        let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        assert!(read_json_or_default::<Vec<i64>>(&path).unwrap().is_empty());
+        std::fs::write(&path, "[").unwrap();
+        assert!(read_json_or_default::<Vec<i64>>(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pages_round_up_without_overflow() {
+        assert_eq!(page_count(0, 10), 0);
+        assert_eq!(page_count(20, 10), 2);
+        assert_eq!(page_count(21, 10), 3);
+        assert_eq!(page_count(21, 0), 1);
+        assert_eq!(page_count(i64::MAX, 2), i64::MAX / 2 + 1);
+    }
 }

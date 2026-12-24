@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,17 +15,11 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 use crate::extensions::AppHandleExt;
 use crate::utils;
-use crate::jm_client::JmClient;
 use crate::responses::{ComicInFavoriteRespData, FavoriteFolderRespData};
 use crate::types::FavoriteSort;
-
-/// 翻页并发数：和 get_all_favorite_comics 保持一致
-const PAGE_CONCURRENCY: usize = 5;
 
 /// 索引里的一本漫画：只留搜索要用的三个字段
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -98,7 +92,13 @@ pub async fn get(app: &AppHandle, folder_id: i64) -> Option<FavoritesFolderIndex
         }
     };
 
-    load_index_file(app, &uid).remove(&folder_id.to_string())
+    match load_index_file(app, &uid) {
+        Ok(mut index) => index.remove(&folder_id.to_string()),
+        Err(err) => {
+            tracing::error!(message = ?err, "读取收藏夹索引失败");
+            None
+        }
+    }
 }
 
 /// 全量扫描该收藏夹的所有页，整层覆盖写入
@@ -114,15 +114,10 @@ pub async fn build(
     remember_account_uid(&first_page.folder_list);
     let uid = account_uid(app).await?;
 
-    let count = first_page.count;
-    let total = first_page
-        .total
-        .parse::<i64>()
-        .wrap_err("将total解析为i64失败")?;
-    let page_count = utils::page_count(total, count);
-
-    let mut comic_resp_datas = first_page.list;
-    comic_resp_datas.extend(fetch_pages(&jm_client, folder_id, 2, page_count).await?);
+    let name = folder_name_of(&first_page.folder_list, folder_id);
+    let comic_resp_datas = jm_client
+        .collect_favorites(folder_id, FavoriteSort::FavoriteTime, first_page)
+        .await?;
     // 页内顺序 + 页码顺序拼起来就是收藏时间倒序
     let comics: Vec<FavoritesIndexComic> = comic_resp_datas
         .into_iter()
@@ -131,7 +126,7 @@ pub async fn build(
 
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
-    let mut index_file = load_index_file(app, &uid);
+    let mut index_file = load_index_file(app, &uid)?;
     let key = folder_id.to_string();
     let old_ids: HashSet<i64> = index_file
         .get(&key)
@@ -141,7 +136,7 @@ pub async fn build(
         .iter()
         .filter(|comic| !old_ids.contains(&comic.id))
         .count();
-    let folder_name = folder_name_of(&first_page.folder_list, folder_id)
+    let folder_name = name
         .or_else(|| index_file.get(&key).map(|index| index.folder_name.clone()))
         .unwrap_or_else(|| format!("收藏夹 {folder_id}"));
 
@@ -183,11 +178,11 @@ pub async fn update(
     // 锁住整个「读-改-写」；翻页请求连同在内，宁可锁粗一点也不丢更新
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
-    let mut index_file = load_index_file(app, &uid);
+    let mut index_file = load_index_file(app, &uid)?;
     let key = folder_id.to_string();
     let old = index_file.remove(&key).unwrap_or_default();
     let folder_name = folder_name_of(&first_page.folder_list, folder_id)
-        .or_else(|| Some(old.folder_name.clone()))
+        .or_else(|| (!old.folder_name.is_empty()).then(|| old.folder_name.clone()))
         .unwrap_or_else(|| format!("收藏夹 {folder_id}"));
 
     let mut known: HashSet<i64> = old.comics.iter().map(|comic| comic.id).collect();
@@ -270,7 +265,7 @@ pub async fn remove_comic(app: &AppHandle, comic_id: i64) -> eyre::Result<()> {
     let uid = account_uid(app).await?;
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
-    let mut index_file = load_index_file(app, &uid);
+    let mut index_file = load_index_file(app, &uid)?;
 
     let mut changed = false;
     for index in index_file.values_mut() {
@@ -298,7 +293,7 @@ pub async fn prune_folders(app: &AppHandle, folder_list: &[FavoriteFolderRespDat
     // 「全部」层不是真实文件夹，索引里也要保留
     valid.insert("0".to_string());
     let _guard = INDEX_WRITE_LOCK.lock().await;
-    let mut index_file = load_index_file(app, &uid);
+    let mut index_file = load_index_file(app, &uid)?;
     let before = index_file.len();
     index_file.retain(|folder_id, _| valid.contains(folder_id));
     if index_file.len() == before {
@@ -354,80 +349,30 @@ fn index_path(app: &AppHandle, uid: &str) -> eyre::Result<PathBuf> {
     Ok(index_dir(app)?.join(format!("favorites-index-{}.json", sanitize_uid(uid)?)))
 }
 
-/// 读索引文件：文件不存在、读不出来、解析失败都返回空索引
-fn load_index_file(app: &AppHandle, uid: &str) -> IndexFile {
-    let Ok(path) = index_path(app, uid) else {
-        return IndexFile::new();
-    };
-    if !path.exists() {
-        return IndexFile::new();
-    }
-
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        tracing::error!(path = %path.display(), "收藏夹索引文件读取失败，按没有索引处理");
-        return IndexFile::new();
-    };
-
-    match serde_json::from_str(&text) {
-        Ok(index_file) => index_file,
-        Err(err) => {
-            tracing::error!(message = %err, path = %path.display(), "收藏夹索引文件解析失败，按没有索引处理");
-            IndexFile::new()
-        }
-    }
+fn load_index_file(app: &AppHandle, uid: &str) -> eyre::Result<IndexFile> {
+    utils::read_json_or_default(&index_path(app, uid)?)
 }
 
 /// 写索引文件：失败由调用方记日志并返回错误
 fn save_index_file(app: &AppHandle, uid: &str, index_file: &IndexFile) -> eyre::Result<()> {
     let path = index_path(app, uid)?;
     let text = serde_json::to_string_pretty(index_file)?;
-    std::fs::write(&path, text)
+    utils::write_file_atomic(&path, &text)
         .wrap_err_with(|| format!("写入收藏夹索引文件失败: {}", path.display()))?;
     Ok(())
 }
 
-/// 并发 5 翻页取 [from, to]，结果按页码拼好
-async fn fetch_pages(
-    jm_client: &JmClient,
-    folder_id: i64,
-    from: i64,
-    to: i64,
-) -> eyre::Result<Vec<ComicInFavoriteRespData>> {
-    let sem = Arc::new(Semaphore::new(PAGE_CONCURRENCY));
-    let mut join_set = JoinSet::new();
-    for page in from..=to {
-        let jm_client = jm_client.clone();
-        let sem = Arc::clone(&sem);
-        join_set.spawn(async move {
-            let _permit = sem.acquire().await?;
-            let resp = jm_client
-                .get_favorite_folder(folder_id, page, FavoriteSort::FavoriteTime)
-                .await?;
-            Ok::<(i64, Vec<ComicInFavoriteRespData>), eyre::Report>((page, resp.list))
-        });
-    }
-
-    let mut pages = Vec::new();
-    while let Some(result) = join_set.join_next().await {
-        let (page, list) = result.map_err(eyre::Report::from)??;
-        pages.push((page, list));
-    }
-    pages.sort_by_key(|(page, _)| *page);
-
-    Ok(pages.into_iter().flat_map(|(_, list)| list).collect())
-}
-
 /// 把扫到的旧条目按顺序对回旧索引：中间被跳过的那些已经不在这层收藏夹里了。
 /// 一旦对不上（旧条目又被重新收藏到了最前），分不清「移除」还是「前移」，返回空表示这次不删。
-fn removed_old_ids(old_comics: &[FavoritesIndexComic], seen_old_ids: &[i64]) -> Vec<i64> {
-    let mut removed = Vec::new();
+fn removed_old_ids(old_comics: &[FavoritesIndexComic], seen_old_ids: &[i64]) -> HashSet<i64> {
+    let mut removed = HashSet::new();
     let mut cursor = 0_usize;
     for id in seen_old_ids {
         let Some(offset) = old_comics[cursor..]
             .iter()
             .position(|comic| comic.id == *id)
         else {
-            return Vec::new();
+            return HashSet::new();
         };
         removed.extend(old_comics[cursor..cursor + offset].iter().map(|comic| comic.id));
         cursor += offset + 1;

@@ -1,9 +1,5 @@
-use std::sync::Arc;
-
 use eyre::eyre;
 use tauri::AppHandle;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tracing::instrument;
 
 use crate::comic_tags::{self, FavoritesTagsSnapshot, FetchComicTagsResult};
@@ -129,7 +125,7 @@ pub async fn sync_favorite_folder(app: AppHandle) -> CommandResult<()> {
     Ok(())
 }
 
-#[allow(clippy::cast_possible_wrap)]#[tauri::command(async)]
+#[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(folder_id = folder_id, sort = ?sort))]
 pub async fn get_all_favorite_comics(
@@ -144,39 +140,10 @@ pub async fn get_all_favorite_comics(
         .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
 
-    let mut comic_resp_datas = first_page.list;
-    let count = first_page.count;
-    let total = first_page
-        .total
-        .parse::<i64>()
+    let comic_resp_datas = jm_client
+        .collect_favorites(folder_id, sort, first_page)
+        .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
-    let page_count = utils::page_count(total, count);
-
-    let sem = Arc::new(Semaphore::new(5));
-    let mut join_set = JoinSet::new();
-    for page in 2..=page_count {
-        let jm_client = jm_client.clone();
-        let sem = sem.clone();
-        let sort = sort.clone();
-        join_set.spawn(async move {
-            let _permit = sem.acquire().await?;
-            jm_client.get_favorite_folder(folder_id, page, sort).await
-        });
-    }
-
-    while let Some(result) = join_set.join_next().await {
-        let page = match result {
-            Ok(Ok(page)) => page,
-            Ok(Err(err)) => return Err(CommandError::from("获取收藏夹失败", err)),
-            Err(err) => {
-                return Err(CommandError::from(
-                    "获取收藏夹失败",
-                    eyre::Report::from(err),
-                ))
-            }
-        };
-        comic_resp_datas.extend(page.list);
-    }
 
     let id_to_dir_map = utils::create_id_to_dir_map(&app)
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
@@ -247,6 +214,21 @@ pub async fn get_favorite_tags(app: AppHandle) -> CommandResult<Vec<String>> {
         .await
         .map_err(|err| CommandError::from("获取收藏标签失败", err))
 }
+
+#[tauri::command]
+#[specta::specta]
+#[instrument(level = "error", skip_all)]
+pub async fn update_favorite_tags(
+    app: AppHandle,
+    tags: Vec<String>,
+    add: bool,
+) -> CommandResult<()> {
+    app.get_jm_client()
+        .update_favorite_tags(&tags, add)
+        .await
+        .map_err(|err| CommandError::from("更新收藏标签失败", err))
+}
+
 /// 收藏夹的标签快照：标签云（按出现次数倒序）+ 已经取到标签的每本漫画
 /// - 纯本地读缓存，不发请求；没缓存过的本不参与统计
 #[tauri::command(async)]
@@ -269,44 +251,6 @@ pub async fn fetch_comic_tags(
     comic_tags::fetch_many(&app, comic_ids, limit)
         .await
         .map_err(|err| CommandError::from("获取漫画标签失败", err))
-}
-
-/// 这些漫画里，标签命中 words 的 id 列表：标签走同一份缓存，缺的先补抓（最多 limit 本）
-/// - 屏蔽词放在后端判断，前端列表接口不带标签也能筛干净
-#[tauri::command(async)]
-#[specta::specta]
-#[instrument(level = "error", skip_all, fields(limit = limit))]
-pub async fn blocked_comic_ids(
-    app: AppHandle,
-    comic_ids: Vec<i64>,
-    words: Vec<String>,
-    limit: usize,
-) -> CommandResult<Vec<i64>> {
-    let words: Vec<String> = words
-        .into_iter()
-        .map(|word| word.trim().to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect();
-    if words.is_empty() || comic_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    // 补标签失败也不影响已有缓存的部分
-    let _ = comic_tags::fetch_many(&app, comic_ids.clone(), limit).await;
-
-    let mut blocked = Vec::new();
-    for comic_id in comic_ids {
-        let Some(own_tags) = comic_tags::cached(&app, comic_id) else {
-            continue;
-        };
-        let hit = own_tags.iter().any(|tag| {
-            let tag = tag.to_lowercase();
-            words.iter().any(|word| tag == *word || tag.contains(word.as_str()))
-        });
-        if hit {
-            blocked.push(comic_id);
-        }
-    }
-    Ok(blocked)
 }
 
 /// 一本漫画的标签：缓存优先（收藏夹标签筛选和多关键词搜索共用这一份缓存）

@@ -1,11 +1,13 @@
 {
   "name": "jmcomic-shelf",
   "private": true,
-  "version": "1.3.2",
+  "version": "1.3.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/regression.test.mjs",
     "build": "vue-tsc --noEmit && vite build",
+    "release:win": "tauri build --no-bundle --ci && pwsh -NoProfile -File scripts/publish-win.ps1",
     "preview": "vite preview",
     "tauri": "tauri"
   },

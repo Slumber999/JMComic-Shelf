@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useOverlayLayer } from './useNavStack.ts'
+import { useTagLibrary } from '../search/useFavoriteTags.ts'
+import FavoriteTagPanel from '../components/FavoriteTagPanel.vue'
 import { computed } from 'vue'
 import {
   GlobalThemeOverrides,
@@ -13,6 +16,16 @@ import {
 import MobileShell from './MobileShell.vue'
 import { locale } from '../i18n.ts'
 import { PROTOCOL_BASE } from '../reader/protocol.ts'
+
+const tagLibrary = useTagLibrary()
+useOverlayLayer(
+  computed({
+    get: () => !!tagLibrary.panel,
+    set: (open) => {
+      if (!open) tagLibrary.panel = undefined
+    },
+  }),
+)
 
 // 临时测量：把每张封面的 Resource Timing（请求开始/结束）回传给 Rust 落盘
 const coverRecords: string[] = []
@@ -79,6 +92,7 @@ const themeOverrides: GlobalThemeOverrides = {
         <n-message-provider :closable="true">
           <n-dialog-provider>
             <mobile-shell />
+            <FavoriteTagPanel mobile />
           </n-dialog-provider>
         </n-message-provider>
       </n-notification-provider>

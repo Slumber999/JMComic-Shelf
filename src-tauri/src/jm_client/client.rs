@@ -977,34 +977,39 @@ impl JmClient {
 
         let first_api_page = (page.max(1) - 1) * PAGES_PER_REQUEST + 1;
 
+        // 滚动列表一旦推进游标就不会再请求前一批，不能静默跳过其中失败的页。
+        let feed = matches!(target, CommentTarget::All | CommentTarget::User(_));
+        let fetch = |page| async move {
+            let result = self.fetch_comment_api_page(target, page).await;
+            if feed && result.is_err() {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                return self.fetch_comment_api_page(target, page).await;
+            }
+            result
+        };
         let (first, second, third) = tokio::join!(
-            self.fetch_comment_api_page(target, first_api_page),
-            self.fetch_comment_api_page(target, first_api_page + 1),
-            self.fetch_comment_api_page(target, first_api_page + 2),
+            fetch(first_api_page),
+            fetch(first_api_page + 1),
+            fetch(first_api_page + 2),
         );
 
-        // 第一页必须成功（total 也取自它）
-        let mut head = first?;
+        let head = first?;
         let total = head.total;
-        let mut list = std::mem::take(&mut head.list);
-
-        // 注意：请求超出最后一页时，官方会把同一页再返回一次，
-        let mut seen: std::collections::HashSet<String> =
-            list.iter().map(|comment| comment.cid.clone()).collect();
-        for extra in [second, third] {
-            let Ok(mut extra_page) = extra else {
-                continue;
+        let mut list = Vec::with_capacity(COMMENT_PAGE_SIZE as usize);
+        let mut seen = std::collections::HashSet::new();
+        for result in [Ok(head), second, third] {
+            let part = match result {
+                Ok(part) => part,
+                Err(err) if feed => return Err(err),
+                Err(_) => continue,
             };
-            for comment in extra_page.list.drain(..) {
+            for comment in part.list {
                 if seen.insert(comment.cid.clone()) {
                     list.push(comment);
                 }
             }
         }
-
-        // 一页最多 30 条
         list.truncate(COMMENT_PAGE_SIZE as usize);
-
         Ok(CommentPage { list, total })
     }
 
@@ -1421,9 +1426,7 @@ impl JmClient {
             .get("list")
             .or_else(|| value.get("data"))
             .unwrap_or(&value);
-        let Some(items) = list.as_array() else {
-            return Ok(Vec::new());
-        };
+        let items = list.as_array().ok_or_else(|| eyre!("收藏标签列表格式异常"))?;
         Ok(items
             .iter()
             .filter_map(|item| {
@@ -1433,6 +1436,34 @@ impl JmClient {
             })
             .collect())
     }
+
+    #[instrument(level = "error", skip_all)]
+    pub async fn update_favorite_tags(&self, tags: &[String], add: bool) -> eyre::Result<()> {
+        if tags.is_empty() || tags.iter().any(|tag| tag.trim().is_empty() || tag.contains(',')) {
+            return Err(eyre!("收藏标签为空或含有分隔符"));
+        }
+        let form = json!({
+            "type": if add { "add" } else { "remove" },
+            "tags": tags.join(","),
+        });
+        let data = self
+            .request_decrypted_data(
+                reqwest::Method::POST,
+                ApiPath::UpdateFavoriteTags,
+                None,
+                Some(form),
+                "更新收藏标签失败",
+                None,
+            )
+            .await?;
+        let response: FavoriteFolderActionRespData =
+            serde_json::from_str(&data).wrap_err("解析收藏标签更新结果失败")?;
+        if response.status != "ok" {
+            return Err(eyre!("更新收藏标签失败: {}", response.msg));
+        }
+        Ok(())
+    }
+
     #[instrument(level = "error", skip_all, fields(aid = aid, folder_id = folder_id))]
     pub async fn move_favorite_to_folder(&self, aid: i64, folder_id: &str) -> eyre::Result<()> {
         let form = json!({

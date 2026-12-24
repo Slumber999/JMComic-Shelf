@@ -20,23 +20,25 @@ const targetKey = computed(() => target.value?.comic?.id ?? target.value?.comicI
 const novelKey = computed(() => novelTarget.value?.nid ?? 0)
 
 let unlisten: (() => void) | undefined
+let disposed = false
 
 onMounted(async () => {
-  // 主窗口发事件时这个窗口可能还没注册监听，所以先取一次当前目标
-  const pending = await commands.getReaderWindowTarget()
-  if (pending !== null && (pending.comic !== null || pending.comicId !== null)) {
-    applyTarget(pending)
-  } else {
-    // 没有漫画目标：可能是主窗口刚要求打开一本小说
-    applyPendingNovel()
-  }
-
-  unlisten = await listen<{ comic: Comic | null; comicId: number | null }>('reader-window-target', ({ payload }) => {
+  // 先订阅再取启动目标，窗口初始化途中收到的新请求优先。
+  let received = false
+  const stop = await listen<{ comic: Comic | null; comicId: number | null }>('reader-window-target', ({ payload }) => {
+    received = true
     applyTarget(payload)
   })
+  if (disposed) return stop()
+  unlisten = stop
+  const pending = await commands.getReaderWindowTarget()
+  if (disposed || received) return
+  if (pending) applyTarget(pending)
+  else applyPendingNovel()
 })
 
 onUnmounted(() => {
+  disposed = true
   unlisten?.()
 })
 
@@ -81,9 +83,5 @@ function applyPendingNovel() {
     v-model:showing="showing"
     :comic="target.comic"
     :comic-id="target.comicId" />
-  <novel-reader
-    v-else-if="novelTarget !== undefined"
-    :key="novelKey"
-    v-model:showing="showing"
-    :target="novelTarget" />
+  <novel-reader v-else-if="novelTarget !== undefined" :key="novelKey" v-model:showing="showing" :target="novelTarget" />
 </template>

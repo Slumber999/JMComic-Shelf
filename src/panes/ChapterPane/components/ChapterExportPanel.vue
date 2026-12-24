@@ -1,19 +1,13 @@
 <script setup lang="tsx">
+import { enqueuePdf } from '../../../pdfTasks.ts'
 import { SelectionArea } from '@viselect/vue'
+import ExportActions from '../../../components/ExportActions.vue'
 import { showError } from '../../../errors.ts'
-import { PropType, ref } from 'vue'
+import { computed, PropType, ref } from 'vue'
 import { ChapterInfo, commands } from '../../../bindings.ts'
 import { useStore } from '../../../store.ts'
 import { useI18n } from '../../../i18n.ts'
-import {
-  NButton,
-  NDropdown,
-  NIcon,
-  NPopover,
-  NRadioButton,
-  NRadioGroup,
-  useMessage,
-} from 'naive-ui'
+import { NButton, NDropdown, NIcon, NPopover, NRadioButton, NRadioGroup, useMessage } from 'naive-ui'
 import { ChapterPaneMode } from '../ChapterPane.vue'
 import { PhPalette } from '@phosphor-icons/vue'
 import { isDownloadedChapter, useChapterCheckbox } from '../useChapterCheckbox.ts'
@@ -65,9 +59,10 @@ const {
 })
 
 /// 勾选且当前可选的章节：正在下载 / 正在导出的不算
+const single = computed(() => chapterInfos.value.length === 1)
 function checkedSelectableChapters(): ChapterInfo[] {
   return chapterInfos.value.filter(
-    (chapter) => isChapterSelectable(chapter) && checkedIds.value.has(chapter.chapterId),
+    (chapter) => isChapterSelectable(chapter) && (single.value || checkedIds.value.has(chapter.chapterId)),
   )
 }
 
@@ -77,28 +72,19 @@ async function exportPdf() {
   }
 
   const checked = checkedSelectableChapters()
-  // pdf 只能从本地图片生成，没下载的章节跳过
-  const downloaded = checked.filter(isDownloadedChapter)
-  const skipped = checked.length - downloaded.length
+  if (!checked.length) return
+  message.info(t('exportProgress.pdfQueued'))
+  const chapterIds = checked.map((chapter) => chapter.chapterId)
 
-  if (downloaded.length === 0) {
-    if (skipped > 0) {
-      message.warning(t('chapterExport.pdfNoDownloaded'))
-    }
-    return
-  }
-  if (skipped > 0) {
-    message.warning(t('chapterExport.pdfSkipped', { count: skipped }))
-  }
-
-  const chapterIds = downloaded.map((chapter) => chapter.chapterId)
-
-  store.showProgressesTab('uncompleted')
   chapterIds.forEach((id) => exportingChapterIds.value.add(id))
 
-  const result = await commands.exportPdfChapters(store.pickedComic, chapterIds)
+  const comic = store.pickedComic
+  const result =
+    comic.isDownloaded === false && comic.comicDownloadDir
+      ? await enqueuePdf(comic, { source: 'ExportDir', ids: chapterIds, split: true })
+      : await enqueuePdf(comic, { ids: chapterIds })
   if (result.status === 'error') {
-    console.error(result.error)
+    showError(result.error)
     chapterIds.forEach((id) => exportingChapterIds.value.delete(id))
     return
   }
@@ -118,10 +104,10 @@ async function exportCbz() {
   }
 
   // 已下载的用本地图片导出；还没下载的直接免下载直出（不落下载目录）
+  message.info(t('mobile.exportStarted'))
   const downloadedIds = checked.filter(isDownloadedChapter).map((chapter) => chapter.chapterId)
   const directIds = checked.filter((chapter) => !isDownloadedChapter(chapter)).map((chapter) => chapter.chapterId)
 
-  store.showProgressesTab('uncompleted')
   checked.forEach((chapter) => exportingChapterIds.value.add(chapter.chapterId))
 
   if (downloadedIds.length > 0) {
@@ -148,61 +134,68 @@ async function exportCbz() {
 </script>
 
 <template>
-  <div v-if="store.pickedComic !== undefined" class="flex-1 flex flex-col overflow-auto">
+  <div v-if="store.pickedComic !== undefined" class="flex flex-col overflow-auto">
     <div class="flex items-center select-none pt-2 gap-1 px-2">
-      <n-radio-group v-model:value="chapterPaneMode" size="small">
-        <n-radio-button value="download">{{ t('chapterExport.tabDownload') }}</n-radio-button>
-        <n-radio-button value="export">{{ t('chapterExport.tabExport') }}</n-radio-button>
-      </n-radio-group>
-      <n-popover placement="bottom" trigger="hover" raw>
-        <template #trigger>
-          <n-icon class="ml-1 cursor-help" size="22"><PhPalette /></n-icon>
-        </template>
-        <div class="flex flex-col gap-1 text-xs leading-5 bg-white p-2 rounded-lg">
-          <div class="flex items-center gap-2">
-            <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-orange bg-orange-1" />
-            <span>{{ t('chapterExport.legendPdf') }}</span>
+      <template v-if="!single">
+        <n-radio-group v-model:value="chapterPaneMode" size="small">
+          <n-radio-button value="download">{{ t('chapterExport.tabDownload') }}</n-radio-button>
+          <n-radio-button value="export">{{ t('chapterExport.tabExport') }}</n-radio-button>
+        </n-radio-group>
+        <n-popover placement="bottom" trigger="hover" raw>
+          <template #trigger>
+            <n-icon class="ml-1 cursor-help" size="22"><PhPalette /></n-icon>
+          </template>
+          <div class="flex flex-col gap-1 text-xs leading-5 bg-white p-2 rounded-lg">
+            <div class="flex items-center gap-2">
+              <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-orange bg-orange-1" />
+              <span>{{ t('chapterExport.legendPdf') }}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-fuchsia bg-fuchsia-1" />
+              <span>{{ t('chapterExport.legendCbz') }}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-indigo bg-indigo-2" />
+              <span>{{ t('chapterExport.legendBoth') }}</span>
+            </div>
+            <div class="border-t border-gray-2 pt-1 text-gray-500">
+              {{ t('chapterExport.legendHint') }}
+            </div>
           </div>
-          <div class="flex items-center gap-2">
-            <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-fuchsia bg-fuchsia-1" />
-            <span>{{ t('chapterExport.legendCbz') }}</span>
-          </div>
-          <div class="flex items-center gap-2">
-            <span class="h-3.5 w-3.5 shrink-0 rounded border border-solid border-indigo bg-indigo-2" />
-            <span>{{ t('chapterExport.legendBoth') }}</span>
-          </div>
-          <div class="border-t border-gray-2 pt-1 text-gray-500">
-            {{ t('chapterExport.legendHint') }}
-          </div>
+        </n-popover>
+        <n-button class="ml-auto" size="small" @click="props.reload">{{ t('common.refresh') }}</n-button>
+      </template>
+      <ExportActions :disabled="!checkedSelectableChapters().length" @cbz="exportCbz" @pdf="exportPdf" />
+    </div>
+
+    <template v-if="!single">
+      <SelectionArea
+        ref="selectionAreaRef"
+        :options="selectionOptions"
+        @move="updateSelectedIds"
+        @start="unselectAll" />
+
+      <div
+        class="chapter-export-pane-selection-container box-border p-2 overflow-auto h-full"
+        @contextmenu="showDropdown">
+        <div class="grid grid-cols-3 gap-1.5 w-full">
+          <ChapterCheckbox
+            v-for="(chapter, index) in chapterInfos"
+            :key="chapter.chapterId"
+            :chapter="chapter"
+            :index="index" />
         </div>
-      </n-popover>
-      <n-button class="ml-auto" size="small" @click="props.reload">{{ t('common.refresh') }}</n-button>
-      <n-button size="small" type="primary" @click="exportCbz">{{ t('downloaded.exportCbz') }}</n-button>
-      <n-button size="small" type="primary" @click="exportPdf">{{ t('downloaded.exportPdf') }}</n-button>
-    </div>
-
-    <SelectionArea ref="selectionAreaRef" :options="selectionOptions" @move="updateSelectedIds" @start="unselectAll" />
-
-    <div
-      class="chapter-export-pane-selection-container box-border p-2 overflow-auto h-full"
-      @contextmenu="showDropdown">
-      <div class="grid grid-cols-3 gap-1.5 w-full">
-        <ChapterCheckbox
-          v-for="(chapter, index) in chapterInfos"
-          :key="chapter.chapterId"
-          :chapter="chapter"
-          :index="index" />
       </div>
-    </div>
 
-    <n-dropdown
-      placement="bottom-start"
-      trigger="manual"
-      :x="dropdownX"
-      :y="dropdownY"
-      :options="dropdownOptions"
-      :show="dropdownShowing"
-      :on-clickoutside="() => (dropdownShowing = false)" />
+      <n-dropdown
+        placement="bottom-start"
+        trigger="manual"
+        :x="dropdownX"
+        :y="dropdownY"
+        :options="dropdownOptions"
+        :show="dropdownShowing"
+        :on-clickoutside="() => (dropdownShowing = false)" />
+    </template>
   </div>
 </template>
 

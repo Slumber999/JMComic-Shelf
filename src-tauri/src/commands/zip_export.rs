@@ -8,8 +8,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::events::ExportPdfEvent;
 use eyre::{eyre, OptionExt, WrapErr};
 use tauri::AppHandle;
+use tauri_specta::Event;
 use tracing::instrument;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -48,7 +50,6 @@ pub fn export_comic_zip(
         .map_err(|err| CommandError::from("导出zip失败", err))
 }
 
-
 /// 导出单本 PDF：和 zip 同一套落点（桌面下载目录 / 安卓公共 Download）
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command(async)]
@@ -60,9 +61,15 @@ pub fn export_comic_pdf(
     source: LocalLibrarySource,
     chapter_ids: Vec<i64>,
     split: bool,
+    task_id: String,
 ) -> CommandResult<Vec<String>> {
-    export_comic_pdf_inner(&app, comic_id, source, &chapter_ids, split)
-        .map_err(|err| CommandError::from("导出pdf失败", err))
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| export_comic_pdf_inner(&app, comic_id, source, &chapter_ids, split, &task_id))
+            .join()
+            .unwrap_or_else(|_| Err(eyre!("PDF 导出线程异常")))
+    })
+    .map_err(|err| CommandError::from("导出pdf失败", err))
 }
 
 fn export_comic_pdf_inner(
@@ -71,6 +78,7 @@ fn export_comic_pdf_inner(
     source: LocalLibrarySource,
     chapter_ids: &[i64],
     split: bool,
+    task_id: &str,
 ) -> eyre::Result<Vec<String>> {
     let (comic_dir, comic_name) = match source {
         LocalLibrarySource::DownloadDir => local_index::comic_dir_and_name(app, comic_id),
@@ -80,20 +88,40 @@ fn export_comic_pdf_inner(
 
     let comic = crate::types::Comic::from_metadata(&comic_dir.join("元数据.json"))
         .wrap_err("读取漫画元数据失败")?;
+    let downloaded = local_index::comic_dir_and_name(app, comic_id)
+        .and_then(|(dir, _)| crate::types::Comic::from_metadata(&dir.join("元数据.json")).ok());
     let wanted: Vec<&crate::types::ChapterInfo> = comic
         .chapter_infos
         .iter()
         .filter(|chapter| chapter_ids.is_empty() || chapter_ids.contains(&chapter.chapter_id))
-        .filter(|chapter| {
-            chapter
-                .chapter_download_dir
+        .map(|c| {
+            downloaded
                 .as_ref()
-                .is_some_and(|dir| !list_images(dir).is_empty())
+                .and_then(|book| {
+                    book.chapter_infos.iter().find(|local| {
+                        local.chapter_id == c.chapter_id && local.is_downloaded == Some(true)
+                    })
+                })
+                .unwrap_or(c)
         })
         .collect();
     if wanted.is_empty() {
-        return Err(eyre!("选中的章节还没有下载图片，无法导出 PDF"));
+        return Err(eyre!("没有可导出的章节"));
     }
+
+    let _ = ExportPdfEvent::CreateStart {
+        uuid: task_id.to_owned(),
+        comic_title: comic_name.clone(),
+        total: wanted.len() as u32,
+    }
+    .emit(app);
+    let progress = |current: usize| {
+        let _ = ExportPdfEvent::CreateProgress {
+            uuid: task_id.to_owned(),
+            current: current as u32,
+        }
+        .emit(app);
+    };
 
     let download_dir = {
         let config = app.get_config();
@@ -104,29 +132,38 @@ fn export_comic_pdf_inner(
         .wrap_err(format!("创建目录`{}`失败", download_dir.display()))?;
 
     let display_name = utils::filename_filter(&comic_name);
-    let temp_dir = download_dir.join(format!(".pdf-temp-{comic_id}-{}", std::process::id()));
-    std::fs::create_dir_all(&temp_dir)
-        .wrap_err(format!("创建临时目录`{}`失败", temp_dir.display()))?;
-
+    let scratch = crate::export::PdfScratch::new(&download_dir)?;
+    let temp_dir = scratch.path();
     let result = (|| -> eyre::Result<Vec<String>> {
         if split {
             let mut paths = Vec::new();
             for chapter in &wanted {
-                let dir = chapter.chapter_download_dir.as_ref().ok_or_eyre("章节没有下载目录")?;
+                let pages = crate::export::chapter_images(app, chapter, task_id)?;
                 let name = format!("{}.pdf", utils::filename_filter(&chapter.chapter_title));
                 let local = temp_dir.join(&name);
-                crate::export::create_pdf(list_images(dir), &local)?;
+                crate::export::create_pdf(pages.paths, &local)?;
                 let folder = format!("禁漫书架/{display_name}");
                 paths.push(publish_pdf(app, &local, &name, &folder)?);
+                progress(paths.len());
             }
             Ok(paths)
         } else {
-            let mut images = Vec::new();
-            for chapter in &wanted {
-                if let Some(dir) = chapter.chapter_download_dir.as_ref() {
-                    images.extend(list_images(dir));
-                }
+            let pages = wanted
+                .iter()
+                .enumerate()
+                .map(|(index, c)| {
+                    let pages = crate::export::chapter_images(app, c, task_id)?;
+                    progress(index + 1);
+                    Ok(pages)
+                })
+                .collect::<eyre::Result<Vec<_>>>()?;
+            let _ = ExportPdfEvent::MergeStart {
+                uuid: task_id.to_owned(),
+                comic_title: comic_name.clone(),
+                total: 1,
             }
+            .emit(app);
+            let images = pages.iter().flat_map(|p| p.paths.iter().cloned()).collect();
             let name = format!("{comic_id}-{display_name}.pdf");
             let local = temp_dir.join(&name);
             crate::export::create_pdf(images, &local)?;
@@ -134,7 +171,6 @@ fn export_comic_pdf_inner(
         }
     })();
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
     result
 }
 
@@ -152,11 +188,14 @@ fn publish_pdf(app: &AppHandle, local: &Path, name: &str, sub_dir: &str) -> eyre
         let config = config.read();
         config.download_dir.clone()
     };
-    let dir = if sub_dir.is_empty() { download_dir } else { download_dir.join(sub_dir) };
+    let dir = if sub_dir.is_empty() {
+        download_dir
+    } else {
+        download_dir.join(sub_dir)
+    };
     std::fs::create_dir_all(&dir).wrap_err(format!("创建目录`{}`失败", dir.display()))?;
     let dst = dir.join(name);
-    std::fs::copy(local, &dst)
-        .wrap_err(format!("复制 PDF 到`{}`失败", dst.display()))?;
+    std::fs::copy(local, &dst).wrap_err(format!("复制 PDF 到`{}`失败", dst.display()))?;
     Ok(dst.to_string_lossy().to_string())
 }
 
@@ -289,10 +328,8 @@ fn write_zip(tmp_path: &Path, chapters: &[ZipChapter]) -> eyre::Result<usize> {
                         .wrap_err("写入zip条目失败")?;
                     let mut image = std::fs::File::open(path)
                         .wrap_err(format!("打开图片`{}`失败", path.display()))?;
-                    std::io::copy(&mut image, &mut writer).wrap_err(format!(
-                        "写入图片`{}`失败",
-                        path.display()
-                    ))?;
+                    std::io::copy(&mut image, &mut writer)
+                        .wrap_err(format!("写入图片`{}`失败", path.display()))?;
                     written += 1;
                 }
             }
@@ -378,10 +415,8 @@ mod tests {
     /// 端到端：章节做文件夹，章内图片按自然序（2.jpg 在 10.jpg 前）
     #[test]
     fn write_zip_should_group_chapters_into_folders() {
-        let root = std::env::temp_dir().join(format!(
-            "jmcomic-shelf-zip-export-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jmcomic-shelf-zip-export-{}", uuid::Uuid::new_v4()));
         let comic_dir = root.join("漫画A");
         std::fs::create_dir_all(comic_dir.join("第1话")).unwrap();
         std::fs::create_dir_all(comic_dir.join("第2话")).unwrap();
@@ -432,7 +467,11 @@ pub(crate) mod downloads {
     const SINK_SIG: &str = "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;";
 
     /// 成功返回人类可读的 `Download/禁漫书架/{文件名}`（app 拿不到真实绝对路径）；API < 29 或失败返回 None
-    pub fn publish_to_downloads(zip_path: &Path, display_name: &str, sub_dir: &str) -> Option<String> {
+    pub fn publish_to_downloads(
+        zip_path: &Path,
+        display_name: &str,
+        sub_dir: &str,
+    ) -> Option<String> {
         // ndk-context 由 wry 在 Activity 启动时写入；拿不到就当 MediaStore 不可用，直接回退
         let android_context = ndk_context::android_context();
         let vm = unsafe { JavaVM::from_raw(android_context.vm().cast()) }.ok()?;

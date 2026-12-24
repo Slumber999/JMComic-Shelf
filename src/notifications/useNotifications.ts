@@ -21,39 +21,55 @@ function pickLatestNotification(list: NotificationItem[]): NotificationItem | un
   return latest
 }
 
-/// 拉最新一条通知：未登录直接清空，不发请求
+let refreshSeq = 0
+let owner: string | undefined
+
 async function refreshNotifications() {
   const store = useStore()
-  if (store.userProfile === undefined) {
-    notification.value = undefined
-    return
-  }
+  const uid = store.userProfile?.uid
+  const seq = ++refreshSeq
+  if (owner !== uid) notification.value = undefined
+  owner = uid
+  if (uid === undefined) return
 
-  const result = await commands.getNotifications()
-  if (result.status === 'error') {
-    console.error(result.error)
-    return
+  try {
+    const result = await commands.getNotifications()
+    if (seq !== refreshSeq || store.userProfile?.uid !== uid) return
+    if (result.status === 'error') {
+      console.error(result.error)
+      return
+    }
+    const latest = pickLatestNotification(result.data.list ?? [])
+    // 刷新请求可能先于标记已读发出，保留已经确认的已读状态。
+    if (latest && latest.id === notification.value?.id && notification.value.read) latest.read = true
+    notification.value = latest
+  } catch (error) {
+    console.error(error)
   }
-  notification.value = pickLatestNotification(result.data.list ?? [])
 }
 
-/// 标记最新一条为已读：成功后全局 read 置 true，工具栏红点立即消失
 async function markNotificationRead(): Promise<boolean> {
+  const store = useStore()
   const current = notification.value
-  if (current === undefined || current.read !== false || markingRead.value) {
-    return false
-  }
+  const uid = store.userProfile?.uid
+  if (uid === undefined || owner !== uid || current?.read !== false || markingRead.value) return false
 
   markingRead.value = true
-  const result = await commands.markNotificationRead(current.id)
-  markingRead.value = false
-  if (result.status === 'error') {
-    showError(result.error)
+  try {
+    const result = await commands.markNotificationRead(current.id)
+    if (owner !== uid || store.userProfile?.uid !== uid) return false
+    if (result.status === 'error') {
+      showError(result.error)
+      return false
+    }
+    if (notification.value?.id === current.id) notification.value.read = true
+    return true
+  } catch (error) {
+    console.error(error)
     return false
+  } finally {
+    markingRead.value = false
   }
-
-  notification.value = { ...current, read: true }
-  return true
 }
 
 export function useNotifications() {

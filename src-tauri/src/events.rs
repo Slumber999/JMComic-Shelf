@@ -42,33 +42,6 @@ pub enum DownloadEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
 #[serde(tag = "event", content = "data")]
-pub enum DownloadAllFavoritesEvent {
-    #[serde(rename_all = "camelCase")]
-    GetFavoritesStart,
-
-    #[serde(rename_all = "camelCase")]
-    GetComicsProgress { current: i64, total: i64 },
-
-    #[serde(rename_all = "camelCase")]
-    StartCreateDownloadTasks {
-        comic_id: i64,
-        comic_title: String,
-        current: i64,
-        total: i64,
-    },
-
-    #[serde(rename_all = "camelCase")]
-    CreatingDownloadTask { comic_id: i64, current: i64 },
-
-    #[serde(rename_all = "camelCase")]
-    EndCreateDownloadTasks { comic_id: i64 },
-
-    #[serde(rename_all = "camelCase")]
-    GetComicsEnd,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
-#[serde(tag = "event", content = "data")]
 pub enum UpdateDownloadedComicsEvent {
     #[serde(rename_all = "camelCase")]
     GetComicStart { total: i64 },
@@ -155,6 +128,11 @@ pub enum ExportPdfEvent {
     },
     #[serde(rename_all = "camelCase")]
     CreateProgress { uuid: String, current: u32 },
+    Images {
+        uuid: String,
+        current: u32,
+        total: u32,
+    },
     #[serde(rename_all = "camelCase")]
     CreateError { uuid: String },
     #[serde(rename_all = "camelCase")]
@@ -180,23 +158,6 @@ pub enum ExportPdfEvent {
         comic_id: i64,
         chapter_export_dir: PathBuf,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
-#[serde(tag = "event", content = "data")]
-pub enum ExportQuickReaderEvent {
-    #[serde(rename_all = "camelCase")]
-    Start { total: usize },
-    #[serde(rename_all = "camelCase")]
-    Progress {
-        current: usize,
-        total: usize,
-        indicator: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    End { dir: PathBuf },
-    #[serde(rename_all = "camelCase")]
-    Error { message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]

@@ -1,10 +1,7 @@
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use crate::types::{DownloadFormat, ProxyMode};
-use eyre::WrapErr;
+use crate::utils::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
@@ -75,72 +72,74 @@ pub struct Config {
 impl Config {
     pub fn new(app: &AppHandle) -> eyre::Result<Self> {
         let app_data_dir = app.path().app_data_dir()?;
-        let config_path = app_data_dir.join("config.json");
+        let config = Self::load_from_dir(&app_data_dir)?;
+        #[cfg(desktop)]
+        let config = config.with_desktop_defaults(&Self::default(&app_data_dir));
+        Ok(config)
+    }
 
-        let config = if config_path.exists() {
-            match std::fs::read_to_string(&config_path) {
-                Ok(config_string) => match serde_json::from_str(&config_string) {
-                    // 如果能够直接解析为Config，则直接返回
-                    Ok(config) => config,
-                    // 字段缺失还能当版本升级处理；只有 JSON 本身解析不出来才算坏文件
-                    Err(_) => match Config::try_merge_config(&config_string, &app_data_dir) {
-                        Some(config) => config,
-                        None => Config::recover_from_broken_file(&config_path, &app_data_dir),
-                    },
-                },
-                // 读不出来（权限、编码、半截文件）同样按坏文件处理
-                Err(err) => {
-                    tracing::error!(message = %err, path = %config_path.display(), "读取配置文件失败");
-                    Config::recover_from_broken_file(&config_path, &app_data_dir)
+    // 在下载管理器创建信号量之前应用与移动端相同的默认策略。
+    #[cfg(desktop)]
+    fn with_desktop_defaults(mut self, defaults: &Self) -> Self {
+        self.should_download_cover = true;
+        self.chapter_concurrency = defaults.chapter_concurrency;
+        self.img_concurrency = defaults.img_concurrency;
+        self.create_pdf_concurrency = defaults.create_pdf_concurrency;
+        self.chapter_download_interval_sec = defaults.chapter_download_interval_sec;
+        self.img_download_interval_sec = defaults.img_download_interval_sec;
+        self.download_all_favorites_interval_sec = defaults.download_all_favorites_interval_sec;
+        self.update_downloaded_comics_interval_sec = defaults.update_downloaded_comics_interval_sec;
+        self
+    }
+
+    fn load_from_dir(app_data_dir: &Path) -> eyre::Result<Self> {
+        let path = app_data_dir.join("config.json");
+        let config = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                // 已有配置可以直接使用时保留原文件，包括其他版本写入的额外字段。
+                if let Ok(config) = serde_json::from_str(&text) {
+                    return Ok(config);
+                }
+                match Self::try_merge_config(&text, app_data_dir) {
+                    Some(config) => config,
+                    None => return Self::recover_from_broken_file(&path, app_data_dir),
                 }
             }
-        } else {
-            Config::default(&app_data_dir)
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(app_data_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Self::recover_from_broken_file(&path, app_data_dir);
+            }
+            Err(err) => {
+                eprintln!("[config] 读取配置失败（{err}），本次使用默认配置，保留原文件");
+                return Ok(Self::default(app_data_dir));
+            }
         };
-        config.save(app)?;
+        config.write_to(&path)?;
         Ok(config)
     }
 
     pub fn save(&self, app: &AppHandle) -> eyre::Result<()> {
-        let resource_dir = app.path().app_data_dir()?;
-        let config_path = resource_dir.join("config.json");
-        let config_string = serde_json::to_string_pretty(self)?;
-        write_file_atomic(&config_path, &config_string)?;
-        Ok(())
+        self.write_to(&app.path().app_data_dir()?.join("config.json"))
     }
 
-    /// JSON 彻底坏掉时先留一份 `config.json.bak` 再回落默认值，免得下次保存把原文件直接覆盖掉
-    fn recover_from_broken_file(config_path: &Path, app_data_dir: &Path) -> Config {
-        let backup_path = app_data_dir.join("config.json.bak");
-        // Windows 上 rename 不覆盖已存在的目标
-        if backup_path.exists() {
-            let _ = std::fs::remove_file(&backup_path);
-        }
-        // 这一步发生在 logger::init 之前，tracing 还没有 subscriber，所以同时打到 stderr
-        match std::fs::rename(config_path, &backup_path) {
+    fn write_to(&self, path: &Path) -> eyre::Result<()> {
+        write_file_atomic(path, &serde_json::to_string_pretty(self)?)
+    }
+
+    fn recover_from_broken_file(path: &Path, app_data_dir: &Path) -> eyre::Result<Self> {
+        let backup = app_data_dir.join("config.json.bak");
+        let config = Self::default(app_data_dir);
+        // 启动阶段日志尚未初始化。备份失败时保留原文件，只在内存中回落。
+        match std::fs::rename(path, &backup) {
             Ok(()) => {
-                eprintln!(
-                    "[config] 配置文件解析失败，已备份为 {}，本次使用默认配置",
-                    backup_path.display()
-                );
-                tracing::warn!(
-                    path = %backup_path.display(),
-                    "配置文件解析失败，已备份坏文件并回落到默认配置"
-                )
+                eprintln!("[config] 配置文件解析失败，已备份为 {}", backup.display());
+                config.write_to(path)?;
             }
             Err(err) => {
-                eprintln!(
-                    "[config] 配置文件解析失败且备份失败（{}），本次使用默认配置",
-                    err
-                );
-                tracing::warn!(
-                    message = %err,
-                    path = %config_path.display(),
-                    "配置文件解析失败且备份失败，已回落到默认配置"
-                )
+                eprintln!("[config] 备份失败（{err}），本次使用默认配置，保留原文件");
             }
         }
-        Config::default(app_data_dir)
+        Ok(config)
     }
 
     pub fn get_api_domain(&self) -> String {
@@ -215,28 +214,6 @@ impl Config {
             language: Language::default(),
         }
     }
-}
-
-fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
-    let tmp_path = path.with_extension("json.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp_path)
-            .wrap_err(format!("创建文件`{}`失败", tmp_path.display()))?;
-        file.write_all(contents.as_bytes())
-            .wrap_err(format!("写入`{}`失败", tmp_path.display()))?;
-        file.sync_all()
-            .wrap_err(format!("同步`{}`失败", tmp_path.display()))?;
-    }
-    // Windows 上 rename 不覆盖已存在的目标
-    if path.exists() {
-        std::fs::remove_file(path).wrap_err(format!("删除旧文件`{}`失败", path.display()))?;
-    }
-    std::fs::rename(&tmp_path, path).wrap_err(format!(
-        "将`{}`重命名为`{}`失败",
-        tmp_path.display(),
-        path.display()
-    ))?;
-    Ok(())
 }
 
 /// 界面语言：值与前端 i18n 的 Locale 一一对应
@@ -338,7 +315,7 @@ mod tests {
         write_file_atomic(&path, "{\"a\":1}").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -351,7 +328,66 @@ mod tests {
         write_file_atomic(&path, "new").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn desktop_uses_default_transfer_policy_and_preserves_paths() {
+        let dir = std::path::Path::new("test");
+        let defaults = Config::default(dir);
+        let mut saved = Config::default(dir);
+        saved.should_download_cover = false;
+        saved.chapter_concurrency = 1;
+        saved.img_concurrency = 1;
+        saved.chapter_download_interval_sec = 20;
+        saved.download_dir = dir.join("custom");
+        let config = saved.with_desktop_defaults(&defaults);
+        assert!(config.should_download_cover);
+        assert_eq!(config.chapter_concurrency, defaults.chapter_concurrency);
+        assert_eq!(config.img_concurrency, defaults.img_concurrency);
+        assert_eq!(config.chapter_download_interval_sec, 0);
+        assert_eq!(config.download_dir, dir.join("custom"));
+    }
+
+    #[test]
+    fn failed_replace_keeps_destination_and_cleans_up() {
+        let dir = temp_dir();
+        let path = dir.join("config.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_file_atomic(&path, "new").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_preserves_valid_config_and_backs_up_invalid_json() {
+        let dir = temp_dir();
+        let path = dir.join("config.json");
+        let mut json = serde_json::to_value(Config::default(&dir)).unwrap();
+        json["extra"] = serde_json::json!(true);
+        let text = json.to_string();
+        std::fs::write(&path, &text).unwrap();
+        Config::load_from_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        std::fs::write(&path, "{").unwrap();
+        Config::load_from_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("config.json.bak")).unwrap(), "{");
+        serde_json::from_slice::<Config>(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_backup_preserves_broken_config() {
+        let dir = temp_dir();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{").unwrap();
+        std::fs::create_dir(dir.join("config.json.bak")).unwrap();
+        Config::load_from_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -4,6 +4,7 @@ let tagsExpandedInSession = false
 </script>
 
 <script setup lang="ts">
+import { enqueuePdf } from '../../pdfTasks.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhArrowClockwise, PhArrowsDownUp, PhBooks, PhSquaresFour, PhTag } from '@phosphor-icons/vue'
 import { useDialog, useMessage } from 'naive-ui'
@@ -83,7 +84,7 @@ const tagsExpanded = ref(tagsExpandedInSession)
 watch(tagsExpanded, (value) => {
   tagsExpandedInSession = value
 })
-const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, setAll, exit } =
+const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit } =
   useSelection()
 const {
   exporting: zipExporting,
@@ -367,10 +368,6 @@ function onCardLongPress(comic: Comic) {
   enter(comic.id)
 }
 
-function selectAll() {
-  setAll(filteredComics.value.map((comic) => comic.id))
-}
-
 /// 删除不可撤销：先确认，再逐本调用后端的删除命令（会直接删磁盘目录）
 function confirmDelete() {
   if (selectedCount.value === 0 || deleting.value) {
@@ -436,16 +433,16 @@ let pdfSheetResolve: ((value: { ids: number[]; split: boolean } | undefined) => 
 
 /// 章节选择用详情页那套底部弹窗；多一个「合并/拆分」选择器
 function pickPdfChapters(comic: Comic): Promise<{ ids: number[]; split: boolean } | undefined> {
-  const downloaded = comic.chapterInfos.filter((chapter) => chapter.isDownloaded === true)
-  if (downloaded.length === 0) {
+  const chapters = comic.chapterInfos
+  if (chapters.length === 0) {
     return Promise.resolve({ ids: [], split: false })
   }
-  if (downloaded.length === 1) {
-    return Promise.resolve({ ids: [downloaded[0].chapterId], split: false })
+  if (chapters.length === 1) {
+    return Promise.resolve({ ids: [chapters[0].chapterId], split: false })
   }
 
   pdfSheetComic.value = comic
-  pdfSheetDefault.value = downloaded.map((chapter) => chapter.chapterId)
+  pdfSheetDefault.value = chapters.map((chapter) => chapter.chapterId)
   pdfSplitMode.value = false
   pdfSheetShowing.value = true
   return new Promise((resolve) => {
@@ -493,43 +490,41 @@ async function exportSelectedPdf() {
     exit()
     return
   }
+  const source = store.localLibrarySource
+  const jobs = []
   pdfExporting.value = true
   pdfTotal.value = targets.length
   pdfDone.value = 0
+  try {
+    for (const comic of targets) {
+      const choice = await pickPdfChapters(comic)
+      if (!choice) break
+      jobs.push({ name: comic.name, split: choice.split, job: enqueuePdf(comic, { source, ...choice }) })
+      pdfDone.value++
+    }
+  } finally {
+    pdfExporting.value = false
+  }
+  if (!jobs.length) return
+  exit()
+  message.info(t('exportProgress.pdfQueued'))
   let exported = 0
   let failed = 0
   let lastPath = ''
   let lastSplit = false
   let lastName = ''
   let fileCount = 0
-  let cancelled = false
-  for (const comic of targets) {
-    const choice = await pickPdfChapters(comic)
-    if (choice === undefined) {
-      cancelled = true
-      break
-    }
-    const result = await commands.exportComicPdf(
-      comic.id,
-      store.localLibrarySource,
-      choice.ids,
-      choice.split,
-    )
+  for (const { job, name, split } of jobs) {
+    const result = await job
     if (result.status === 'error') {
-      failed += 1
-      console.error(result.error)
+      failed++
     } else {
-      exported += 1
-      lastPath = result.data.length > 0 ? result.data[result.data.length - 1] : ''
-      lastSplit = choice.split
-      lastName = comic.name
+      exported++
+      lastPath = result.data[result.data.length - 1] ?? ''
+      lastSplit = split
+      lastName = name
       fileCount += result.data.length
     }
-    pdfDone.value = exported + failed
-  }
-  pdfExporting.value = false
-  if (cancelled && exported === 0 && failed === 0) {
-    return
   }
 
   // 和 zip 同一套提示：说明落到了 下载/{name}，还是应用下载目录的完整路径
@@ -558,9 +553,6 @@ async function exportSelectedPdf() {
     message.warning(summary, { duration: 10000 })
   } else {
     message.success(summary, { duration: 10000 })
-  }
-  if (exported > 0) {
-    exit()
   }
 }
 
@@ -659,10 +651,11 @@ onBeforeUnmount(() => {
               ? t('mobile.zipExporting', { done: zipDone, total: zipTotal })
               : ''
       "
+      :disabled="deleting || zipExporting || pdfExporting"
+      :page-count="pageComics.length"
+      @page="selectPage(pageComics.map(comic => comic.id), $event)"
+      @clear="clearSelection"
       @cancel="exit">
-      <button type="button" :disabled="deleting || zipExporting || pdfExporting" @click="selectAll">
-        {{ t('mobile.selectAll') }}
-      </button>
       <button
         class="primary"
         type="button"
@@ -670,9 +663,7 @@ onBeforeUnmount(() => {
         @click="exportSelectedZip">
         {{ t('mobile.zipExport') }}
       </button>
-      <!-- PDF 要由下载目录里的图片生成；导出目录只有 cbz，不显示这个按钮 -->
       <button
-        v-if="store.localLibrarySource === 'DownloadDir'"
         class="primary"
         type="button"
         :disabled="deleting || zipExporting || pdfExporting"
@@ -691,7 +682,6 @@ onBeforeUnmount(() => {
       :chapters="pdfSheetChapters"
       :default-selected="pdfSheetDefault"
       :comic-name="pdfSheetComic?.name"
-      only-downloaded
       @confirm="onPdfChaptersChosen">
       <template #extra>
         <div class="pdf-mode">

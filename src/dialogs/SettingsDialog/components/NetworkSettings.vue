@@ -5,6 +5,7 @@ import { useStore } from '../../../store.ts'
 import { ApiLineProbeResult, ImageLineProbeResult, commands } from '../../../bindings.ts'
 import {
   NButton,
+  NSelect,
   NInput,
   NInputGroup,
   NInputGroupLabel,
@@ -16,13 +17,17 @@ import {
 } from 'naive-ui'
 import { useI18n } from '../../../i18n.ts'
 
-/// 手机端没有调整下载速度的意义：可选隐藏并发数与各类等待间隔，桌面默认不隐藏
-defineProps<{ hideDownloadSpeed?: boolean }>()
-
 const store = useStore()
 const { t } = useI18n()
 
 const message = useMessage()
+const lines = computed(() => [
+  ...Array.from({ length: 6 }, (_, i) => ({
+    label: t('settings.network.line', { index: i + 1 }),
+    value: 'Domain' + (i + 1),
+  })),
+  { label: t('settings.network.custom'), value: 'Custom' },
+])
 
 const proxyHost = ref<string>(store.config?.proxyHost ?? '')
 const customApiDomain = ref<string>(store.config?.customApiDomain ?? '')
@@ -104,86 +109,8 @@ onMounted(loadActiveImageDomain)
 
 <template>
   <div v-if="store.config !== undefined" class="flex flex-col">
-    <template v-if="!hideDownloadSpeed">
-      <span class="font-bold">{{ t('settings.network.speed') }}</span>
-      <div class="flex flex-col gap-1">
-        <div class="flex gap-1">
-          <n-input-group class="w-35%">
-            <n-input-group-label size="small">{{ t('settings.network.chapterConcurrency') }}</n-input-group-label>
-            <n-input-number
-              class="w-full"
-              v-model:value="store.config.chapterConcurrency"
-              size="small"
-              @update:value="message.warning(t('settings.network.chapterConcurrencyRestart'))"
-              :min="1"
-              :parse="(x: string) => Number(x)" />
-          </n-input-group>
-          <n-input-group class="w-65%">
-            <n-input-group-label size="small">{{ t('settings.network.chapterInterval') }}</n-input-group-label>
-            <n-input-number
-              class="w-full"
-              v-model:value="store.config.chapterDownloadIntervalSec"
-              size="small"
-              :min="0"
-              :parse="(x: string) => Number(x)" />
-            <n-input-group-label size="small">{{ t('settings.network.seconds') }}</n-input-group-label>
-          </n-input-group>
-        </div>
-        <div class="flex gap-1">
-          <n-input-group class="w-35%">
-            <n-input-group-label size="small">{{ t('settings.network.imageConcurrency') }}</n-input-group-label>
-            <n-input-number
-              class="w-full"
-              v-model:value="store.config.imgConcurrency"
-              size="small"
-              @update-value="message.warning(t('settings.network.imageConcurrencyRestart'))"
-              :min="1"
-              :parse="(x: string) => Number(x)" />
-          </n-input-group>
-          <n-input-group class="w-65%">
-            <n-input-group-label size="small">{{ t('settings.network.imageInterval') }}</n-input-group-label>
-            <n-input-number
-              class="w-full"
-              v-model:value="store.config.imgDownloadIntervalSec"
-              size="small"
-              :min="0"
-              :parse="(x: string) => Number(x)" />
-            <n-input-group-label size="small">{{ t('settings.network.seconds') }}</n-input-group-label>
-          </n-input-group>
-        </div>
-        <n-input-group>
-          <n-input-group-label size="small">{{ t('settings.network.favoritesInterval') }}</n-input-group-label>
-          <n-input-number
-            class="w-full"
-            v-model:value="store.config.downloadAllFavoritesIntervalSec"
-            size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)" />
-          <n-input-group-label size="small">{{ t('settings.network.seconds') }}</n-input-group-label>
-        </n-input-group>
-        <n-input-group>
-          <n-input-group-label size="small">{{ t('settings.network.updateInterval') }}</n-input-group-label>
-          <n-input-number
-            class="w-full"
-            v-model:value="store.config.updateDownloadedComicsIntervalSec"
-            size="small"
-            :min="0"
-            :parse="(x: string) => Number(x)" />
-          <n-input-group-label size="small">{{ t('settings.network.seconds') }}</n-input-group-label>
-        </n-input-group>
-      </div>
-    </template>
-
     <span class="font-bold mt-2">{{ t('settings.network.apiDomain') }}</span>
-    <n-radio-group v-model:value="store.config.apiDomainMode" size="small">
-      <n-radio-button value="Domain1">{{ t('settings.network.line', { index: 1 }) }}</n-radio-button>
-      <n-radio-button value="Domain2">{{ t('settings.network.line', { index: 2 }) }}</n-radio-button>
-      <n-radio-button value="Domain3">{{ t('settings.network.line', { index: 3 }) }}</n-radio-button>
-      <n-radio-button value="Domain4">{{ t('settings.network.line', { index: 4 }) }}</n-radio-button>
-      <n-radio-button value="Domain5">{{ t('settings.network.line', { index: 5 }) }}</n-radio-button>
-      <n-radio-button value="Domain6">{{ t('settings.network.line', { index: 6 }) }}</n-radio-button>
-      <n-radio-button value="Custom">{{ t('settings.network.custom') }}</n-radio-button>
-    </n-radio-group>
+    <n-select class="mt-2" v-model:value="store.config.apiDomainMode" :options="lines" />
     <n-input-group v-if="store.config.apiDomainMode === 'Custom'" class="mt-1">
       <n-input-group-label size="small">{{ t('settings.network.customDomain') }}</n-input-group-label>
       <n-input
@@ -200,7 +127,9 @@ onMounted(loadActiveImageDomain)
       <n-button size="small" type="primary" :disabled="fastestApiLine === undefined" @click="useFastestApiLine">
         {{ t('settings.network.pickFastest') }}
       </n-button>
-      <span v-if="apiLineResults.length > 0" class="text-xs text-gray-500">{{ t('settings.network.clickToPick') }}</span>
+      <span v-if="apiLineResults.length > 0" class="text-xs text-gray-500">
+        {{ t('settings.network.clickToPick') }}
+      </span>
     </div>
     <div v-if="apiLineResults.length > 0" class="flex flex-col gap-1 mt-1">
       <div
@@ -215,7 +144,9 @@ onMounted(loadActiveImageDomain)
         <span class="w-12">{{ item.label }}</span>
         <span class="w-56 truncate">{{ item.domain }}</span>
         <span v-if="!item.ok" class="flex-1 text-gray-500 truncate">{{ item.error }}</span>
-        <span v-else-if="store.config.apiDomainMode === item.mode" class="flex-1 text-blue-6">{{ t('settings.network.inUse') }}</span>
+        <span v-else-if="store.config.apiDomainMode === item.mode" class="flex-1 text-blue-6">
+          {{ t('settings.network.inUse') }}
+        </span>
         <span v-else class="flex-1" />
       </div>
     </div>

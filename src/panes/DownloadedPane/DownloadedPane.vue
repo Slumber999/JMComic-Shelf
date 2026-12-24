@@ -1,52 +1,43 @@
 <script setup lang="tsx">
-import { CommandError, Comic, Result, commands } from '../../bindings.ts'
-import { computed, nextTick, ref, watch, watchEffect } from 'vue'
+import { enqueuePdf } from '../../pdfTasks.ts'
+import ExportActions from '../../components/ExportActions.vue'
+import { showError } from '../../errors.ts'
+import { Comic, commands } from '../../bindings.ts'
+import { computed, nextTick, ref, watch, watchEffect, reactive, onBeforeUnmount } from 'vue'
 import DownloadedComicCard from './components/DownloadedComicCard.vue'
-import { PhFolderOpen } from '@phosphor-icons/vue'
+import { PhFolderOpen, PhMagnifyingGlass } from '@phosphor-icons/vue'
 import { useStore } from '../../store.ts'
-import { useGridColumns } from '../../comicGrid.ts'
 import LoadingSpinner from '../../components/LoadingSpinner.vue'
-import {
-  DropdownOption,
-  NButton,
-  NDropdown,
-  NIcon,
-  NInput,
-  NInputGroup,
-  NInputGroupLabel,
-  NPagination,
-  NPopover,
-  NRadioButton,
-  NRadioGroup,
-  NTag,
-} from 'naive-ui'
-import { PhChecks, PhTag, PhX } from '@phosphor-icons/vue'
-import UpdateDownloadedComicsButton from './components/UpdateDownloadedComicsButton.vue'
-import UpdateExportedComicsButton from './components/UpdateExportedComicsButton.vue'
+import { useMessage, useDialog, NButton, NIcon, NInput, NPagination, NPopover, NTag } from 'naive-ui'
+import { PhTag } from '@phosphor-icons/vue'
 import { useI18n } from '../../i18n.ts'
 import { useLocalTags } from '../../localTags.ts'
 import { tagExpandLabel } from '../../tagCloudPaging.ts'
-import { splitAuthorNames } from '../../authorNames.ts'
 import { openReaderForComic } from '../../reader/localReader.ts'
 
 const store = useStore()
 const { t } = useI18n()
 
-/// 网格列数跟着窗口宽度走
+const loading = ref(false)
 const listRef = ref<HTMLElement>()
-const gridStyle = useGridColumns(listRef, () => store.gridItemWidth)
 
 /// 勾选的漫画：Ctrl+左键加选，批量导出按钮作用于它们
 const checkedIds = ref<Set<number>>(new Set())
-const { dropdownX, dropdownY, dropdownShowing, dropdownOptions, showDropdown } = useDropdown()
-
-// 标签云：本地标签（下载目录 + 导出目录共用一份）和收藏的作者是两类 facet，分开取、分开筛
-const selectedFilters = ref<string[]>([])
+const message = useMessage()
+const dialog = useDialog()
+const picking = ref(false)
+const viewState = () => ({ query: '', filters: [] as string[], page: 1, scroll: 0 })
+const views = reactive({ DownloadDir: viewState(), ExportDir: viewState() })
+const view = computed(() => views[store.localLibrarySource])
+const selectedFilters = computed({
+  get: () => view.value.filters,
+  set: (v: string[]) => {
+    view.value.filters = v
+  },
+})
 const tagsExpanded = ref<boolean>(false)
-const { tags: tagStats, authors: favoriteAuthorItems, tagPaging, loadLocalTags: reloadTags } =
-  useLocalTags()
+const { tags: tagStats, tagPaging, loadLocalTags: reloadTags } = useLocalTags()
 
-/// 标签分页：初始 30 个，每次「展开更多」+50，收起回 30；收藏的作者仍然全量展示
 const {
   visible: visibleTags,
   remaining: remainingTags,
@@ -56,62 +47,46 @@ const {
   collapse: collapseTags,
 } = tagPaging
 
-/// 标签云里一共多少项（本地标签 + 收藏的作者）
-const tagCloudCount = computed(() => tagStats.value.length + favoriteAuthorItems.value.length)
-
-function tagFilterKey(name: string): string {
-  return `tag:${name}`
-}
-
-function authorFilterKey(name: string): string {
-  return `author:${name}`
-}
-
-/// 筛选项 key -> 要比漫画的哪个字段：标签比 tags，收藏的作者比 author
-const filterByKey = computed(() => {
-  const filters = new Map<string, { name: string; byAuthor: boolean }>()
-  for (const tag of tagStats.value) {
-    filters.set(tagFilterKey(tag.name), { name: tag.name, byAuthor: false })
-  }
-  for (const author of favoriteAuthorItems.value) {
-    filters.set(authorFilterKey(author.name), { name: author.name, byAuthor: true })
-  }
-  return filters
-})
-
-/// 一项筛选项算不算命中：作者是作者名，要和漫画的 author 比，不能去 tags 里找
-function comicMatchesFilter(comic: Comic, key: string): boolean {
-  const filter = filterByKey.value.get(key)
-  if (filter === undefined) {
-    return false
-  }
-  // 作者字段可能整串带着分隔符，切分后再比，保证单个作者名能对上
-  return filter.byAuthor
-    ? splitAuthorNames(comic.author ?? []).includes(filter.name)
-    : (comic.tags ?? []).includes(filter.name)
-}
+const tagCloudCount = computed(() => tagStats.value.length)
 
 function toggleFilter(key: string) {
   selectedFilters.value = selectedFilters.value.includes(key)
     ? selectedFilters.value.filter((item) => item !== key)
     : [...selectedFilters.value, key]
-  currentPage.value = 1
 }
 
-// 换目录/更新库存、取消收藏作者后，把已经不存在的筛选项从筛选里去掉
-watch([tagStats, favoriteAuthorItems], () => {
+watch(tagStats, (tags) => {
   if (selectedFilters.value.length === 0) {
     return
   }
-  const kept = selectedFilters.value.filter((key) => filterByKey.value.has(key))
+  const available = new Set(tags.map((tag) => tag.name))
+  const kept = selectedFilters.value.filter((name) => available.has(name))
   if (kept.length !== selectedFilters.value.length) {
     selectedFilters.value = kept
   }
 })
 
+const query = computed({
+  get: () => view.value.query,
+  set: (v: string) => {
+    view.value.query = v
+  },
+})
+watch([query, selectedFilters, () => store.localLibrarySource], ([, , source], [, , old]) => {
+  if (source !== old) return
+  currentPage.value = 1
+  clearChecked()
+  view.value.scroll = 0
+  listRef.value?.scrollTo({ top: 0 })
+})
 const PAGE_SIZE = 40
 // 当前页码
-const currentPage = ref<number>(1)
+const currentPage = computed({
+  get: () => view.value.page,
+  set: (v: number) => {
+    view.value.page = v
+  },
+})
 // 总页数
 const pageCount = computed<number>(() => {
   if (filteredComics.value.length === 0) {
@@ -121,11 +96,12 @@ const pageCount = computed<number>(() => {
 })
 // 筛选后的漫画（没选就是全部），多个筛选项之间是「且」
 const filteredComics = computed<Comic[]>(() => {
-  if (selectedFilters.value.length === 0) {
-    return store.downloadedComics
-  }
-  return store.downloadedComics.filter((comic) =>
-    selectedFilters.value.every((key) => comicMatchesFilter(comic, key)),
+  const key = query.value.trim().toLowerCase()
+  return store.downloadedComics.filter(
+    (comic) =>
+      (!key ||
+        [comic.name, String(comic.id), ...(comic.author ?? [])].some((part) => part.toLowerCase().includes(key))) &&
+      selectedFilters.value.every((name) => comic.tags?.includes(name)),
   )
 })
 // 当前页的漫画
@@ -136,12 +112,13 @@ const currentPageComics = computed<Comic[]>(() => {
 })
 // 确保当前页码不超过总页数
 watchEffect(() => {
-  if (currentPage.value > pageCount.value) {
+  if (!loading.value && currentPage.value > pageCount.value) {
     currentPage.value = pageCount.value
   }
 })
 
-watch(currentPage, () => {
+watch([currentPage, () => store.localLibrarySource], ([, source], [, old]) => {
+  if (source !== old) return
   checkedIds.value.clear()
   listRef.value?.scrollTo({ top: 0, behavior: 'instant' })
 })
@@ -151,7 +128,12 @@ const fromExportDir = computed(() => store.localLibrarySource === 'ExportDir')
 // 单选组用它：改了就直接落到 localStorage，不经过 config
 const localLibrarySource = computed({
   get: () => store.localLibrarySource,
-  set: (value) => store.setLocalLibrarySource(value),
+  set: (value: 'DownloadDir' | 'ExportDir') => {
+    if (value === store.localLibrarySource) return
+    if (!loading.value) view.value.scroll = listRef.value?.scrollTop ?? 0
+    loading.value = true
+    store.setLocalLibrarySource(value)
+  },
 })
 
 // 阅读器：和详情页共用同一个入口（本地库存直接读，导出过的 cbz 也走同一套判断）
@@ -163,24 +145,41 @@ async function openReader(comic: Comic) {
 let reloadSeq = 0
 
 /// 扫盘期间盖住列表：全库扫描可能要几秒，不给反馈会以为是空的
-const loading = ref<boolean>(false)
+
+const scanFailed = ref(false)
+function clearFilters() {
+  selectedFilters.value = []
+  query.value = ''
+}
 
 /// resetPage：换来源/切页签要回第一页；只是删掉一本时保持当前页码，免得跳回开头
 async function reloadComics(resetPage: boolean = true) {
   const seq = ++reloadSeq
   const source = store.localLibrarySource
   loading.value = true
-  const comics = await commands.getLocalComics(source)
-  if (seq !== reloadSeq) {
-    return
+  scanFailed.value = false
+  const top = views[source].scroll
+  clearChecked()
+  try {
+    const comics = await commands.getLocalComics(source)
+    if (seq !== reloadSeq || source !== store.localLibrarySource) return
+    store.downloadedComics = comics
+    if (resetPage) {
+      currentPage.value = 1
+      listRef.value?.scrollTo({ top: 0 })
+    }
+    void reloadTags()
+  } catch (error) {
+    if (seq !== reloadSeq) return
+    console.error(error)
+    scanFailed.value = true
+  } finally {
+    if (seq === reloadSeq) {
+      loading.value = false
+      await nextTick()
+      if (seq === reloadSeq) listRef.value?.scrollTo({ top: resetPage ? 0 : top })
+    }
   }
-  loading.value = false
-  store.downloadedComics = comics
-  checkedIds.value.clear()
-  if (resetPage) {
-    currentPage.value = 1
-  }
-  void reloadTags()
 }
 
 /// 卡片里删掉一本之后：重新扫盘（标签云的数量也跟着刷新），页码尽量留在原地
@@ -188,14 +187,22 @@ function handleComicDeleted() {
   void reloadComics(false)
 }
 
+watch(
+  () => store.localFilesRevision,
+  () => {
+    if (store.currentTabName === 'downloaded') handleComicDeleted()
+  },
+)
+
 // 监听标签页变化，更新漫画列表
 watch(
   () => store.currentTabName,
-  async () => {
+  async (_, previous) => {
+    if (previous === 'chapter' && store.currentTabName === 'downloaded' && !scanFailed.value) return
     if (store.currentTabName !== 'downloaded') {
       return
     }
-    await reloadComics()
+    await reloadComics(false)
   },
   { immediate: true },
 )
@@ -207,7 +214,7 @@ watch(
     if (value === undefined || value === oldValue || store.currentTabName !== 'downloaded') {
       return
     }
-    await reloadComics()
+    await reloadComics(false)
   },
 )
 
@@ -229,32 +236,17 @@ async function showCurrentDirInFileManager() {
   }
 }
 
-/// 左键单击：Ctrl/⌘ 加选，普通点击只选中这一本（和 Windows 资源管理器一致）
-function handleCardClick(comic: Comic, event: MouseEvent) {
-  // 先拦住冒泡：列表容器的点击是"点空白处取消勾选"，卡片上的点击不该触发它
-  event.stopPropagation()
-  // 按钮有自己的动作，不要顺带改勾选；但按住 Ctrl 时，整张卡片都只做勾选
-  if (
-    !(event.ctrlKey || event.metaKey) &&
-    (event.target as HTMLElement).closest('.icon-button') !== null
-  ) {
-    return
-  }
-
-  if (event.ctrlKey || event.metaKey) {
-    handleCheckboxClick(comic)
-    return
-  }
-
-  const wasOnlyThis = checkedIds.value.size === 1 && checkedIds.value.has(comic.id)
-  checkedIds.value.clear()
-  if (!wasOnlyThis) {
-    checkedIds.value.add(comic.id)
-  }
+function choose(comic: Comic, multi: boolean) {
+  if (!multi) clearChecked()
+  picking.value = true
+  handleCheckboxClick(comic)
 }
-
-/// 点空白处取消全部勾选
+function selectPage() {
+  picking.value = true
+  currentPageComics.value.forEach((c) => checkedIds.value.add(c.id))
+}
 function clearChecked() {
+  picking.value = false
   checkedIds.value.clear()
 }
 
@@ -265,129 +257,177 @@ function checkboxChecked(comic: Comic): boolean {
 function handleCheckboxClick(comic: Comic) {
   if (checkedIds.value.has(comic.id)) {
     checkedIds.value.delete(comic.id)
+    if (!checkedIds.value.size) clearChecked()
   } else {
     checkedIds.value.add(comic.id)
   }
 }
 
-/// 导出勾选的漫画：cbz / pdf 只差调哪个命令，其余（切进度页、逐本导出、报错即停）一样
-async function exportChecked(exportComic: (comic: Comic) => Promise<Result<null, CommandError>>) {
-  if (checkedIds.value.size === 0) {
+const exporting = ref(false)
+async function exportChecked(format: 'pdf' | 'cbz') {
+  if (exporting.value || loading.value || checkedIds.value.size === 0) {
     return
   }
 
-  store.showProgressesTab('uncompleted')
   const comics = currentPageComics.value.filter((comic) => checkedIds.value.has(comic.id))
-  for (const comic of comics) {
-    const result = await exportComic(comic)
-    if (result.status === 'error') {
-      console.error(result.error)
-      return
+  if (!comics.length) return
+  if (format === 'pdf') {
+    const source = fromExportDir.value ? 'ExportDir' : undefined
+    const jobs = comics.map(comic => enqueuePdf(comic, { source }))
+    checkedIds.value.clear()
+    message.info(t('exportProgress.pdfQueued'))
+    const failed = (await Promise.all(jobs)).filter(result => result.status === 'error').length
+    if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
+    else message.success(t('desktop.finished'))
+    return
+  }
+  exporting.value = true
+  message.info(t('mobile.exportStarted'))
+  try {
+    for (const comic of comics) {
+      const result = await commands.exportCbz(comic)
+      if (result.status === 'error') {
+        showError(result.error)
+        return
+      }
     }
+    message.success(t('desktop.finished'))
+  } finally {
+    exporting.value = false
   }
 }
 
 function exportCbz() {
-  void exportChecked(commands.exportCbz)
+  void exportChecked('cbz')
 }
 
 function exportPdf() {
-  void exportChecked(commands.exportPdf)
+  void exportChecked('pdf')
 }
 
-function useDropdown() {
-  const dropdownX = ref<number>(0)
-  const dropdownY = ref<number>(0)
-  const dropdownShowing = ref<boolean>(false)
-  const dropdownOptions: DropdownOption[] = [
-    {
-      label: t('downloaded.selectAll'),
-      key: 'check-all',
-      icon: () => (
-        <NIcon size="20">
-          <PhChecks />
-        </NIcon>
-      ),
-      props: {
-        onClick: () => {
-          currentPageComics.value.forEach((comic) => checkedIds.value.add(comic.id))
-          dropdownShowing.value = false
-        },
-      },
-    },
-    {
-      label: t('downloaded.unselectAll'),
-      key: 'uncheck-all',
-      icon: () => (
-        <NIcon size="20">
-          <PhX />
-        </NIcon>
-      ),
-      props: {
-        onClick: () => {
-          checkedIds.value.clear()
-          dropdownShowing.value = false
-        },
-      },
-    },
-  ]
-
-  async function showDropdown(e: MouseEvent) {
-    // 导出目录没有勾选/批量导出，右键菜单不弹
-    if (fromExportDir.value) {
+const checking = ref(false)
+const checkedCount = ref(0)
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+})
+async function checkUpdates() {
+  if (checking.value || loading.value) return
+  checking.value = true
+  checkedCount.value = 0
+  const source = store.localLibrarySource
+  const exportingSource = source === 'ExportDir'
+  const plans: { comic: Comic; ids: number[] }[] = []
+  let failures = 0
+  try {
+    const books = await commands.getLocalComics(source)
+    for (const book of books) {
+      if (disposed || source !== store.localLibrarySource) return
+      try {
+        const detail = await commands.getComic(book.id)
+        if (detail.status === 'error') {
+          failures++
+          continue
+        }
+        const existing = new Set(
+          book.chapterInfos
+            .filter((c) => (exportingSource ? c.isCbzExported || c.isPdfExported : c.isDownloaded))
+            .map((c) => c.chapterId),
+        )
+        const ids = detail.data.chapterInfos
+          .filter(
+            (c) =>
+              !existing.has(c.chapterId) &&
+              (exportingSource
+                ? !c.isCbzExported && !c.isPdfExported
+                : !c.isDownloaded &&
+                  !['Downloading', 'Pending', 'Paused'].includes(store.progresses.get(c.chapterId)?.state ?? '')),
+          )
+          .map((c) => c.chapterId)
+        if (ids.length) plans.push({ comic: detail.data, ids })
+      } catch {
+        failures++
+      } finally {
+        checkedCount.value++
+      }
+    }
+    if (disposed || source !== store.localLibrarySource) return
+    if (failures) message.warning(t('desktop.errors', { count: failures }))
+    const count = plans.reduce((n, p) => n + p.ids.length, 0)
+    if (!count) {
+      if (!failures) message.info(t('desktop.current'))
       return
     }
-
-    dropdownShowing.value = false
-    await nextTick()
-    dropdownShowing.value = true
-    dropdownX.value = e.clientX
-    dropdownY.value = e.clientY
-  }
-
-  return {
-    dropdownX,
-    dropdownY,
-    dropdownShowing,
-    dropdownOptions,
-    showDropdown,
+    const action = t(exportingSource ? 'downloaded.exportCbz' : 'common.download')
+    dialog.create({
+      title: t('desktop.check'),
+      content: t('desktop.updates', { count, action }),
+      positiveText: action,
+      negativeText: t('common.cancel'),
+      onPositiveClick: async () => {
+        let failed = 0
+        for (const { comic, ids } of plans) {
+          try {
+            if (exportingSource) {
+              const result = await commands.exportCbzChaptersWithoutDownload(comic, ids)
+              if (result.status === 'error') failed += ids.length
+            } else failed += (await commands.createDownloadTasks(comic, ids)).length
+          } catch {
+            failed += ids.length
+          }
+        }
+        if (failed) message.warning(t('desktop.queueFailed', { count: failed }))
+        else message.success(t(exportingSource ? 'mobile.exportStarted' : 'desktop.queued', { count }))
+      },
+    })
+  } catch (error) {
+    message.error(String(error))
+  } finally {
+    checking.value = false
   }
 }
 </script>
 
 <template>
-  <div v-if="store.config !== undefined" class="h-full flex flex-col">
-    <div class="flex gap-1 box-border px-2 pt-2">
-      <n-radio-group v-model:value="localLibrarySource" size="small">
-        <n-radio-button value="DownloadDir">{{ t('settings.download.dir') }}</n-radio-button>
-        <n-radio-button value="ExportDir">{{ t('settings.export.dir') }}</n-radio-button>
-      </n-radio-group>
-      <n-input-group>
-        <n-input-group-label size="small">
-          {{ fromExportDir ? t('settings.export.dir') : t('settings.download.dir') }}
-        </n-input-group-label>
-        <n-input :value="currentDir" size="small" readonly />
-        <n-button class="w-10" size="small" @click="showCurrentDirInFileManager">
-          <template #icon>
-            <n-icon size="20">
-              <PhFolderOpen />
-            </n-icon>
-          </template>
+  <div v-if="store.config !== undefined" class="h-full flex flex-col relative" @keydown.esc="clearChecked">
+    <div class="library-tools">
+      <div class="source-switch">
+        <button type="button" :aria-pressed="!fromExportDir" @click="localLibrarySource = 'DownloadDir'">
+          {{ t('settings.download.dir') }}
+        </button>
+        <button type="button" :aria-pressed="fromExportDir" @click="localLibrarySource = 'ExportDir'">
+          {{ t('settings.export.dir') }}
+        </button>
+      </div>
+      <div class="source-actions">
+        <n-button
+          quaternary
+          size="small"
+          :title="currentDir"
+          :aria-label="t('settings.download.openInFileManager')"
+          @click="showCurrentDirInFileManager">
+          <PhFolderOpen :size="18" />
         </n-button>
-      </n-input-group>
-      <update-downloaded-comics-button v-if="!fromExportDir" />
-      <update-exported-comics-button v-else />
-    </div>
-    <!-- 标签云：悬浮窗口，不占列表高度；点标签累加筛选 -->
-    <div class="flex gap-2 items-center px-2 pt-1 select-none">
-      <n-popover
-        v-model:show="tagsExpanded"
-        trigger="click"
-        placement="bottom-end"
-        :width="440"
-        raw>
+        <n-button size="small" :disabled="loading" @click="reloadComics(false)">{{ t('common.refresh') }}</n-button>
+        <n-button size="small" :loading="checking" :disabled="loading" @click="checkUpdates">
+          {{ t('desktop.check') }}{{ checking ? ' ' + checkedCount : '' }}
+        </n-button>
+      </div>
+      <n-input
+        v-model:value="query"
+        clearable
+        size="small"
+        class="library-search"
+        :placeholder="t('search.keywordLabel')">
+        <template #prefix><PhMagnifyingGlass :size="15" /></template>
+      </n-input>
+      <n-popover v-model:show="tagsExpanded" trigger="click" placement="bottom-end" :width="440" raw>
         <template #trigger>
-          <n-button class="ml-auto" size="small" quaternary :disabled="tagCloudCount === 0">
+          <n-button
+            class="library-tags"
+            size="small"
+            :type="selectedFilters.length ? 'primary' : 'default'"
+            :disabled="tagCloudCount === 0">
             <template #icon>
               <n-icon>
                 <PhTag />
@@ -397,22 +437,6 @@ function useDropdown() {
           </n-button>
         </template>
         <div class="flex max-h-[60vh] flex-col gap-2 overflow-auto rounded-md bg-white p-3 shadow-lg">
-          <!-- 收藏的作者单独一组：点它筛的是漫画的 author 字段，不是 tags -->
-          <div v-if="favoriteAuthorItems.length > 0" class="flex flex-col gap-1">
-            <span class="text-xs text-gray-500">{{ t('author.favoriteGroup') }}</span>
-            <div class="flex flex-wrap items-center gap-1">
-              <n-tag
-                v-for="author in favoriteAuthorItems"
-                :key="`author-${author.name}`"
-                size="small"
-                checkable
-                :checked="selectedFilters.includes(authorFilterKey(author.name))"
-                @update:checked="toggleFilter(authorFilterKey(author.name))">
-                {{ author.name }}
-              </n-tag>
-            </div>
-          </div>
-
           <div v-if="tagStats.length > 0" class="flex flex-col gap-1">
             <span class="text-xs text-gray-500">{{ t('downloaded.localTags') }}</span>
             <div class="flex flex-wrap items-center gap-1">
@@ -421,8 +445,8 @@ function useDropdown() {
                 :key="tag.name"
                 size="small"
                 checkable
-                :checked="selectedFilters.includes(tagFilterKey(tag.name))"
-                @update:checked="toggleFilter(tagFilterKey(tag.name))">
+                :checked="selectedFilters.includes(tag.name)"
+                @update:checked="toggleFilter(tag.name)">
                 {{ tag.name }} {{ tag.count }}
               </n-tag>
             </div>
@@ -446,70 +470,156 @@ function useDropdown() {
         </div>
       </n-popover>
     </div>
-    <div class="flex gap-2 items-center px-2 select-none">
-      <template v-if="!fromExportDir">
-        <n-button class="ml-auto" type="primary" size="small" @click="exportCbz">
-          {{ t('downloaded.exportCbz') }}
-        </n-button>
-        <n-button type="primary" size="small" @click="exportPdf">{{ t('downloaded.exportPdf') }}</n-button>
-      </template>
+    <div v-if="selectedFilters.length" class="flex gap-1 px-2 pb-2 items-center flex-wrap">
+      <n-tag v-for="key in selectedFilters" :key="key" closable size="small" @close="toggleFilter(key)">
+        {{ key }}
+      </n-tag>
+    </div>
+    <div v-if="picking" class="batch flex gap-2 items-center px-2 select-none">
+      <span>{{ t('mobile.selectedCount', { count: checkedIds.size }) }}</span>
+      <n-button size="small" @click="clearChecked">{{ t('mobile.clearSelection') }}</n-button>
+      <n-button size="small" @click="selectPage">{{ t('desktop.selectPage') }}</n-button>
+      <n-button
+        v-if="fromExportDir"
+        class="ml-auto"
+        size="small"
+        :disabled="exporting || !checkedIds.size"
+        @click="exportPdf">
+        {{ t('downloaded.exportPdf') }}
+      </n-button>
+      <ExportActions
+        v-else
+        class="ml-auto"
+        :disabled="exporting || !checkedIds.size"
+        @cbz="exportCbz"
+        @pdf="exportPdf" />
     </div>
     <div v-if="loading" class="flex flex-col items-center gap-3 py-16 text-orange">
       <loading-spinner :size="14" />
       <span class="text-sm text-gray-500">{{ t('downloaded.scanning') }}</span>
     </div>
 
+    <div v-else-if="scanFailed" class="flex flex-col gap-3 items-center py-12 text-sm text-gray-500">
+      {{ t('desktop.scanFailed') }}
+      <n-button size="small" @click="reloadComics()">{{ t('common.retry') }}</n-button>
+    </div>
+    <div v-else-if="!filteredComics.length" class="flex flex-col gap-3 items-center py-12 text-sm text-gray-500">
+      {{ store.downloadedComics.length ? t('desktop.noMatches') : t('downloaded.empty') }}
+      <n-button v-if="query || selectedFilters.length" size="small" @click="clearFilters">
+        {{ t('search.resetFilters') }}
+      </n-button>
+      <n-button v-else size="small" @click="reloadComics()">{{ t('common.refresh') }}</n-button>
+    </div>
     <div
       ref="listRef"
-      v-show="!loading"
-      :class="[
-        'overflow-auto box-border px-2 downloaded-pane-list mb-2',
-        store.comicLayout === 'list' ? 'flex flex-col' : 'grid gap-2 content-start',
-      ]"
-      :style="store.comicLayout === 'grid' ? gridStyle : undefined"
+      v-show="!loading && !scanFailed && filteredComics.length"
+      class="comic-grid overflow-auto box-border px-2 downloaded-pane-list mb-2"
       @click="clearChecked"
-      @contextmenu="showDropdown">
+      @scroll="!loading && (view.scroll=($event.target as HTMLElement).scrollTop)">
       <DownloadedComicCard
         v-for="comic in currentPageComics"
         :key="comic.id"
         :data-key="comic.id"
-        :class="[
-          store.comicLayout === 'list' ? 'mb-2' : '',
-          checkedIds.has(comic.id) ? 'selected shadow-md' : 'hover:bg-gray-1',
-        ]"
+        :class="[checkedIds.has(comic.id) ? 'selected shadow-md' : 'hover:bg-gray-1']"
         :comic="comic"
-        :layout="store.comicLayout"
         :from-export-dir="fromExportDir"
         :checkbox-checked="checkboxChecked"
-        :handle-click="handleCardClick"
+        :picking="picking"
+        @select="choose(comic, $event)"
+        @page="selectPage"
         @read="openReader"
         @deleted="handleComicDeleted" />
     </div>
 
-    <div class="flex items-center justify-center gap-3 box-border p-2 pt-0 mt-auto">
+    <div
+      v-if="!loading && !scanFailed && filteredComics.length"
+      class="flex items-center justify-center gap-3 box-border p-2 pt-0 mt-auto">
       <span class="text-xs text-gray-500">
         {{ t('downloaded.totalCount', { count: filteredComics.length }) }}
       </span>
       <n-pagination :page-count="pageCount" :page="currentPage" @update:page="currentPage = $event" />
     </div>
-
-    <n-dropdown
-      placement="bottom-start"
-      trigger="manual"
-      :x="dropdownX"
-      :y="dropdownY"
-      :options="dropdownOptions"
-      :show="dropdownShowing"
-      :on-clickoutside="() => (dropdownShowing = false)" />
   </div>
 </template>
 
 <style scoped>
+.relative {
+  container-type: inline-size;
+}
+.batch {
+  position: absolute;
+  bottom: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: white;
+  border: 1px solid #eee;
+  box-shadow: 0 3px 15px #0001;
+  border-radius: 12px;
+  white-space: nowrap;
+  padding: 9px 14px;
+  z-index: 2;
+}
 .downloaded-pane-list {
-  @apply select-none overflow-auto;
+  padding-bottom: 62px;
+}
+.library-tools {
+  display: grid;
+  align-items: center;
+  padding: 8px 8px 12px;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: 'source search tags actions';
+  gap: 10px;
+}
+.source-switch {
+  grid-area: source;
+  background: #f3f3f4;
+  border-radius: 9px;
+  display: flex;
+  padding: 3px;
+}
+.source-switch button {
+  font: inherit;
+  font-size: 13px;
+  border: 0;
+  border-radius: 7px;
+  color: #65666b;
+  background: none;
+  padding: 0 14px;
+  height: 27px;
+  cursor: pointer;
+}
+.source-switch button[aria-pressed='true'] {
+  background: white;
+  box-shadow: 0 1px 4px #2221;
+  color: #c5540b;
+  font-weight: 600;
+}
+.source-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.library-search {
+  grid-area: search;
+  min-width: 0;
+}
+.library-tags {
+  grid-area: tags;
+}
+@container (max-width: 805px) {
+  .library-tools {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'source actions' 'search tags';
+    gap: 9px;
+  }
+  .source-switch {
+    justify-self: start;
+  }
 }
 
-.downloaded-pane-list .selected {
-  @apply bg-[rgb(204,232,255)];
+.downloaded-pane-list {
+  @apply select-none overflow-auto;
 }
 </style>

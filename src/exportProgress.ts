@@ -1,3 +1,5 @@
+import { updatePdf } from './pdfTasks.ts'
+import type { eventListeners } from './eventListeners.ts'
 import { commands, events } from './bindings.ts'
 import { useStore } from './store.ts'
 import { t } from './i18n.ts'
@@ -6,7 +8,7 @@ import { t } from './i18n.ts'
 ///
 /// 这套监听原来是写在「导出进度」组件里的。现在导出项要和下载项一起
 /// 各自挂载会重复注册，进度事件被处理两遍。
-export function startExportProgressListeners(): () => void {
+export function startExportProgressListeners(listeners: ReturnType<typeof eventListeners>) {
   const store = useStore()
   const progresses = store.exportProgresses
 
@@ -14,10 +16,6 @@ export function startExportProgressListeners(): () => void {
   async function syncPickedAndDownloadedComic(comicId: number) {
     const pickedComic = store.pickedComic?.id === comicId ? store.pickedComic : undefined
     const downloadedComic = store.downloadedComics.find((comic) => comic.id === comicId)
-
-    if (pickedComic === undefined && downloadedComic === undefined) {
-      return
-    }
 
     const comic = pickedComic ?? downloadedComic
     if (comic === undefined) {
@@ -58,12 +56,7 @@ export function startExportProgressListeners(): () => void {
   }
 
   /// 收尾一行导出进度：进度条拉满，记下导出目录和漫画 id
-  function finishExportRow(
-    uuid: string,
-    comicId: number,
-    chapterExportDir: string | undefined,
-    indicator: string,
-  ) {
+  function finishExportRow(uuid: string, comicId: number, chapterExportDir: string | undefined, indicator: string) {
     const progressData = progresses.get(uuid)
     if (progressData === undefined) {
       return
@@ -76,13 +69,9 @@ export function startExportProgressListeners(): () => void {
     progressData.indicator = indicator
   }
 
-  let unListenExportTaskEvent: (() => void) | undefined
-  let unListenExportCbzEvent: (() => void) | undefined
-  let unListenExportPdfEvent: (() => void) | undefined
-
   // 任务级事件：暂停 / 继续 / 完成 / 失败 / 删除
-  void events.exportTaskEvent
-    .listen(({ payload: taskEvent }) => {
+  void listeners.add(
+    events.exportTaskEvent.listen(({ payload: taskEvent }) => {
       if (taskEvent.event === 'Deleted') {
         progresses.delete(taskEvent.data.uuid)
         return
@@ -97,7 +86,7 @@ export function startExportProgressListeners(): () => void {
       const percentage = total === 0 ? 100 : Math.min(100, (done / total) * 100)
 
       if (state === 'Exporting') {
-        if (existing === undefined) {
+        if (existing === undefined || existing.state === 'Paused' || existing.state === 'Error') {
           progresses.set(uuid, {
             uuid,
             exportType: 'cbz',
@@ -124,21 +113,20 @@ export function startExportProgressListeners(): () => void {
         percentage,
         indicator:
           state === 'Paused'
-        ? t('exportProgress.cbzPaused', { done, total })
-        : state === 'Completed'
-          ? t('exportProgress.cbzCompleted')
-          : t('exportProgress.cbzFailed'),
+            ? t('exportProgress.cbzPaused', { done, total })
+            : state === 'Completed'
+              ? t('exportProgress.cbzCompleted')
+              : t('exportProgress.cbzFailed'),
         chapterExportDir: existing?.chapterExportDir ?? comicExportDir,
         comicId,
       })
-    })
-    .then((unListenFn) => {
-      unListenExportTaskEvent = unListenFn
-    })
+    }),
+    commands.syncExportTasks,
+  )
 
   // cbz 的细粒度进度
-  void events.exportCbzEvent
-    .listen(async ({ payload: exportEvent }) => {
+  void listeners.add(
+    events.exportCbzEvent.listen(async ({ payload: exportEvent }) => {
       if (exportEvent.event === 'Start') {
         const { uuid, comicTitle, total } = exportEvent.data
         startExportRow(uuid, 'cbz', comicTitle, total, t('exportProgress.cbzCreating'))
@@ -156,19 +144,18 @@ export function startExportProgressListeners(): () => void {
           // 直接导出会额外上报当前章节的图片进度，让进度条更平滑
           const hasImgProgress = imgTotal !== null && imgTotal !== undefined && imgTotal > 0
           const done = hasImgProgress ? current + (imgCurrent ?? 0) / (imgTotal as number) : current
-          progressData.percentage =
-            progressData.total === 0 ? 100 : Math.min(100, (done / progressData.total) * 100)
+          progressData.percentage = progressData.total === 0 ? 100 : Math.min(100, (done / progressData.total) * 100)
 
           const chapterPart = chapterTitle ? ` ${chapterTitle}` : ''
           const imgPart = hasImgProgress
-    ? t('exportProgress.imageProgress', { current: imgCurrent ?? 0, total: imgTotal })
-    : ''
+            ? t('exportProgress.imageProgress', { current: imgCurrent ?? 0, total: imgTotal })
+            : ''
           progressData.indicator = t('exportProgress.cbzCreatingDetail', {
-      current,
-      total: progressData.total,
-      chapter: chapterPart,
-      image: imgPart,
-    })
+            current,
+            total: progressData.total,
+            chapter: chapterPart,
+            image: imgPart,
+          })
         }
       } else if (exportEvent.event === 'Error') {
         const { uuid } = exportEvent.data
@@ -182,70 +169,13 @@ export function startExportProgressListeners(): () => void {
         finishExportRow(uuid, comicId, chapterExportDir, t('exportProgress.cbzCreateCompleted'))
         await syncPickedAndDownloadedComic(comicId)
       }
-    })
-    .then((unListenFn) => {
-      unListenExportCbzEvent = unListenFn
-    })
+    }),
+  )
 
-  // pdf 的细粒度进度（创建 + 合并两个阶段）
-  void events.exportPdfEvent
-    .listen(async ({ payload: exportEvent }) => {
-      if (exportEvent.event === 'CreateStart') {
-        const { uuid, comicTitle, total } = exportEvent.data
-        startExportRow(uuid, 'pdf', comicTitle, total, t('exportProgress.pdfCreating'))
-      } else if (exportEvent.event === 'CreateProgress') {
-        const { uuid, current } = exportEvent.data
-        const progressData = progresses.get(uuid)
-        if (progressData !== undefined) {
-          progressData.state = 'Processing'
-          progressData.current = current
-          progressData.percentage = progressData.total === 0 ? 100 : (current / progressData.total) * 100
-          progressData.indicator = t('exportProgress.pdfCreatingDetail', { current, total: progressData.total })
-        }
-      } else if (exportEvent.event === 'CreateError') {
-        const { uuid } = exportEvent.data
-        const progressData = progresses.get(uuid)
-        if (progressData !== undefined) {
-          progressData.state = 'Error'
-          progressData.indicator = t('exportProgress.pdfCreateFailed')
-        }
-      } else if (exportEvent.event === 'CreateEnd') {
-        const { uuid, comicId, chapterExportDir } = exportEvent.data
-        finishExportRow(uuid, comicId, chapterExportDir, t('exportProgress.pdfCreateCompleted'))
-        await syncPickedAndDownloadedComic(comicId)
-      } else if (exportEvent.event === 'MergeStart') {
-        const { uuid, comicTitle, total } = exportEvent.data
-        startExportRow(uuid, 'pdf', comicTitle, total, t('exportProgress.pdfMerging'))
-      } else if (exportEvent.event === 'MergeProgress') {
-        const { uuid, current } = exportEvent.data
-        const progressData = progresses.get(uuid)
-        if (progressData !== undefined) {
-          progressData.state = 'Processing'
-          progressData.current = current
-          progressData.percentage = progressData.total === 0 ? 100 : (current / progressData.total) * 100
-          progressData.indicator = t('exportProgress.pdfMergingDetail', { current, total: progressData.total })
-        }
-      } else if (exportEvent.event === 'MergeError') {
-        const { uuid } = exportEvent.data
-        const progressData = progresses.get(uuid)
-        if (progressData !== undefined) {
-          progressData.state = 'Error'
-          progressData.indicator = t('exportProgress.pdfMergeFailed')
-        }
-      } else if (exportEvent.event === 'MergeEnd') {
-        const { uuid, comicId, chapterExportDir } = exportEvent.data
-        finishExportRow(uuid, comicId, chapterExportDir, t('exportProgress.pdfMergeCompleted'))
-      }
-    })
-    .then((unListenFn) => {
-      unListenExportPdfEvent = unListenFn
-    })
-
-  void commands.syncExportTasks()
-
-  return () => {
-    unListenExportTaskEvent?.()
-    unListenExportCbzEvent?.()
-    unListenExportPdfEvent?.()
-  }
+  void listeners.add(
+    events.exportPdfEvent.listen(({ payload }) => {
+      updatePdf(progresses, payload)
+      if (payload.event === 'CreateEnd') void syncPickedAndDownloadedComic(payload.data.comicId)
+    }),
+  )
 }
