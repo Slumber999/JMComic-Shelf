@@ -15,7 +15,6 @@ import {
 } from 'naive-ui'
 import MobileShell from './MobileShell.vue'
 import { locale } from '../i18n.ts'
-import { PROTOCOL_BASE } from '../reader/protocol.ts'
 
 const tagLibrary = useTagLibrary()
 useOverlayLayer(
@@ -25,44 +24,6 @@ useOverlayLayer(
       if (!open) tagLibrary.panel = undefined
     },
   }),
-)
-
-// 临时测量：把每张封面的 Resource Timing（请求开始/结束）回传给 Rust 落盘
-const coverRecords: string[] = []
-let coverFlushTimer: ReturnType<typeof setTimeout> | undefined
-function flushCoverRecords() {
-  coverFlushTimer = undefined
-  if (coverRecords.length === 0) return
-  const payload = coverRecords.join(';')
-  coverRecords.length = 0
-  const beacon = new Image()
-  beacon.src = `${PROTOCOL_BASE}/cover-measure?d=${encodeURIComponent(payload)}`
-}
-document.addEventListener(
-  'load',
-  (event) => {
-    const el = event.target
-    if (!(el instanceof HTMLImageElement)) return
-    if (!/\/(?:local-)?cover\//.test(el.src)) return
-    const id = el.src.match(/\/(?:local-)?cover\/(\d+)/)?.[1] ?? '0'
-    const entries = performance.getEntriesByName(el.src) as PerformanceResourceTiming[]
-    const entry = entries[entries.length - 1]
-    coverRecords.push(
-      [
-        id,
-        Math.round(entry?.startTime ?? -1),
-        Math.round(entry?.responseEnd ?? -1),
-        Math.round(performance.timeOrigin),
-        Math.round(Date.now()),
-        el.naturalWidth,
-        el.naturalHeight,
-      ].join(','),
-    )
-    if (coverFlushTimer === undefined) {
-      coverFlushTimer = setTimeout(flushCoverRecords, 400)
-    }
-  },
-  true,
 )
 
 /// 移动外壳也要有一层 naive-ui 提供器：设置面板、登录弹窗与错误通知都依赖它们

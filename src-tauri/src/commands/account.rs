@@ -21,6 +21,7 @@ pub async fn login(
         .await
         .map_err(|err| CommandError::from("登录失败", err))?;
 
+    favorites_index::switch_account(Some(user_profile.uid.clone()));
     Ok(user_profile)
 }
 
@@ -31,7 +32,7 @@ pub async fn login(
 pub fn logout(app: AppHandle) -> CommandResult<()> {
     app.get_jm_client().logout();
     // 索引文件按账号分，换账号后不能再用缓存里的 uid
-    favorites_index::reset_account_uid();
+    favorites_index::switch_account(None);
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2.0.0-rc",
   "productName": "JMComic Shelf",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "identifier": "com.slumber999.jmcomic-shelf",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "title": "禁漫书架",
-        "width": 600,
+        "width": 780,
         "height": 720,
         "minWidth": 600,
         "minHeight": 720,

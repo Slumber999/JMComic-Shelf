@@ -19,7 +19,7 @@ use tracing::{instrument, Instrument};
 
 use crate::{
     downloader::{
-        download_img_task::{calculate_block_num, DownloadImgTask},
+        download_img_task::{calculate_block_num, write_image, DownloadImgTask},
         download_task_state::DownloadTaskState,
     },
     events::DownloadEvent,
@@ -244,7 +244,9 @@ impl DownloadTask {
         self.set_state(DownloadTaskState::Completed);
         self.emit_download_task_update_event();
 
-        crate::local_index::invalidate();
+        if let Some(dir) = &self.comic.comic_download_dir {
+            crate::local_index::changed(dir);
+        }
     }
 
     #[instrument(level = "error", skip_all)]
@@ -261,7 +263,7 @@ impl DownloadTask {
             .await
             .wrap_err(format!("下载图片`{url}`失败"))?;
 
-        std::fs::write(&cover_path, img_data)
+        write_image(&cover_path, &img_data)
             .wrap_err(format!("保存图片`{}`失败", cover_path.display()))?;
 
         Ok(())
@@ -307,12 +309,7 @@ impl DownloadTask {
             .as_ref()
             .ok_or_eyre("`chapter_download_dir`字段为`None`")?;
 
-        if chapter_download_dir.exists() {
-            std::fs::remove_dir_all(chapter_download_dir)
-                .wrap_err(format!("删除 `{}` 失败", chapter_download_dir.display()))?;
-        }
-
-        std::fs::rename(temp_download_dir, chapter_download_dir).wrap_err(format!(
+        commit_chapter(temp_download_dir, chapter_download_dir).wrap_err(format!(
             "将 `{}` 重命名为 `{}` 失败",
             temp_download_dir.display(),
             chapter_download_dir.display()
@@ -363,6 +360,12 @@ impl DownloadTask {
             })
             .collect();
 
+        if urls_with_block_num.is_empty() {
+            tracing::error!(chapter_id, "章节没有可下载的图片，保留已有文件");
+            self.set_state(DownloadTaskState::Failed);
+            self.emit_download_task_update_event();
+            return None;
+        }
         tracing::trace!("获取图片链接成功");
 
         Some(urls_with_block_num)
@@ -512,7 +515,9 @@ impl DownloadTask {
             }
         }
 
-        crate::local_index::invalidate();
+        if let Some(dir) = &self.comic.comic_download_dir {
+            crate::local_index::changed(dir);
+        }
     }
 
     #[instrument(level = "error", skip_all)]
@@ -567,4 +572,41 @@ impl DownloadTask {
         }
         .emit(&self.app);
     }
+}
+
+/// 目录不能直接覆盖。先在同一父目录暂存旧章节，提交失败时恢复。
+fn commit_chapter(staged: &Path, target: &Path) -> eyre::Result<()> {
+    if !target.try_exists()? {
+        return Ok(std::fs::rename(staged, target)?);
+    }
+    eyre::ensure!(target.is_dir(), "章节目标不是目录");
+    let backup = target.with_file_name(format!(".backup-{}", uuid::Uuid::new_v4()));
+    std::fs::rename(target, &backup)?;
+    if let Err(err) = std::fs::rename(staged, target) {
+        std::fs::rename(&backup, target)
+            .wrap_err_with(|| format!("还原失败，旧章节保留在 {}", backup.display()))?;
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::remove_dir_all(&backup) {
+        tracing::warn!(path = %backup.display(), "清理旧章节失败: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_chapter_commit_restores_old_pages() -> eyre::Result<()> {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let target = root.join("chapter");
+    let staged = root.join(".staged");
+    std::fs::create_dir_all(&target)?;
+    std::fs::write(target.join("001.jpg"), b"old")?;
+    assert!(commit_chapter(&staged, &target).is_err());
+    assert_eq!(std::fs::read(target.join("001.jpg"))?, b"old");
+    std::fs::create_dir(&staged)?;
+    std::fs::write(staged.join("001.jpg"), b"new")?;
+    commit_chapter(&staged, &target)?;
+    assert_eq!(std::fs::read(target.join("001.jpg"))?, b"new");
+    assert_eq!(std::fs::read_dir(&root)?.count(), 1);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

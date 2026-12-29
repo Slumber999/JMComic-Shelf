@@ -9,7 +9,7 @@ use std::{
 };
 
 use eyre::{eyre, WrapErr};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
@@ -54,6 +54,7 @@ pub struct DownloadManager {
     pub img_sem: Arc<Semaphore>,
     pub byte_per_sec: Arc<AtomicU64>,
     pub download_tasks: RwLock<HashMap<i64, Arc<DownloadTask>>>,
+    save_lock: Mutex<()>,
 }
 
 impl DownloadManager {
@@ -70,6 +71,7 @@ impl DownloadManager {
             img_sem: Arc::new(Semaphore::new(img_concurrency)),
             byte_per_sec: Arc::new(AtomicU64::new(0)),
             download_tasks: RwLock::new(HashMap::new()),
+            save_lock: Mutex::new(()),
         };
 
         tauri::async_runtime::spawn(Self::emit_download_speed_loop(
@@ -178,8 +180,8 @@ impl DownloadManager {
 
     #[instrument(level = "error", skip_all, fields(chapter_id = chapter_id))]
     pub fn pause_download_task(&self, chapter_id: i64) -> eyre::Result<()> {
-        let tasks = self.download_tasks.read();
-        let Some(task) = tasks.get(&chapter_id) else {
+        // set_state 保存快照时会再次读任务表，先释放读锁。
+        let Some(task) = self.download_tasks.read().get(&chapter_id).cloned() else {
             return Err(eyre!("未找到章节ID为`{chapter_id}`的下载任务"));
         };
         task.set_state(DownloadTaskState::Paused);
@@ -188,8 +190,7 @@ impl DownloadManager {
 
     #[instrument(level = "error", skip_all, fields(chapter_id = chapter_id))]
     pub fn resume_download_task(&self, chapter_id: i64) -> eyre::Result<()> {
-        let tasks = self.download_tasks.read();
-        let Some(task) = tasks.get(&chapter_id) else {
+        let Some(task) = self.download_tasks.read().get(&chapter_id).cloned() else {
             return Err(eyre!("未找到章节ID为`{chapter_id}`的下载任务"));
         };
         task.set_state(DownloadTaskState::Pending);
@@ -223,8 +224,12 @@ impl DownloadManager {
 
         for task in tasks {
             let state = *task.state_sender.borrow();
-            if matches!(state, DownloadTaskState::Pending | DownloadTaskState::Downloading) {
-                task.set_state(DownloadTaskState::Paused);
+            if matches!(
+                state,
+                DownloadTaskState::Pending | DownloadTaskState::Downloading
+            ) {
+                // 批量暂停完成后统一落盘。
+                task.state_sender.send_replace(DownloadTaskState::Paused);
             }
         }
 
@@ -243,6 +248,8 @@ impl DownloadManager {
     }
 
     fn save_tasks_inner(&self) -> eyre::Result<()> {
+        // 锁住快照和写入，避免较早的快照反过来覆盖新状态。
+        let _guard = self.save_lock.lock();
         let records: Vec<DownloadTaskRecord> = {
             let tasks = self.download_tasks.read();
             tasks
@@ -267,7 +274,7 @@ impl DownloadManager {
 
         let tasks_file = self.tasks_file_path()?;
         let json = serde_json::to_string_pretty(&records)?;
-        std::fs::write(&tasks_file, json)
+        crate::utils::write_file_atomic(&tasks_file, &json)
             .wrap_err(format!("写入 {} 失败", tasks_file.display()))?;
 
         Ok(())

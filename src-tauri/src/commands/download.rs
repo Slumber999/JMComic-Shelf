@@ -11,7 +11,6 @@ use tracing::instrument;
 use crate::config::LocalLibrarySource;
 use crate::errors::{CommandError, CommandResult};
 use crate::events::UpdateDownloadedComicsEvent;
-use crate::export;
 use crate::extensions::{AppHandleExt, EyreReportToMessage};
 use crate::local_index;
 use crate::types::{ChapterInfo, Comic};
@@ -234,7 +233,11 @@ pub async fn update_downloaded_comics(app: AppHandle) -> CommandResult<()> {
 #[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
-pub fn get_local_comics(app: AppHandle, source: LocalLibrarySource) -> Vec<Comic> {
+pub fn get_local_comics(app: AppHandle, source: LocalLibrarySource, refresh: bool) -> Vec<Comic> {
+    if refresh {
+        local_index::invalidate();
+        crate::reader::clear_archive_indices();
+    }
     match source {
         LocalLibrarySource::DownloadDir => get_downloaded_comics(app),
         LocalLibrarySource::ExportDir => get_exported_comics(app),
@@ -280,7 +283,7 @@ pub fn get_exported_comics(app: AppHandle) -> Vec<Comic> {
             }
         };
 
-        mark_exported_chapters(&mut comic, &comic_export_dir, false);
+        mark_exported_chapters(&mut comic, &comic_export_dir);
 
         // 指向导出目录，方便「打开目录」按钮；同时标记为未下载（只是导出过）
         comic.comic_download_dir = Some(comic_export_dir);
@@ -297,52 +300,13 @@ pub fn get_exported_comics(app: AppHandle) -> Vec<Comic> {
     comics_by_id.into_values().collect()
 }
 
-
-
-/// 根据导出目录里**真实存在**的 pdf / cbz 文件，重算每个章节的导出状态
-/// - reset=true：以文件为准（本地下载的漫画能拿到章节下载目录名，匹配可靠）
-/// - reset=false：只用文件**补上**标记、不清除（导出目录里的漫画拿不到下载目录名，
-///   文件名可能对不上，清掉会误伤）
+/// 详情、库存和阅读器均以可用的本地资源为准，包含旧版合并 PDF 的章节书签。
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub(crate) fn mark_exported_chapters(comic: &mut Comic, comic_export_dir: &Path, reset: bool) {
-    let file_names = |sub_dir: &str, extension: &str| -> Vec<String> {
-        let Ok(read_dir) = std::fs::read_dir(comic_export_dir.join(sub_dir)) else {
-            return Vec::new();
-        };
-        read_dir
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().to_string())
-            .filter(|name| name.to_lowercase().ends_with(extension))
-            .collect()
-    };
-
-    let pdf_files = file_names(export::ExportFormat::Pdf.extension(), ".pdf");
-    let cbz_files = file_names(export::ExportFormat::Cbz.extension(), ".cbz");
-
-    for chapter_info in &mut comic.chapter_infos {
-        let chapter_title = utils::filename_filter(&chapter_info.chapter_title);
-        let mut pdf_names = vec![format!("{chapter_title}.pdf")];
-        let mut cbz_names = vec![format!("{chapter_title}.cbz")];
-        // 本地导出的文件名用的是「章节下载目录名」，和章节标题不一定完全一致
-        if let Some(dir_name) = chapter_info
-            .chapter_download_dir
-            .as_ref()
-            .and_then(|dir| dir.file_name())
-        {
-            let dir_name = dir_name.to_string_lossy();
-            pdf_names.push(format!("{dir_name}.pdf"));
-            cbz_names.push(format!("{dir_name}.cbz"));
-        }
-
-        let pdf_exists = pdf_names.iter().any(|name| pdf_files.contains(name));
-        let cbz_exists = cbz_names.iter().any(|name| cbz_files.contains(name));
-
-        if pdf_exists || reset {
-            chapter_info.is_pdf_exported = pdf_exists;
-        }
-        if cbz_exists || reset {
-            chapter_info.is_cbz_exported = cbz_exists;
-        }
+pub(crate) fn mark_exported_chapters(comic: &mut Comic, comic_export_dir: &Path) {
+    let resources = crate::reader::export_resources(&comic.chapter_infos, comic_export_dir);
+    for (chapter, local) in comic.chapter_infos.iter_mut().zip(resources) {
+        chapter.is_pdf_exported = local.has_pdf();
+        chapter.is_cbz_exported = local.has_cbz();
     }
 }
 
@@ -411,11 +375,45 @@ pub fn get_downloaded_comics(app: AppHandle) -> Vec<Comic> {
         // 取第一个作为保留的漫画
         let mut chosen_comic = comics.remove(0);
         // 导出状态以导出目录里真实的文件为准（元数据里的标记可能是旧的）
-        if let Ok(comic_export_dir) = chosen_comic.get_comic_export_dir(&app) {
-            mark_exported_chapters(&mut chosen_comic, &comic_export_dir, true);
-        }
+        refresh_export_status(&app, &mut chosen_comic);
         unique_comics.push(chosen_comic);
     }
 
     unique_comics
+}
+
+/// 单本查询只读取命中目录，不构造整座书架的漫画对象。
+#[tauri::command(async)]
+#[specta::specta]
+pub fn get_local_comic(app: AppHandle, comic_id: i64, source: LocalLibrarySource) -> Option<Comic> {
+    let (dir, _) = match source {
+        LocalLibrarySource::DownloadDir => local_index::comic_dir_and_name(&app, comic_id),
+        LocalLibrarySource::ExportDir => local_index::export_comic_dir_and_name(&app, comic_id),
+    }?;
+    let mut comic = Comic::from_metadata(&dir.join("元数据.json")).ok()?;
+    if comic.id != comic_id {
+        return None;
+    }
+    if matches!(source, LocalLibrarySource::ExportDir) {
+        mark_exported_chapters(&mut comic, &dir);
+        comic.is_downloaded = Some(false);
+    } else {
+        refresh_export_status(&app, &mut comic);
+    }
+    Some(comic)
+}
+
+pub(crate) fn refresh_export_status(app: &AppHandle, comic: &mut Comic) {
+    // 先按 ID 命中实际目录，兼容导出后改名、修改目录模板和旧版命名。
+    let dir = local_index::export_comic_dir_and_name(app, comic.id)
+        .map(|(dir, _)| dir)
+        .or_else(|| comic.get_comic_export_dir(app).ok());
+    if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
+        mark_exported_chapters(comic, &dir);
+    } else {
+        for chapter in &mut comic.chapter_infos {
+            chapter.is_pdf_exported = false;
+            chapter.is_cbz_exported = false;
+        }
+    }
 }

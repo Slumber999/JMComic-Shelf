@@ -1,13 +1,23 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { defineStore, storeToRefs } from 'pinia'
+import { splitAuthorNames } from '../authorNames.ts'
 import { commands } from '../bindings.ts'
 import { useStore } from '../store.ts'
 
 export type TagPanel =
-  | { kind: 'picker'; comicId: number; tags?: string[] }
+  | { kind: 'picker'; comicId: number; tags?: string[]; author?: string | string[] }
   | { kind: 'quick'; tag: string; x: number; y: number }
 
 export const cleanTags = (tags: string[]) => [...new Set(tags.map((tag) => tag.trim()).filter(Boolean))]
+
+export function tagPickerGroups(author: string | string[], tags: string[]) {
+  const authors = splitAuthorNames(author)
+  const topics = cleanTags(tags).filter(tag => !authors.includes(tag))
+  return [
+    { label: 'tagPicker.authors', items: authors },
+    { label: 'mobile.tagsEntry', items: topics },
+  ].filter(group => group.items.length)
+}
 
 export const useTagLibrary = defineStore('favorite-tags', () => {
   const store = useStore()
@@ -89,7 +99,13 @@ export const useTagLibrary = defineStore('favorite-tags', () => {
     }
   }
 
-  return { tags, uid, loaded, saving, panel, load, save }
+  function openQuick(tag: string, event: MouseEvent) {
+    event.preventDefault()
+    event.stopPropagation()
+    panel.value = { kind: 'quick', tag, x: event.clientX, y: event.clientY }
+  }
+
+  return { tags, uid, loaded, saving, panel, load, save, openQuick }
 })
 
 export function useFavoriteTags(visible: () => boolean) {

@@ -2214,12 +2214,13 @@ dependencies = [
 
 [[package]]
 name = "jmcomic-shelf"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "aes",
  "base64 0.22.1",
  "bytes",
  "eyre",
+ "flate2",
  "image",
  "indexmap 2.10.0",
  "jni",
@@ -2228,6 +2229,7 @@ dependencies = [
  "ndk-context",
  "notify",
  "parking_lot 0.12.3",
+ "png",
  "rayon",
  "reqwest",
  "reqwest-middleware",

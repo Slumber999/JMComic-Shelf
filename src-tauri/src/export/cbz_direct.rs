@@ -72,10 +72,12 @@ pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) ->
         )
     };
 
+    let mut failed = 0usize;
     for comic_id in comic_ids {
         let comic = match utils::get_comic(app.clone(), comic_id).await {
             Ok(comic) => comic,
             Err(err) => {
+                failed += 1;
                 let err_title = format!("获取ID为`{comic_id}`的漫画失败，已跳过");
                 tracing::error!(err_title, message = err.to_message());
                 sleep(Duration::from_secs(interval_sec)).await;
@@ -86,6 +88,7 @@ pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) ->
         // 和别的导出共用同一把锁：同一本漫画不能同时有两个导出写同一个目录
         let export_lock = app.get_export_lock().inner().clone();
         if !export_lock.try_acquire(comic.id) {
+            failed += 1;
             let err_title = format!("漫画`{}`正在导出，已跳过", comic.name);
             tracing::error!(err_title, "已有导出在进行");
             sleep(Duration::from_secs(interval_sec)).await;
@@ -105,20 +108,19 @@ pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) ->
         let comic_export_dir = export_dir.join(utils::filename_filter(&comic.name));
         let total = u32::try_from(comic.chapter_infos.len()).unwrap_or(u32::MAX);
         let task = app.get_export_manager().create_task(
-            uuid::Uuid::new_v4().to_string(),
             comic.id,
             comic.name.clone(),
             ExportTaskKind::CbzDirect,
             total,
             comic_export_dir,
+            None,
         );
 
-        if let Err(err) =
-            export_comic_cbz(&app, &comic, img_concurrency, &task, skip_mode, None).await
-        {
+        if let Err(err) = export_comic_cbz(&app, &comic, img_concurrency, &task, skip_mode).await {
             let err_title = format!("漫画`{}`导出cbz失败", comic.name);
             tracing::error!(err_title, message = err.to_message());
             task.set_state(ExportTaskState::Failed);
+            failed += 1;
         }
 
         // 这本已经导完，间歇的等待不算在锁里，免得这段时间挡住「继续导出」
@@ -126,6 +128,7 @@ pub async fn export_cbz_without_download(app: AppHandle, comic_ids: Vec<i64>) ->
         sleep(Duration::from_secs(interval_sec)).await;
     }
 
+    eyre::ensure!(failed == 0, "{failed} 本漫画未能完整导出，请检查任务列表");
     Ok(())
 }
 
@@ -155,12 +158,12 @@ pub async fn export_missing_chapters(app: &AppHandle, comic: &Comic) -> eyre::Re
     let comic_export_dir = export_dir.join(utils::filename_filter(&comic.name));
     let total = u32::try_from(comic.chapter_infos.len()).unwrap_or(u32::MAX);
     let task = app.get_export_manager().create_task(
-        uuid::Uuid::new_v4().to_string(),
         comic.id,
         comic.name.clone(),
         ExportTaskKind::CbzDirect,
         total,
         comic_export_dir,
+        None,
     );
 
     export_comic_cbz(
@@ -169,10 +172,10 @@ pub async fn export_missing_chapters(app: &AppHandle, comic: &Comic) -> eyre::Re
         img_concurrency,
         &task,
         ExportSkipMode::SkipExisting,
-        None,
     )
-    .await?;
-    Ok(true)
+    .await
+    .inspect_err(|_| task.set_state(ExportTaskState::Failed))?;
+    Ok(task.state() == ExportTaskState::Completed)
 }
 
 /// 最新章节表里有没有还没导出成 cbz 的章节
@@ -215,7 +218,6 @@ pub async fn resume_comic_cbz(
         img_concurrency,
         task,
         ExportSkipMode::SkipExisting,
-        None,
     )
     .await
 }
@@ -264,24 +266,15 @@ pub async fn export_cbz_chapters_without_download(
 
     let comic_export_dir = export_dir.join(utils::filename_filter(&comic.name));
     let task = app.get_export_manager().create_task(
-        uuid::Uuid::new_v4().to_string(),
         comic.id,
         comic.name.clone(),
         ExportTaskKind::CbzDirect,
         total,
         comic_export_dir,
+        Some(only_chapter_ids),
     );
 
-    if let Err(err) = export_comic_cbz(
-        &app,
-        &comic,
-        img_concurrency,
-        &task,
-        skip_mode,
-        Some(&only_chapter_ids),
-    )
-    .await
-    {
+    if let Err(err) = export_comic_cbz(&app, &comic, img_concurrency, &task, skip_mode).await {
         let err_title = format!("漫画{}导出指定章节cbz失败", comic.name);
         tracing::error!(err_title, message = err.to_message());
         task.set_state(ExportTaskState::Failed);
@@ -296,14 +289,12 @@ pub async fn export_cbz_chapters_without_download(
     skip_all,
     fields(comic_id = comic.id, comic_title = comic.name, chapters = comic.chapter_infos.len())
 )]
-/// only_chapter_ids 为 None 时导出整本，Some 时只导出这些章节
 async fn export_comic_cbz(
     app: &AppHandle,
     comic: &Comic,
     img_concurrency: usize,
     task: &Arc<ExportTask>,
     skip_mode: ExportSkipMode,
-    only_chapter_ids: Option<&HashSet<i64>>,
 ) -> eyre::Result<()> {
     let (export_dir, download_format) = {
         let config = app.get_config();
@@ -321,17 +312,18 @@ async fn export_comic_cbz(
         tracing::error!(err_title, message = err.to_message());
     }
     // 导出目录内容变了，本地库索引（本地标签云等）要重建
-    crate::local_index::invalidate();
+    crate::local_index::changed(&comic_export_dir);
 
     // 需要导出的章节（整本，或调用方指定的那些）
     let chapters: Vec<&ChapterInfo> = comic
         .chapter_infos
         .iter()
-        .filter(|chapter| only_chapter_ids.is_none_or(|ids| ids.contains(&chapter.chapter_id)))
+        .filter(|chapter| task.includes(chapter.chapter_id))
         .collect();
 
     let uuid = task.uuid.clone();
     let total = chapters.len();
+    eyre::ensure!(total > 0, "没有可导出的章节");
     task.set_progress(0, u32::try_from(total).unwrap_or(u32::MAX));
     let _ = ExportCbzEvent::Start {
         uuid: uuid.clone(),
@@ -354,11 +346,10 @@ async fn export_comic_cbz(
 
     let sem = Arc::new(Semaphore::new(img_concurrency.max(1)));
 
-    // 用来判断「整本都没导出成功」：这种情况任务不该报完成
-    let mut attempted_chapters = 0usize;
     let mut failed_chapters = 0usize;
 
     for (index, chapter_info) in chapters.into_iter().enumerate() {
+        let done = index - failed_chapters;
         if task.is_paused() || task.is_deleted() {
             break;
         }
@@ -374,15 +365,13 @@ async fn export_comic_cbz(
         };
 
         if should_skip {
-            emit_progress(app, &uuid, index + 1, None, None, Some(chapter_title));
+            emit_progress(app, &uuid, done + 1, None, None, Some(chapter_title));
             task.set_progress(
-                u32::try_from(index + 1).unwrap_or(u32::MAX),
+                u32::try_from(done + 1).unwrap_or(u32::MAX),
                 u32::try_from(total).unwrap_or(u32::MAX),
             );
             continue;
         }
-
-        attempted_chapters += 1;
 
         match export_chapter_cbz(
             app,
@@ -392,7 +381,7 @@ async fn export_comic_cbz(
             download_format,
             sem.clone(),
             &uuid,
-            index,
+            done,
             task,
         )
         .await
@@ -406,7 +395,7 @@ async fn export_comic_cbz(
                     failed_chapters += 1;
                     let err_title = format!("章节`{chapter_title}`导出cbz失败");
                     tracing::error!(err_title, message = err.to_message());
-                    emit_progress(app, &uuid, index + 1, None, None, Some(chapter_title));
+                    continue;
                 }
             }
         }
@@ -416,24 +405,23 @@ async fn export_comic_cbz(
         }
 
         task.set_progress(
-            u32::try_from(index + 1).unwrap_or(u32::MAX),
+            u32::try_from(done + 1).unwrap_or(u32::MAX),
             u32::try_from(total).unwrap_or(u32::MAX),
         );
     }
 
-    // 每一章都失败（多半是断网或图片 CDN 不通）就不算完成，
-    if attempted_chapters > 0 && failed_chapters == attempted_chapters {
-        return Err(eyre!("所有章节都没能导出，请检查网络连接后重试").into());
-    }
-
-    error_event_guard.success = true;
-
     // 被暂停或被删除：不发完成事件
     if task.is_paused() || task.is_deleted() {
+        error_event_guard.success = true;
         tracing::info!("导出任务已暂停或被删除");
         return Ok(());
     }
 
+    eyre::ensure!(
+        failed_chapters == 0,
+        "{failed_chapters} 章导出失败，可继续任务补导缺失章节"
+    );
+    error_event_guard.success = true;
     task.set_state(ExportTaskState::Completed);
 
     let _ = ExportCbzEvent::End {
@@ -702,17 +690,7 @@ fn write_cbz(
         .finish()
         .wrap_err(format!("关闭`{}`失败", tmp_path.display()))?;
 
-    if cbz_path.exists() {
-        std::fs::remove_file(cbz_path)
-            .wrap_err(format!("删除旧的cbz`{}`失败", cbz_path.display()))?;
-    }
-    std::fs::rename(tmp_path, cbz_path).wrap_err(format!(
-        "将`{}`重命名为`{}`失败",
-        tmp_path.display(),
-        cbz_path.display()
-    ))?;
-
-    Ok(())
+    super::publish_export(tmp_path, cbz_path)
 }
 
 #[cfg(test)]
@@ -730,6 +708,7 @@ mod tests {
 
         let tmp_path = dir.join("第1话.cbz.tmp");
         let cbz_path = dir.join("第1话.cbz");
+        std::fs::write(&cbz_path, "old").unwrap();
         let images = vec![
             (0usize, "jpg".to_string(), b"first".to_vec()),
             (1usize, "jpg".to_string(), b"second".to_vec()),

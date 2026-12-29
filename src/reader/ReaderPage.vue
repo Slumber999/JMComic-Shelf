@@ -6,13 +6,14 @@ import { drawPageBlocks } from './pageBlocks.ts'
 
 const props = defineProps<{
   src: string
+  ratio?: number
   index: number
   blocks: number
   nearby: boolean
   pagedWidth?: number
   current: boolean
 }>()
-const emit = defineEmits<{ ready: [] }>()
+const emit = defineEmits<{ ready: []; resizing: [] }>()
 const { t } = useI18n()
 const attempt = ref(0)
 const failed = ref(false)
@@ -55,6 +56,7 @@ watch(
 )
 
 function onLoad() {
+  if (!props.pagedWidth) emit("resizing")
   loaded.value = true
 }
 </script>
@@ -72,7 +74,7 @@ function onLoad() {
     alt=""
     :class="pagedWidth ? 'block max-h-full object-contain' : 'block w-full h-auto'"
     :style="{
-      aspectRatio: !pagedWidth && (!loaded || failed) ? '1' : undefined,
+      aspectRatio: !pagedWidth && (!loaded || failed) ? String(1 / (ratio || 1)) : undefined,
       opacity: blocks > 1 || failed ? 0 : 1,
       position: pagedWidth && blocks > 1 ? 'absolute' : undefined,
       maxWidth: pagedWidth ? pagedWidth + '%' : undefined,
@@ -90,7 +92,7 @@ function onLoad() {
     v-if="failed || (!loaded && nearby)"
     class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-gray-400 text-xs">
     <template v-if="failed">
-      <span>{{ t('reader.imageFailed') }} · {{ index + 1 }}</span>
+      <slot name="failure"><span>{{ t('reader.imageFailed') }} · {{ index + 1 }}</span></slot>
       <button type="button" class="retry pointer-events-auto" @click.stop="retry">{{ t('common.retry') }}</button>
     </template>
     <template v-else>

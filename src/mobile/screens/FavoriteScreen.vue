@@ -15,6 +15,7 @@ import type {
 import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { useStore } from '../../store.ts'
+import { useFavoriteRequests } from '../../favoriteFolders.ts'
 import { coverThumbUrl } from '../../reader/protocol.ts'
 import { tagExpandLabel, useTagCloudPaging } from '../../tagCloudPaging.ts'
 import { hideRareTags, RARE_TAG_MIN_COUNT } from '../../hideRareTags.ts'
@@ -40,7 +41,8 @@ import { retryResult } from '../netRetry.ts'
 import { registerSelection } from '../selectionMode.ts'
 import { useSelection } from '../useSelection.ts'
 import { useFavoriteGroups } from '../useFavoriteGroups.ts'
-import { useOverlayLayer } from '../useNavStack.ts'
+import { usePageLayer } from '../useNavStack.ts'
+import { removeTemporaryWithUndo, useUndoMessage } from '../../useUndoMessage.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 
 /// 收藏夹服务端每页约 20 条（与桌面一致：一次并取两页 = 40 条）
@@ -58,6 +60,7 @@ const { scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
 const dialog = useDialog()
 const message = useMessage()
+const showUndo = useUndoMessage()
 const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarget]; login: [] }>()
 
 interface FolderOption {
@@ -79,6 +82,7 @@ interface FavoriteCache {
 /// 位置记忆 / 数据缓存共用的上下文：收藏夹 + 搜索词 + 标签
 function memoryContext(): string {
   return JSON.stringify({
+    uid: store.userProfile?.uid,
     folderId: folderId.value,
     tags: selectedTags.value,
     search: activeKeyword.value,
@@ -90,6 +94,7 @@ const folders = ref<FolderOption[]>([])
 const folderCounts = ref<Map<number, number>>(new Map())
 const folderCountsLoading = ref(false)
 const folderId = ref(0)
+const favoriteRequest = useFavoriteRequests(() => folderId.value)
 const comics = ref<ComicInFavorite[]>([])
 const total = ref(0)
 /// 服务端每页条数：只用来估算建立索引要扫几页
@@ -110,9 +115,9 @@ const {
   findFavoriteGroup,
   createFavoriteGroup,
   renameFavoriteGroup,
-  deleteFavoriteGroup,
+  removeGroupWithUndo,
   addComicsToGroup,
-  removeComicsFromGroup,
+  removeMembersWithUndo,
   setGroupMeta,
 } = useFavoriteGroups()
 const groupViewOpen = ref(false)
@@ -143,7 +148,8 @@ const tagsExpanded = computed(() => activeFilter.value === 'tags')
 const visibleFilter = computed(() => (showGroupDrawer.value || tagsExpanded.value ? activeFilter.value : null))
 
 // 分组视图压在收藏夹这一屏里：返回键先收起分组，再走原来的屏幕返回
-useOverlayLayer(groupViewOpen)
+usePageLayer(computed(() => !!visibleFilter.value), () => { activeFilter.value = null })
+usePageLayer(groupViewOpen, closeGroupView)
 
 watch(groupViewOpen, (open) => {
   if (open) {
@@ -385,9 +391,10 @@ const tagProgressText = computed(() => {
 /// 只刷新文件夹列表，不动当前列表（临时收藏夹模式也要能切回官方文件夹）
 async function refreshFolderList() {
   if (store.userProfile === undefined) return
+  const current = favoriteRequest()
   try {
     const result = await commands.getFavoriteFolder(0, 1, 'FavoriteTime')
-    if (result.status === 'error') return
+    if (!current() || result.status === 'error') return
     folders.value = [
       { id: 0, label: t('favorite.allFolders') },
       ...result.data.folderList.map((folder) => ({ id: Number(folder.FID), label: folder.name })),
@@ -410,8 +417,8 @@ async function loadTempFavorites(nextPage: number) {
     if (currentRequest !== requestId || folderId.value !== TEMP_FOLDER_ID) return
     total.value = list.length
     serverPageSize.value = LIST_PAGE_SIZE
-    page.value = nextPage
-    comics.value = slicePage(list, nextPage, LIST_PAGE_SIZE)
+    page.value = Math.min(nextPage, pageCountOf(list.length, LIST_PAGE_SIZE))
+    comics.value = slicePage(list, page.value, LIST_PAGE_SIZE)
     const next = new Map(folderCounts.value)
     next.set(TEMP_FOLDER_ID, list.length)
     folderCounts.value = next
@@ -422,6 +429,12 @@ async function loadTempFavorites(nextPage: number) {
     if (currentRequest === requestId) loading.value = false
   }
 }
+
+watch(() => store.tempFavoritesRevision, () => {
+  clearListCache(MEMORY_KEY)
+  if (folderId.value === TEMP_FOLDER_ID) void loadTempFavorites(page.value)
+  else if (folders.value.length) void loadFolderCounts()
+})
 
 async function load(nextPage: number) {
   if (folderId.value === TEMP_FOLDER_ID) {
@@ -436,13 +449,14 @@ async function load(nextPage: number) {
   loading.value = true
   failed.value = false
   const firstServerPage = (nextPage - 1) * SERVER_PAGES_PER_PAGE + 1
+  const targetFolder = folderId.value
   // 刷新失败时保留已经拿到的这一页，只弹一条轻提示
   const hadData = comics.value.length > 0
 
   try {
     const results = await Promise.all(
       Array.from({ length: SERVER_PAGES_PER_PAGE }, (_, index) =>
-        retryResult(() => commands.getFavoriteFolder(folderId.value, firstServerPage + index, 'FavoriteTime')),
+        retryResult(() => commands.getFavoriteFolder(targetFolder, firstServerPage + index, 'FavoriteTime')),
       ),
     )
     if (currentRequest !== requestId) {
@@ -503,9 +517,11 @@ async function loadFolderCounts() {
     return
   }
   folderCountsLoading.value = true
+  const profile = store.userProfile
   try {
-    if (store.userProfile === undefined) {
-      folderCounts.value = new Map([[TEMP_FOLDER_ID, (await commands.getTempFavorites()).length]])
+    if (profile === undefined) {
+      const count = (await commands.getTempFavorites()).length
+      if (!store.userProfile) folderCounts.value = new Map([[TEMP_FOLDER_ID, count]])
       return
     }
     const results = await Promise.all(
@@ -516,18 +532,20 @@ async function loadFolderCounts() {
           : undefined
       }),
     )
+    const count = (await commands.getTempFavorites()).length
+    if (store.userProfile?.uid !== profile.uid) return
     const next = new Map(folderCounts.value)
     for (const entry of results) {
       if (entry !== undefined) {
         next.set(entry[0], entry[1])
       }
     }
-    next.set(TEMP_FOLDER_ID, (await commands.getTempFavorites()).length)
+    next.set(TEMP_FOLDER_ID, count)
     folderCounts.value = next
   } catch (error) {
     console.error(error)
   } finally {
-    folderCountsLoading.value = false
+    if (store.userProfile?.uid === profile?.uid) folderCountsLoading.value = false
   }
 }
 
@@ -543,7 +561,9 @@ async function onSearchFocus() {
   if (tagIndex.value !== null || indexBuilding.value) {
     return
   }
+  const current = favoriteRequest()
   await loadFavoritesIndex()
+  if (!current()) return
   if (tagIndex.value === null) {
     promptBuildIndex()
   }
@@ -559,7 +579,9 @@ async function applySearch() {
     return
   }
   if (tagIndex.value === null) {
+    const current = favoriteRequest()
     await loadFavoritesIndex()
+    if (!current()) return
     if (tagIndex.value === null) {
       // 回车是明确动作：即使之前取消过提示，也要再问一次
       promptBuildIndex(true)
@@ -583,10 +605,10 @@ async function loadFavoritesIndex() {
   if (store.userProfile === undefined) {
     return
   }
-  const targetFolder = folderId.value
-  const index = await commands.getFavoritesIndex(targetFolder)
+  const current = favoriteRequest('index')
+  const index = await commands.getFavoritesIndex(folderId.value)
   // 读的时候换了收藏夹：这份结果属于上一个目录，丢掉
-  if (folderId.value !== targetFolder) {
+  if (!current()) {
     return
   }
   tagIndex.value = index
@@ -603,9 +625,9 @@ async function loadFavoriteTags() {
   if (store.userProfile === undefined) {
     return
   }
-  const targetFolder = folderId.value
-  const snapshot = await commands.getFavoritesTags(targetFolder)
-  if (folderId.value !== targetFolder) {
+  const current = favoriteRequest('tags')
+  const snapshot = await commands.getFavoritesTags(folderId.value)
+  if (!current()) {
     return
   }
   favoriteTags.value = snapshot.tags
@@ -630,13 +652,13 @@ async function autoRefreshIndex() {
     return
   }
   // 索引是本地文件，先读一次：没建过就直接返回
-  const index = await commands.getFavoritesIndex(folderId.value)
-  if (index === null) {
+  const current = favoriteRequest()
+  await loadFavoritesIndex()
+  if (!current() || tagIndex.value === null) {
     return
   }
-  tagIndex.value = index
   await loadFavoriteTags()
-  if (tagCached.value === 0) {
+  if (!current() || tagCached.value === 0) {
     return
   }
 
@@ -647,16 +669,15 @@ async function autoRefreshIndex() {
   indexRefreshTotal.value = 0
   try {
     const result = await commands.updateFavoritesIndex(targetFolder)
+    if (!current()) return
     if (result.status === 'error') {
       showError(result.error)
       return
     }
-    // 扫描期间换了收藏夹：结果已经属于别的目录，直接作废
-    if (folderId.value !== targetFolder) {
-      return
-    }
     await loadFavoritesIndex()
+    if (!current()) return
     await loadFavoriteTags()
+    if (!current()) return
     // 新收藏还没有标签：用「补标签」同一套命令按本数报进度
     const newIds = tagIndexComics.value
       .filter(
@@ -666,11 +687,12 @@ async function autoRefreshIndex() {
       .map((comic) => comic.id)
     indexRefreshTotal.value = newIds.length
     for (let offset = 0; offset < newIds.length; offset += TAG_FETCH_CHUNK) {
-      if (folderId.value !== targetFolder) {
+      if (!current()) {
         break
       }
       const chunk = newIds.slice(offset, offset + TAG_FETCH_CHUNK)
       const fetched = await commands.fetchComicTags(chunk, chunk.length)
+      if (!current()) return
       if (fetched.status === 'error') {
         showError(fetched.error)
         break
@@ -710,9 +732,11 @@ function promptBuildIndex(force = false) {
 }
 
 async function buildIndex() {
+  const current = favoriteRequest()
   indexBuilding.value = true
   try {
     const result = await commands.buildFavoritesIndex(folderId.value)
+    if (!current()) return
     if (result.status === 'error') {
       showError(result.error)
       return
@@ -753,12 +777,13 @@ async function fetchMissingTags() {
   if (tagFetching.value || tagIndex.value === null) {
     return
   }
+  const current = favoriteRequest()
   tagFetchCancelled.value = false
   tagCheckFailed.value = 0
   tagFetching.value = true
   try {
     let budget = TAG_FETCH_BUDGET
-    while (budget > 0 && !tagFetchCancelled.value) {
+    while (budget > 0 && !tagFetchCancelled.value && current()) {
       const ids = tagIndexComics.value
         .filter((comic) => comicTags.value.get(comic.id) === undefined)
         .slice(0, Math.min(TAG_FETCH_CHUNK, budget))
@@ -767,6 +792,7 @@ async function fetchMissingTags() {
         break
       }
       const result = await commands.fetchComicTags(ids, ids.length)
+      if (!current()) return
       if (result.status === 'error') {
         showError(result.error)
         break
@@ -1100,9 +1126,9 @@ function deleteActiveGroup() {
     positiveText: t('favorite.groups.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      deleteFavoriteGroup(group.id)
+      const undo = removeGroupWithUndo(group.id)
       groupViewOpen.value = false
-      message.success(t('favorite.groups.deleted', { name: group.name }))
+      if (undo) showUndo(t('favorite.groups.deleted', { name: group.name }), undo)
     },
   })
 }
@@ -1114,9 +1140,9 @@ function removeSelectedFromGroup() {
     return
   }
   const count = selectedIds.value.size
-  removeComicsFromGroup(group.id, [...selectedIds.value])
+  const undo = removeMembersWithUndo(group.id, [...selectedIds.value])
   exit()
-  message.success(t('favorite.groups.removeDone', { count }))
+  if (undo) showUndo(t('favorite.groups.removeDone', { count }), undo)
 }
 
 /// 批量操作按用户看到的顺序逐本处理：先按当前列表（筛选时是命中集）的展示顺序，
@@ -1137,6 +1163,7 @@ function orderByListOrder(ids: number[]): number[] {
 
 /// 并行取选中漫画的详情并缓存
 async function loadSelectedComics(): Promise<Comic[]> {
+  const current = favoriteRequest()
   const ids = orderByListOrder([...selectedIds.value])
   preparing.value = true
   batchDone.value = 0
@@ -1154,6 +1181,7 @@ async function loadSelectedComics(): Promise<Comic[]> {
             console.error(result.error)
             return undefined
           }
+          if (!current()) return undefined
           detailCache.set(id, result.data)
           return result.data
         } catch (error) {
@@ -1176,7 +1204,9 @@ async function startBatch(mode: 'download' | 'export') {
     return
   }
   batchSheetMode.value = mode
+  const current = favoriteRequest()
   const comics = await loadSelectedComics()
+  if (!current()) return
   if (comics.length === 0) {
     message.warning(t('mobile.startFailed'))
     return
@@ -1405,9 +1435,10 @@ async function exportSelectedPdf() {
   message.info(t('exportProgress.pdfQueued'))
   exit()
   const results = await Promise.all(jobs)
-  const failed = results.filter(result => result.status === 'error').length
+  const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
+  const completed = results.filter(result => result.status === 'ok').length
   if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
-  else message.success(t('mobile.pdfExported', { count: jobs.length }))
+  else if (completed) message.success(t('mobile.pdfExported', { count: completed }))
 }
 
 /// 取消收藏：只移除收藏，不删除本地文件；逐本调用和桌面收藏按钮同一个命令
@@ -1416,16 +1447,34 @@ async function unfavoriteSelected() {
     return
   }
   const comicIds = [...selectedIds.value]
+  const current = favoriteRequest()
+  if (folderId.value === TEMP_FOLDER_ID) {
+    busyAction.value = 'unfavorite'
+    try {
+      const { count, undo } = await removeTemporaryWithUndo(comicIds)
+      if (current()) exit()
+      if (count) showUndo(t('favorite.unfavorited', { count }), undo)
+    } catch (error) {
+      console.error(error)
+      message.error(t('favorite.failedCount', { count: comicIds.length }))
+    } finally {
+      busyAction.value = ''
+    }
+    return
+  }
   dialog.warning({
     title: t('favorite.unfavoriteTitle'),
     content: t('favorite.unfavoriteConfirm', { count: comicIds.length }),
     positiveText: t('favorite.unfavorite'),
     negativeText: t('common.cancel'),
-    onPositiveClick: () => void runUnfavorite(comicIds),
+    onPositiveClick: () => {
+      if (current()) void runUnfavorite(comicIds)
+    },
   })
 }
 
 async function runUnfavorite(comicIds: number[]) {
+  const current = favoriteRequest()
   busyAction.value = 'unfavorite'
   batchDone.value = 0
   batchTotal.value = comicIds.length
@@ -1433,16 +1482,15 @@ async function runUnfavorite(comicIds: number[]) {
   let failed = 0
   try {
     for (const comicId of comicIds) {
+      if (!current()) return
       try {
-        const result =
-          folderId.value === TEMP_FOLDER_ID
-            ? await commands.removeTempFavorite(comicId)
-            : await commands.toggleFavorite(comicId)
+        const result = await commands.toggleFavorite(comicId)
+        if (!current()) return
         if (result.status === 'error') {
           failed += 1
           console.error(result.error)
         } else {
-          if (folderId.value !== TEMP_FOLDER_ID) store.favoriteChanges.set(comicId, false)
+          store.favoriteChanges.set(comicId, false)
           removed += 1
         }
       } catch (error) {
@@ -1455,6 +1503,7 @@ async function runUnfavorite(comicIds: number[]) {
     busyAction.value = ''
   }
 
+  if (!current()) return
   exit()
   clearListCache(MEMORY_KEY)
   // 整页取消完就回空态：从第一页重新拉当前文件夹，计数与标签一起刷新
@@ -1484,12 +1533,15 @@ async function refresh() {
   clearListCache(MEMORY_KEY)
   exit()
   page.value = 1
+  const current = favoriteRequest()
   await load(1)
+  if (!current()) return
   if (tagsExpanded.value || filterActive.value) {
     await refreshTagData()
   }
   // 后台进行，不挡住列表：进度显示在顶部那一小条
-  void autoRefreshIndex()
+  if (!current()) return
+  if (folderId.value !== TEMP_FOLDER_ID) void autoRefreshIndex()
   scrollToTop()
 }
 
@@ -1508,11 +1560,13 @@ const savedState = (() => {
     return undefined
   }
   try {
-    return JSON.parse(saved.context) as {
+    const state = JSON.parse(saved.context) as {
+      uid?: string
       folderId?: number
       tags?: string[]
       search?: string
     }
+    return state.uid === store.userProfile?.uid ? state : undefined
   } catch (error) {
     console.error(error)
     return undefined
@@ -1525,22 +1579,29 @@ if (typeof savedState?.folderId === 'number') {
   activeKeyword.value = savedState.search ?? ''
 }
 
+let firstVisit = true
 watch(
-  () => store.userProfile,
-  async (profile) => {
-    if (profile !== undefined && folderId.value === TEMP_FOLDER_ID) {
-      folderId.value = 0
-      page.value = 1
-    }
-
-    if (profile === undefined) {
+  () => store.userProfile?.uid,
+  async (uid) => {
+    const restoreCache = firstVisit && !!uid
+    firstVisit = false
+    // 切换账号可以直接从 A 切到 B，中途不一定有退出登录事件。
+    if (!restoreCache) {
+      requestId++
+      clearListMemory(MEMORY_KEY)
       clearListCache(MEMORY_KEY)
-      folderId.value = TEMP_FOLDER_ID
+      folderId.value = uid ? 0 : TEMP_FOLDER_ID
       comics.value = []
       total.value = 0
+      serverPageSize.value = 0
       folders.value = []
       page.value = 1
       exit()
+      activeFilter.value = null
+      downloadSheetShowing.value = exportSheetShowing.value = false
+      batchSheetShowing.value = pickShowing.value = false
+      pendingPlans.value = []
+      detailCache.clear()
       tagIndex.value = null
       favoriteTags.value = []
       comicTags.value = new Map()
@@ -1551,6 +1612,7 @@ watch(
       keyword.value = ''
       activeKeyword.value = ''
       folderCounts.value = new Map()
+      folderCountsLoading.value = false
       groupViewOpen.value = false
       tagCheckConfirmed.clear()
       indexPromptDismissed.clear()
@@ -1559,6 +1621,11 @@ watch(
       return
     }
 
+    if (folderId.value === TEMP_FOLDER_ID) {
+      folderId.value = 0
+      page.value = 1
+    }
+    const current = favoriteRequest()
     // 有缓存且是同一收藏夹 / 筛选条件：直接复用，返回时秒开
     const cache = readListCache<FavoriteCache>(MEMORY_KEY)
     if (
@@ -1574,6 +1641,7 @@ watch(
       page.value = Math.min(cache.page, pageCount.value)
       // 缓存里的文件夹可能已在服务端删除：静默刷新一次，别让旧名字一直留着
       await refreshFolderList()
+      if (!current()) return
       if (
         folderId.value !== 0 &&
         folderId.value !== TEMP_FOLDER_ID &&
@@ -1593,6 +1661,7 @@ watch(
     const restorePage =
       saved !== undefined && savedState?.folderId === folderId.value ? saved.page : 1
     await load(restorePage)
+    if (!current()) return
     const restoreTags =
       savedState?.folderId === folderId.value && (savedState.tags?.length ?? 0) > 0
     const restoreSearch =
@@ -1600,6 +1669,7 @@ watch(
     // 抽屉开着、要恢复搜索/标签筛选时重读快照：取消收藏后计数要跟着变
     if (tagsExpanded.value || restoreTags || restoreSearch) {
       await refreshTagData()
+      if (!current()) return
     }
     // 从详情返回：先把标签筛选恢复出来，再按它算页码
     if (restoreTags && tagIndex.value !== null) {
@@ -1612,10 +1682,11 @@ watch(
       await restore(saved.scrollTop)
     }
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
 
 onBeforeUnmount(() => {
+  requestId++
   save(page.value, memoryContext())
   writeListCache<FavoriteCache>(MEMORY_KEY, {
     context: memoryContext(),

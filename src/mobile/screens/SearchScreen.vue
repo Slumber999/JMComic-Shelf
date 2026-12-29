@@ -30,7 +30,9 @@ import SearchHistory from '../components/search/SearchHistory.vue'
 import SearchTagGroups from '../components/search/SearchTagGroups.vue'
 import MobileSheet from '../components/MobileSheet.vue'
 import { clearListCache, readListCache, writeListCache } from '../listCache.ts'
-import { measureBeacon } from '../measure.ts'
+import { useUndoMessage } from '../../useUndoMessage.ts'
+import { listLocalHistory } from '../../reader/history.ts'
+import { usePageLayer } from '../useNavStack.ts'
 import { clearListMemory, readListMemory, useListMemory } from '../listMemory.ts'
 import { retryResult } from '../netRetry.ts'
 import { LIST_PAGE_SIZE, SEARCH_PAGE_SIZE, pageCountOf, slicePage } from '../paging.ts'
@@ -44,6 +46,9 @@ import {
 import { useScreenScroll } from '../useScrollHost.ts'
 import { WEEKLY_DAYS, WEEKLY_TYPES, todayWeekday } from '../../weeklySerial.ts'
 import type { DetailTarget, MobileScreen, NovelTarget } from '../useNavStack.ts'
+import { visibleItems } from '../layoutPreferences.ts'
+import { ENGLISH_MANGA_TAG, TAG_BEFORE_ENGLISH, useSearchCategories, useTopCategories } from '../searchCategories.ts'
+import type { SearchCategory } from '../searchCategories.ts'
 
 /// 默认列表就是桌面分类树里的「最新A漫」：全部漫画按最近更新排序（c=0）
 const LATEST_CATEGORY_SLUG = '0'
@@ -71,9 +76,6 @@ const MAX_CACHED_CATEGORIES = 200
 const TAGS_CACHE_CHARS_BUDGET = 192 * 1024
 /// 首屏前 6 张不吃懒加载（两行），其余一律 lazy
 const EAGER_COVERS = 6
-/// 这三个标签在接口返回里位置靠后：前端把它们排到「English Manga」前面，其余顺序不动
-const TAG_BEFORE_ENGLISH = ['禁漫去碼', '禁漫漢化組']
-const ENGLISH_MANGA_TAG = 'English Manga'
 
 /// idle = 空闲态（不预取任何列表）；其余都是结果态，结果区排在标签区下方
 type ListMode = 'idle' | 'latest' | 'category' | 'search' | 'novel' | 'ranking' | 'weekly'
@@ -236,6 +238,7 @@ function writeOfficialCache<T>(key: string, savedAt: number, data: T): void {
 const { t } = useI18n()
 const store = useStore()
 const message = useMessage()
+const showUndo = useUndoMessage()
 const { host, scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
 const props = defineProps<{ initialKeyword?: string }>()
@@ -319,6 +322,10 @@ const history = ref<string[]>([])
 loadHistory()
 /// 焦点在搜索框（或历史面板）里时，历史面板展开在搜索框正下方
 const historyOpen = ref(false)
+usePageLayer(historyOpen, () => {
+  historyOpen.value = false
+  keywordInput.value?.blur()
+})
 const searchBox = ref<HTMLElement>()
 // 只在结果列表回滚时带回搜索框，输入中保持可见。
 const hideSearch = ref(false)
@@ -340,31 +347,42 @@ const keywordInput = ref<HTMLInputElement>()
 const selectedTags = ref<string[]>([])
 const localTags = ref<LocalTag[]>([])
 const localTagsLoaded = ref(false)
+const homeSections = computed(() => visibleItems('home'))
+const recent = computed(() => listLocalHistory().slice(0, 6))
+const tagOperatorMode = ref<'include' | 'exclude' | null>(null)
+const operatorSheetShowing = ref(false)
+const showSection = (id: string) => operatorSheetShowing.value || (drawerOpen.value && homeSections.value.includes(id))
 /// 官方用户收藏的搜索标签（/tags_favorite）
-const favoriteTags = useFavoriteTags(() => drawerOpen.value)
+const favoriteTags = useFavoriteTags(() => showSection('savedTags'))
+watch(() => showSection('localTags'), (shown) => {
+  if (shown) void loadLocalTags()
+}, { immediate: true })
 /// 连点分类/标签/翻页时只认最后一次请求
 let requestId = 0
 let handledPendingSearch = false
 
 /// 分类请求会缓存到 store，整个会话只拉一次
 const categoryResp = computed(() => store.categoryResp)
-/// 常驻按钮只放真正的一级分类；空 slug 的「最新A漫」等价于默认列表，不重复出现
-const topCategories = computed(() => {
-  const list = (categoryResp.value?.categories ?? []).filter(
-    (category) => category.name !== '' && category.slug !== '',
-  )
-  // 汉化组 / 去码这两项接口里排在后面，挪到 English Manga 之前（稳定排序，其余不动）
-  const before = list.filter((category) => TAG_BEFORE_ENGLISH.includes(category.name))
-  if (before.length === 0) {
-    return list
-  }
-  const rest = list.filter((category) => !TAG_BEFORE_ENGLISH.includes(category.name))
-  const englishIndex = rest.findIndex((category) => category.name === ENGLISH_MANGA_TAG)
-  if (englishIndex < 0) {
-    return list
-  }
-  return [...rest.slice(0, englishIndex), ...before, ...rest.slice(englishIndex)]
+const topCategories = useTopCategories()
+const categoryItems = useSearchCategories(topCategories)
+const categoryButtons = computed(() => {
+  const byId = new Map(categoryItems.value.map((item) => [item.id, item]))
+  return visibleItems('categories', [...byId.keys()]).map((id) => byId.get(id)!)
 })
+const activeCategoryButton = computed(() => {
+  if (mode.value === 'search' && activeQuery.value === UNRATED_TAG) return 'unrated'
+  return activeCategory.value ? 'category:' + activeCategory.value.id : mode.value
+})
+
+function selectCategoryButton(item: SearchCategory) {
+  if (item.category) selectCategory(item.category)
+  else if (item.id === 'latest') showLatest()
+  else if (item.id === 'novel') selectNovel()
+  else if (item.id === 'ranking') selectRanking()
+  else if (item.id === 'weekly') selectWeekly()
+  else if (item.id === 'unrated') toggleUnrated()
+}
+
 /// 标签云按接口分组展示，只把去码/汉化组提到 English Manga 前面，其余保持原顺序
 const tagBlocks = computed(() =>
   (categoryResp.value?.blocks ?? []).map((block) => ({ ...block, content: sortTags(block.content) })),
@@ -389,8 +407,6 @@ const pageCount = computed(() =>
 )
 /// 小说接口一次返回整份列表，页码在本地切
 const displayNovels = computed(() => slicePage(novels.value, page.value, LIST_PAGE_SIZE))
-const tagOperatorMode = ref<'include' | 'exclude' | null>(null)
-const operatorSheetShowing = ref(false)
 const operatorSelectedTags = computed(() => {
   const mode = tagOperatorMode.value
   if (mode === null) return []
@@ -499,7 +515,6 @@ async function load(nextPage: number) {
   }
 
   // 临时测量：列表接口耗时 / 卡片进 DOM 耗时（页面时钟，和封面 Resource Timing 同一基准）
-  const startedAt = performance.now()
   loading.value = true
   failed.value = false
   loaded.value = false
@@ -602,9 +617,6 @@ async function load(nextPage: number) {
     page.value = nextPage
     loaded.value = true
     void measureCardHeight()
-    measureBeacon(`list api=${mode.value} ms=${Math.round(performance.now() - startedAt)} n=${data.content.length} now=${Math.round(performance.now())}`)
-    await nextTick()
-    measureBeacon(`cards ms=${Math.round(performance.now() - startedAt)} n=${data.content.length} now=${Math.round(performance.now())}`)
   } catch (error) {
     console.error(error)
     if (currentRequest === requestId) {
@@ -832,7 +844,6 @@ function onSearchFocusOut(event: FocusEvent) {
 function toggleTagDrawer() {
   tagManualOpen.value = !drawerOpen.value
   if (drawerOpen.value) {
-    void loadLocalTags()
     // 缓存陈旧时后台刷新
     if (isOfficialCacheStale()) {
       void loadOfficialTags()
@@ -967,6 +978,7 @@ async function loadLocalTags() {
   try {
     localTags.value = await commands.getLocalTagsAll()
   } catch (error) {
+    localTagsLoaded.value = false
     console.error(error)
   }
 }
@@ -975,12 +987,13 @@ const displayTotal = computed(() => (isNovelMode.value ? novels.value.length : t
 
 /// 外壳全部渲染（总高度一次确定，分页器不漂移）；卡片高度测一次写进 CSS 变量，
 /// 屏幕外的卡用 content-visibility 跳过布局/绘制，图片仍按可见性挂载
-const comicsGrid = ref<HTMLElement>()
+const comicsGrid = ref<InstanceType<typeof ComicGrid>>()
 const cardHeightPx = ref(0)
 
 async function measureCardHeight() {
   await nextTick()
-  const card = comicsGrid.value?.querySelector('.comic-card') as HTMLElement | null
+  const grid: HTMLElement | undefined = comicsGrid.value?.$el
+  const card = grid?.querySelector<HTMLElement>('.comic-card')
   const height = card?.offsetHeight ?? 0
   if (height > 0) {
     cardHeightPx.value = height
@@ -1032,14 +1045,19 @@ function pushHistory(value: string) {
   saveHistory()
 }
 
-function clearHistory() {
-  history.value = []
+function removeHistory(value?: string) {
+  const before = readStoredHistory()
+  const removed = before.filter((item) => value === undefined || item === value)
+  if (!removed.length) return
+  history.value = value === undefined ? [] : before.filter((item) => item !== value)
   saveHistory()
-}
-
-function removeHistory(value: string) {
-  history.value = readStoredHistory().filter((item) => item !== value)
-  saveHistory()
+  showUndo(t(value === undefined ? 'undo.historyAll' : 'undo.history'), () => {
+    const latest = readStoredHistory()
+    const additions = latest.filter((item) => !before.includes(item))
+    history.value = [...additions, ...before.filter((item) => removed.includes(item) || latest.includes(item))].slice(0, MAX_HISTORY)
+    saveHistory()
+    return true
+  })
 }
 
 /// 点历史 = 填回搜索框再搜一次
@@ -1260,10 +1278,6 @@ onMounted(async () => {
   searchResetToken = setSearchResetHandler(resetToInitial)
   loadHistory()
   void loadOfficialTags()
-  // 标签区默认展开，本地标签也要跟着读一次
-  if (drawerOpen.value) {
-    void loadLocalTags()
-  }
   if (handledPendingSearch) {
     return
   }
@@ -1345,61 +1359,24 @@ onBeforeUnmount(() => {
           :items="history"
           @select="useHistory"
           @remove="removeHistory"
-          @clear="clearHistory" />
+          @clear="removeHistory()" />
       </div>
 
     </div>
 
-    <div class="head">
-      <!-- 常驻的一级分类按钮：小说与排行榜和分类同级，四者互斥 -->
-      <div class="category-bar">
+    <div v-if="categoryButtons.length || sortable || mode === 'ranking' || mode === 'weekly'" class="head">
+      <div v-if="categoryButtons.length" class="category-bar">
         <button
-          class="category-chip all"
-          :class="{ active: mode === 'latest' }"
-          type="button"
-          @click="showLatest">
-          {{ t('ranking.all') }}
-        </button>
-        <button
+          v-for="item in categoryButtons"
+          :key="item.id"
           class="category-chip"
-          :class="{ active: mode === 'novel' }"
+          :class="{ active: item.id === activeCategoryButton }"
+          :aria-pressed="item.id === activeCategoryButton"
+          :title="item.id === 'unrated' ? t('mobile.unratedHint') : undefined"
           type="button"
-          @click="selectNovel">
-          {{ t('tab.novel') }}
+          @click="selectCategoryButton(item)">
+          {{ item.label }}
         </button>
-        <button
-          class="category-chip"
-          :class="{ active: mode === 'ranking' }"
-          type="button"
-          @click="selectRanking">
-          {{ t('tab.ranking') }}
-        </button>
-        <button
-          class="category-chip"
-          :class="{ active: mode === 'weekly' }"
-          type="button"
-          @click="selectWeekly">
-          {{ t('mobile.weeklyUpdate') }}
-        </button>
-        <template v-for="category in topCategories" :key="category.id">
-          <!-- 官方标签「禁漫去碼」：固定在 English Manga 前，和分类互斥 -->
-          <button
-            v-if="category.name === ENGLISH_MANGA_TAG"
-            class="category-chip unrated"
-            :class="{ active: mode === 'search' && activeQuery === UNRATED_TAG }"
-            type="button"
-            :title="t('mobile.unratedHint')"
-            @click="toggleUnrated">
-            {{ t('mobile.unrated') }}
-          </button>
-          <button
-            class="category-chip"
-            :class="{ active: activeCategory?.id === category.id }"
-            type="button"
-            @click="selectCategory(category)">
-            {{ category.name }}
-          </button>
-        </template>
       </div>
 
       <!-- 排行榜：第一排类型（与首页分类同源，'0' = 全部），第二排周期；两排都单选，组合起来请求 -->
@@ -1489,7 +1466,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 标签区默认展开，只有用户手动点标题才收起（选择记在 localStorage） -->
-    <div class="tag-drawer">
+    <div v-if="homeSections.length" class="tag-drawer">
       <button
         class="drawer-toggle"
         type="button"
@@ -1507,6 +1484,7 @@ onBeforeUnmount(() => {
       </button>
       <search-tag-groups
         v-if="drawerOpen"
+        :sections="homeSections"
         :blocks="tagBlocks"
         :favorite-tags="favoriteTags"
         :local-tags="localTags"
@@ -1514,7 +1492,33 @@ onBeforeUnmount(() => {
         :empty-text="t('mobile.tagsUnavailable')"
         :clear-text="t('search.resetFilters')"
         @select="onTagClick"
-        @clear="selectedTags = []" />
+        @clear="selectedTags = []">
+        <template #history>
+          <div v-if="history.length" class="tag-group">
+            <span class="tag-group-title">{{ t('search.history') }}</span>
+            <div class="tag-list">
+              <button v-for="item in history" :key="item" type="button" class="tag" @click="useHistory(item)">
+                {{ item }}
+              </button>
+            </div>
+          </div>
+        </template>
+        <template #recent>
+          <div v-if="recent.length" class="tag-group">
+            <span class="tag-group-title">{{ t('layout.recent') }}</span>
+            <div class="tag-list">
+              <button
+                v-for="item in recent"
+                :key="item.comicId"
+                type="button"
+                class="tag"
+                @click="emit('navigate', 'detail', { comicId: item.comicId, title: item.comicTitle })">
+                {{ item.comicTitle || 'JM' + item.comicId }}
+              </button>
+            </div>
+          </div>
+        </template>
+      </search-tag-groups>
     </div>
 
     <!-- 列表区只在结果态出现；空闲态停在搜索框 + 标签区 -->
@@ -1819,6 +1823,10 @@ onBeforeUnmount(() => {
 }
 
 .tag {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 4px 10px;
   border: 1px solid #eee;
   border-radius: 999px;

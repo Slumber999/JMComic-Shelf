@@ -1,4 +1,4 @@
-import { updatePdf } from '../pdfTasks.ts'
+import { updatePdf, restorePdfTasks } from '../pdfTasks.ts'
 import { eventListeners } from '../eventListeners.ts'
 import { downloadProgress, updateDownload } from '../downloadProgress.ts'
 import { computed, onBeforeUnmount, onMounted } from 'vue'
@@ -12,6 +12,7 @@ import { useStore } from '../store.ts'
 /// 下载 / 导出任务进度：移动外壳常驻监听，任务页和顶栏角标共用 store 里的这份数据
 export function useTaskProgress() {
   const store = useStore()
+  restorePdfTasks()
   const { t } = useI18n()
   const listeners = eventListeners()
 

@@ -12,6 +12,7 @@ use crate::{errors::{CommandError, CommandResult}, types::Comic};
 /// 阅读窗口的标签：标签唯一，所以最多只会存在一个阅读窗口
 pub const READER_WINDOW_LABEL: &str = "reader";
 /// 主窗口切换阅读漫画时推给阅读窗口的事件名
+#[cfg(desktop)]
 pub const READER_WINDOW_TARGET_EVENT: &str = "reader-window-target";
 
 /// 阅读窗口要显示的漫画：传 comic 表示本地库存，只传 comic_id 表示从网络读
@@ -29,6 +30,62 @@ pub struct ReaderWindowTargetState(RwLock<Option<ReaderWindowTarget>>);
 /// 阅读器只沿用启动时的高度，宽度独立于主窗口。
 #[cfg(desktop)]
 pub struct ReaderInitialHeight(pub f64);
+
+// 独立保存逻辑像素，不让主窗口的配置快照覆盖阅读器尺寸。
+#[cfg(desktop)]
+#[derive(Default)]
+pub struct ReaderWidth(std::sync::atomic::AtomicU32);
+
+#[cfg(desktop)]
+fn width_path(app: &AppHandle) -> tauri::Result<std::path::PathBuf> {
+    Ok(app.path().app_data_dir()?.join("reader-width.json"))
+}
+
+#[cfg(desktop)]
+pub fn remember_resize(window: &tauri::Window, physical_width: u32) {
+    if physical_width == 0
+        || window.is_maximized().unwrap_or(true)
+        || window.is_minimized().unwrap_or(true)
+        || window.is_fullscreen().unwrap_or(true)
+    {
+        return;
+    }
+    let Ok(scale) = window.scale_factor() else { return };
+    let width = (f64::from(physical_width) / scale).round() as u32;
+    if width >= 420 {
+        window.state::<ReaderWidth>().0.store(width, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(desktop)]
+pub fn save_width(app: &AppHandle) {
+    let width = app.state::<ReaderWidth>().0.load(std::sync::atomic::Ordering::Relaxed);
+    if width == 0 {
+        return;
+    }
+    let result = width_path(app).map_err(eyre::Report::from).and_then(|path| {
+        crate::utils::write_file_atomic(&path, &width.to_string())
+    });
+    if let Err(err) = result {
+        tracing::warn!("保存阅读器宽度失败：{err}");
+    }
+}
+
+#[cfg(desktop)]
+fn reader_width(saved: Option<u32>, screen_width: Option<f64>) -> f64 {
+    let preferred = f64::from(saved.filter(|w| *w >= 420).unwrap_or(640));
+    screen_width.map_or(preferred, |w| preferred.min((w - 32.0).max(420.0)))
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn restore_reader_width_independent_of_main_window() {
+    assert_eq!(reader_width(None, Some(1920.0)), 640.0);
+    assert_eq!(reader_width(Some(910), Some(1920.0)), 910.0);
+    assert_eq!(reader_width(Some(520), Some(1920.0)), 520.0);
+    assert_eq!(reader_width(Some(1400), Some(1024.0)), 992.0);
+    assert_eq!(reader_width(Some(0), None), 640.0);
+}
 
 #[tauri::command(async)]
 #[specta::specta]
@@ -77,7 +134,12 @@ fn initial_reader_window_size(app: &AppHandle) -> (f64, f64) {
         .get_webview_window("main")
         .and_then(|window| window.current_monitor().ok().flatten())
         .map(|monitor| f64::from(monitor.size().width) / monitor.scale_factor());
-    let width = screen_width.map_or(640.0, |w| (w - 32.0).clamp(420.0, 640.0));
+    let last = app.state::<ReaderWidth>().0.load(std::sync::atomic::Ordering::Relaxed);
+    let saved = (last > 0).then_some(last).or_else(|| {
+        let path = width_path(app).ok()?;
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    });
+    let width = reader_width(saved, screen_width);
     (width, height.max(500.0))
 }
 

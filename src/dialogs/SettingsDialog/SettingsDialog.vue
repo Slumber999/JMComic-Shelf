@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { PhCaretRight, PhUser, PhGlobe, PhHardDrives, PhFolderOpen } from '@phosphor-icons/vue'
+import { PhCaretRight, PhGlobe, PhHardDrives, PhFolderOpen } from '@phosphor-icons/vue'
 import AccountSettings from './components/AccountSettings.vue'
 import InterfaceSettings from './components/InterfaceSettings.vue'
 import TransferSettings from './components/TransferSettings.vue'
@@ -11,7 +11,7 @@ import { useI18n } from '../../i18n.ts'
 import { showError } from '../../errors.ts'
 const { t } = useI18n()
 const sections = [
-  { key: 'account', icon: PhUser, view: AccountSettings },
+  { key: 'account', view: AccountSettings },
   { key: 'interface', view: InterfaceSettings },
   { key: 'transfer', view: TransferSettings },
   { key: 'network', icon: PhGlobe, view: NetworkSettings },
@@ -26,8 +26,8 @@ async function showConfigInFileManager() {
 <template>
   <div class="options">
     <template v-for="section in sections" :key="section.key">
-      <section v-if="section.key === 'interface'" class="block">
-        <h3>{{ t('settings.tab.interface') }}</h3>
+      <section v-if="section.key === 'account' || section.key === 'interface'" class="block">
+        <h3>{{ t('settings.tab.' + section.key) }}</h3>
         <component :is="section.view" />
       </section>
       <component v-else-if="section.key === 'transfer'" :is="section.view" />

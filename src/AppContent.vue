@@ -1,4 +1,5 @@
 <script setup lang="tsx">
+import { hasVisibleOverlay, dismissOverlay } from './desktopOverlay.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { markAuthReady, setErrorNotifier, showError } from './errors.ts'
 import { listenLogErrors } from './logNotifications.ts'
@@ -67,6 +68,8 @@ const mainLinks = [
   { key: 'downloaded', icon: PhBooks, label: 'desktop.local' },
   { key: 'comments', icon: PhChatCircleDots, label: 'common.comments' },
 ] as const
+// 首次访问再挂载发现页，切走时保留页码和滚动位置。
+const visited = ref(new Set<CurrentTabName>(['search', 'favorite', 'comments', 'downloaded']))
 const panes = {
   search: SearchPane,
   weekly: RankingPane,
@@ -81,7 +84,10 @@ const panes = {
 watch(
   () => store.currentTabName,
   (tab) => {
-    if (tab !== 'chapter') active.value = tab
+    if (tab !== 'chapter') {
+      visited.value.add(tab)
+      active.value = tab
+    }
     panel.value = undefined
   },
   { flush: 'sync' },
@@ -90,14 +96,27 @@ function navigate(tab: CurrentTabName) {
   panel.value = undefined
   store.currentTabName = tab
 }
-function dismiss(event: KeyboardEvent) {
-  if (
-    event.key !== 'Escape' ||
-    event.defaultPrevented ||
-    document.querySelector('.n-modal-mask, .n-modal, .n-drawer, .n-base-select-menu, .n-dropdown-menu, .n-dialog')
-  )
+type PaneActions = { back?: () => boolean; home?: () => void }
+const paneRefs = new Map<string, PaneActions>()
+function goHome() {
+  navigate('search')
+  paneRefs.get('search')?.home?.()
+}
+function setPane(key: string, pane: unknown) {
+  if (pane) paneRefs.set(key, pane as PaneActions)
+  else paneRefs.delete(key)
+}
+function dismiss(event: KeyboardEvent | MouseEvent) {
+  const mouse = event instanceof MouseEvent
+  if (event.defaultPrevented || (mouse ? event.button !== 3 : event.key !== 'Escape')) return
+  if (mouse) event.preventDefault()
+  if (hasVisibleOverlay()) {
+    if (mouse) dismissOverlay()
     return
-  closeTopPane()
+  }
+  if (panel.value || details.value) closeTopPane()
+  else if (!paneRefs.get(active.value)?.back?.()) return
+  event.preventDefault()
 }
 function closeTopPane() {
   if (panel.value) panel.value = undefined
@@ -105,9 +124,11 @@ function closeTopPane() {
 }
 onMounted(() => {
   window.addEventListener('keydown', dismiss)
+  window.addEventListener('mouseup', dismiss)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', dismiss)
+  window.removeEventListener('mouseup', dismiss)
 })
 
 const aboutDialogShowing = ref<boolean>(false)
@@ -295,28 +316,30 @@ onMounted(async () => {
     <loading-spinner :size="16" />
   </div>
   <div v-else class="desktop-shell">
-    <nav class="rail">
-      <div class="brand">
-        <PhBooks :size="23" weight="duotone" />
+    <nav class="rail" :aria-label="t('desktop.shelf')">
+      <button type="button" class="brand" :title="t('desktop.home')" @click="goHome">
+        <PhBooks :size="25" weight="duotone" />
         <span>{{ t('desktop.shelf') }}</span>
-      </div>
+      </button>
       <n-dropdown
         trigger="hover"
         placement="bottom-start"
         :options="discover"
+        :value="discovery?.key"
         :show-arrow="false"
         :delay="120"
         :duration="180"
         @select="navigate">
         <button
-          class="link"
+          class="link discover"
           :class="{ active: discovery }"
+          :aria-current="discovery ? 'page' : undefined"
           aria-haspopup="menu"
           @click="navigate('search')"
           :aria-label="t('desktop.discover')">
-          <PhMagnifyingGlass :size="18" />
+          <PhMagnifyingGlass :size="18" :weight="discovery ? 'bold' : 'regular'" />
           {{ discovery?.label ?? t('tab.search') }}
-          <PhCaretDown :size="12" />
+          <PhCaretDown class="caret" :size="12" />
         </button>
       </n-dropdown>
       <button
@@ -324,22 +347,25 @@ onMounted(async () => {
         :key="item.key"
         class="link"
         :class="{ active: active === item.key }"
+        :aria-current="active === item.key ? 'page' : undefined"
         @click="navigate(item.key)">
-        <component :is="item.icon" :size="18" />
+        <component :is="item.icon" :size="18" :weight="active === item.key ? 'bold' : 'regular'" />
         {{ t(item.label) }}
       </button>
       <div class="spacer" />
       <button
-        class="link"
+        class="link utility"
         :class="{ active: panel === 'history' }"
+        :aria-expanded="panel === 'history'"
         :title="t('tab.history')"
         @click="togglePanel('history')">
         <PhClockCounterClockwise :size="19" />
         <span>{{ t('tab.history') }}</span>
       </button>
       <button
-        class="link"
+        class="link utility"
         :class="{ active: panel === 'tasks' }"
+        :aria-expanded="panel === 'tasks'"
         :title="t('desktop.tasks')"
         @click="togglePanel('tasks')">
         <PhDownloadSimple :size="19" />
@@ -349,8 +375,9 @@ onMounted(async () => {
         </b>
       </button>
       <button
-        class="link"
+        class="link utility"
         :class="{ active: panel === 'settings' }"
+        :aria-expanded="panel === 'settings'"
         :title="t('mobile.menuSettings')"
         @click="togglePanel('settings')">
         <PhGearSix :size="19" />
@@ -365,8 +392,8 @@ onMounted(async () => {
           { key: 'about', label: t('app.about') },
         ]"
         @select="(key:string)=> key==='sign' ? signInNow() : key==='login' ? loginDialogShowing=true : aboutDialogShowing=true">
-        <button class="link account" :title="store.userProfile?.username ?? t('app.login')">
-          <n-avatar v-if="store.userProfile" round :size="23" :src="store.userProfile.photo" />
+        <button class="link account" aria-haspopup="menu" :title="store.userProfile?.username ?? t('app.login')">
+          <n-avatar v-if="store.userProfile" round :size="24" :src="store.userProfile.photo" />
           <PhUser v-else :size="19" />
           <span>{{ store.userProfile?.username ?? t('app.login') }}</span>
           <i v-if="signedToday === false" />
@@ -376,17 +403,17 @@ onMounted(async () => {
     <main class="workspace">
       <div :key="locale" class="pages" :inert="details || panelOpen">
         <section v-for="(pane, key) in panes" :hidden="active !== key" :key="key" class="page">
-          <component :is="pane" />
+          <component v-if="visited.has(key)" :is="pane" :ref="instance => setPane(key, instance)" />
         </section>
       </div>
       <transition name="fade">
         <button v-if="details || panelOpen" class="shade" :aria-label="t('desktop.close')" @click="closeTopPane" />
       </transition>
       <transition name="slide">
-        <aside v-if="details" class="side-pane detail-pane" :inert="panelOpen">
+        <aside v-if="details" class="side-pane detail-pane" :aria-label="t('tab.chapter')" :inert="panelOpen">
           <div class="pane-title">
             {{ t('tab.chapter') }}
-            <button class="link" :title="t('desktop.close')" @click="navigate(active)"><PhX :size="17" /></button>
+            <button class="link dismiss" :title="t('desktop.close')" @click="navigate(active)"><PhX :size="17" /></button>
           </div>
           <div v-if="store.detailRequest" class="pending-detail" :aria-busy="!store.detailRequest.failed" role="status">
             <template v-if="store.detailRequest.failed">
@@ -410,10 +437,10 @@ onMounted(async () => {
         </aside>
       </transition>
       <transition name="slide">
-        <aside v-if="panel === 'settings'" class="side-pane preferences">
+        <aside v-if="panel === 'settings'" class="side-pane preferences" :aria-label="t('mobile.menuSettings')">
           <div class="pane-title">
             {{ t('mobile.menuSettings') }}
-            <button class="link" :title="t('desktop.close')" @click="panel = undefined">
+            <button class="link dismiss" :title="t('desktop.close')" @click="panel = undefined">
               <PhX :size="17" />
             </button>
           </div>
@@ -422,7 +449,7 @@ onMounted(async () => {
       </transition>
       <!-- 下载、导出事件由任务面板监听，关闭抽屉时保留组件。 -->
       <transition name="slide">
-        <aside v-show="panel === 'tasks'" class="side-pane tasks">
+        <aside v-show="panel === 'tasks'" class="side-pane tasks" :aria-label="t('desktop.tasks')">
           <ProgressesPane @close="panel = undefined" />
         </aside>
       </transition>
@@ -434,12 +461,17 @@ onMounted(async () => {
 
 <style scoped>
 .desktop-shell {
+  --line: #e7e8eb;
+  --accent: #ff7a00;
+  --ink: #272a30;
+  --secondary: #656b75;
   display: flex;
   flex-direction: column;
   height: 100vh;
   overflow: hidden;
   background: white;
-  color: #292a2d;
+  color: var(--ink);
+  font-size: 14px;
 }
 .rail,
 .link,
@@ -450,48 +482,86 @@ onMounted(async () => {
 }
 .rail {
   flex: none;
+  user-select: none;
   padding: 9px 12px;
-  gap: 3px;
-  border-bottom: 1px solid #eeedeb;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
   z-index: 20;
   background: white;
 }
 .brand {
+  background: transparent;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
   margin: 0 8px 0 3px;
-  color: #ef751c;
+  color: var(--accent);
   font-size: 18px;
   font-weight: 700;
   gap: 9px;
+  letter-spacing: 0.03em;
 }
 .spacer {
   flex: 1;
 }
 .link {
   position: relative;
+  box-sizing: border-box;
   cursor: pointer;
   background: transparent;
   border: none;
-  color: inherit;
-  border-radius: 8px;
+  color: #454a53;
+  border-radius: 9px;
   gap: 6px;
   padding: 0 10px;
   height: 36px;
   font: inherit;
+  line-height: 1.4;
   white-space: nowrap;
 }
+.link :deep(svg),
+.link :deep(.n-avatar) {
+  flex: none;
+}
+.link.utility,
+.link.dismiss {
+  color: var(--secondary);
+}
+.link.dismiss {
+  justify-content: center;
+  padding: 0;
+  width: 32px;
+  height: 32px;
+}
+.link:focus-visible {
+  outline: 2px solid #ed700c;
+  outline-offset: -2px;
+}
 .link:hover {
-  background: #f5f5f4;
+  background: #eef0f2;
+  color: var(--ink);
 }
 .link.active {
-  background: #fff1e6;
-  color: #c35609;
+  background: #fff1e4;
+  color: #b74e08;
   font-weight: 600;
+}
+.link.active :deep(svg) {
+  color: #e66500;
+}
+.link.active:hover {
+  background: #ffe9d5;
+}
+.link .caret {
+  opacity: 0.75;
 }
 .task-count {
   margin-left: auto;
   padding: 1px 6px;
   border-radius: 12px;
-  font: 600 11px/16px system-ui;
+  font: 600 11px/16px var(--shelf-font);
+  font-variant-numeric: tabular-nums;
   color: #a74a04;
   background: #ffead6;
 }
@@ -500,6 +570,12 @@ onMounted(async () => {
   background: #ffe5e2;
 }
 @media (width < 712px) {
+  .utility,
+  .account {
+    padding: 0;
+    width: 36px;
+    justify-content: center;
+  }
   .task-count {
     position: absolute;
     right: -5px;
@@ -514,8 +590,9 @@ onMounted(async () => {
   right: 6px;
   width: 6px;
   height: 6px;
-  background: #ef7418;
+  background: var(--accent);
   border-radius: 50%;
+  box-shadow: 0 0 0 2px white;
 }
 .rail .brand span,
 .rail .link > span:not(.n-avatar) {
@@ -536,7 +613,7 @@ onMounted(async () => {
   min-height: 0;
 }
 .pages {
-  padding: 6px 8px 0;
+  padding: 10px 8px 0;
 }
 .page {
   height: 100%;
@@ -557,8 +634,9 @@ onMounted(async () => {
   box-sizing: border-box;
   background: white;
   z-index: 5;
-  border-left: 1px solid #eee;
-  box-shadow: -6px 0 22px #2328300b;
+  border-left: 1px solid var(--line);
+  box-shadow: -6px 0 24px #2026380f;
+  overscroll-behavior: contain;
 }
 .pending-detail {
   flex: 1;
@@ -567,18 +645,22 @@ onMounted(async () => {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  color: #757575;
+  color: var(--secondary);
 }
 .pending-detail small {
-  color: #999;
+  color: #858b95;
+  font-variant-numeric: tabular-nums;
 }
 .detail-pane[inert] {
   pointer-events: none;
   visibility: hidden;
 }
-.slide-enter-active,
+.slide-enter-active {
+  transition: transform 200ms cubic-bezier(0.2, 0.75, 0.3, 1);
+}
 .slide-leave-active {
-  transition: transform 0.2s ease;
+  pointer-events: none;
+  transition: transform 160ms ease-in;
 }
 .slide-enter-from,
 .slide-leave-to {
@@ -586,11 +668,16 @@ onMounted(async () => {
 }
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.18s;
+  transition: opacity 160ms;
 }
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .link {
+    transition: color 120ms, background-color 120ms;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .slide-enter-active,
@@ -605,15 +692,18 @@ onMounted(async () => {
 }
 .pane-title {
   justify-content: space-between;
-  padding: 7px 10px 5px 16px;
+  flex: none;
+  height: 48px;
+  padding: 0 12px 0 16px;
+  font-size: 15px;
   font-weight: 600;
-  border-bottom: 1px solid #eee;
+  border-bottom: 1px solid var(--line);
 }
 .shade {
   position: absolute;
   inset: 0;
   border: 0;
-  background: #20293c25;
+  background: #19213020;
   z-index: 4;
 }
 .tasks {
@@ -631,17 +721,18 @@ onMounted(async () => {
     box-sizing: border-box;
     width: clamp(132px, 45vw - 195px, 173px);
     align-items: stretch;
-    background: #fafaf9;
+    background: #fafafa;
     border: 0;
-    border-right: 1px solid #eeedeb;
-    padding: 20px clamp(6px, 5vw - 30px, 10px);
-    gap: 6px;
+    border-right: 1px solid var(--line);
+    padding: 20px clamp(6px, 5vw - 30px, 10px) 12px;
+    gap: 5px;
   }
   .brand {
-    margin: 0 10px 20px;
+    margin: 0 10px 18px;
+    height: 32px;
   }
   .brand span {
-    color: #292a2d;
+    color: var(--ink);
   }
   .rail .brand span,
   .rail .link > span:not(.n-avatar) {
@@ -651,19 +742,35 @@ onMounted(async () => {
   }
   .rail .link {
     width: 100%;
-    height: 40px;
-    gap: 10px;
-    padding: 0 12px;
+    height: 42px;
+    gap: clamp(6px, 5vw - 30px, 11px);
+    padding: 0 clamp(9px, 5vw - 27px, 13px);
   }
-  .rail .link :deep(svg) {
+  .rail .caret {
+    margin-left: auto;
+  }
+  .rail .utility {
+    height: 38px;
+  }
+  .rail .link i {
+    position: static;
+    margin-left: auto;
     flex: none;
+    box-shadow: none;
   }
   .rail .account {
-    border-top: 1px solid #efeeed;
-    padding-top: 6px;
+    margin-top: 12px;
+    height: 44px;
+    font-size: 13px;
+  }
+  .rail .account::before {
+    content: '';
+    position: absolute;
+    inset: -9px 6px auto;
+    border-top: 1px solid var(--line);
   }
   .pages {
-    padding: 12px clamp(8px, 7vw - 43px, 14px) 0;
+    padding: 14px clamp(8px, 7vw - 43px, 14px) 0;
   }
 }
 :global(.n-notification-main__header) {

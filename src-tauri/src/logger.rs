@@ -158,15 +158,6 @@ pub fn reload_file_logger() -> eyre::Result<()> {
     RELOAD_FN.get().ok_or_eyre("RELOAD_FN未初始化")?()
 }
 
-#[instrument(level = "error", skip_all)]
-pub fn disable_file_logger() -> eyre::Result<()> {
-    if let Some(guard) = GUARD.get().ok_or_eyre("GUARD未初始化")?.lock().take() {
-        drop(guard);
-    }
-    Ok(())
-}
-
-#[instrument(level = "error", skip_all)]
 fn create_file_layer<S>(
     app: &AppHandle,
 ) -> eyre::Result<(Box<dyn Layer<S> + Send + Sync>, Option<WorkerGuard>)>
@@ -174,16 +165,9 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     let enable_file_logger = app.get_config().read().enable_file_logger;
-    // 如果不启用文件日志，则返回一个占位用的sink layer，不创建也不输出日志文件
+    // 如果不启用文件日志，则返回一个空层，不创建也不输出日志文件
     if !enable_file_logger {
-        let sink_layer = layer()
-            .with_writer(std::io::sink)
-            .with_timer(LocalTime::rfc_3339())
-            .with_ansi(false)
-            .with_file(true)
-            .with_line_number(true)
-            .json();
-        return Ok((Box::new(sink_layer), None));
+        return Ok((Box::new(tracing_subscriber::layer::Identity::new()), None));
     }
     let logs_dir = logs_dir(app).wrap_err("获取日志目录失败")?;
     let file_appender = RollingFileAppender::builder()

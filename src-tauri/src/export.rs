@@ -2,6 +2,7 @@ mod cbz;
 mod cbz_direct;
 pub mod manager;
 mod pdf;
+mod pdf_stream;
 
 use std::{
     collections::HashSet,
@@ -9,15 +10,18 @@ use std::{
     sync::Arc,
 };
 
-pub use cbz::{cbz, cbz_chapters};
+pub use cbz::cbz;
 pub use cbz_direct::{
     export_cbz_chapters_without_download, export_cbz_without_download, export_missing_chapters,
     resume_comic_cbz,
 };
 use eyre::{OptionExt, WrapErr};
 use parking_lot::Mutex;
+#[cfg(test)]
+pub(crate) use pdf::create_pdf;
+pub(crate) use pdf::{append_chapter, interrupt_pdf, PdfRun, PdfScratch};
 pub use pdf::{pdf, pdf_chapters};
-pub(crate) use pdf::{create_pdf, chapter_images, PdfScratch};
+pub(crate) use pdf_stream::PdfWriter;
 use tauri::AppHandle;
 use tauri_specta::Event;
 use tracing::instrument;
@@ -103,29 +107,13 @@ impl ExportFormat {
     }
 }
 
-/// 获取已下载的章节
-fn get_downloaded_chapters(chapter_infos: &[ChapterInfo]) -> Vec<ChapterInfo> {
-    chapter_infos
-        .iter()
-        .filter(|chapter_info| chapter_info.is_downloaded.unwrap_or(false))
-        .cloned()
-        .collect()
-}
-
-/// 根据章节 ID 列表获取已下载的章节
-fn get_downloaded_chapters_by_ids(
-    chapter_infos: &[ChapterInfo],
-    chapter_ids: &[i64],
-) -> Vec<ChapterInfo> {
-    let chapter_id_set: HashSet<_> = chapter_ids.iter().copied().collect();
-    chapter_infos
-        .iter()
-        .filter(|chapter_info| {
-            chapter_info.is_downloaded.unwrap_or(false)
-                && chapter_id_set.contains(&chapter_info.chapter_id)
-        })
-        .cloned()
-        .collect()
+/// 同一目录内直接替换，避免先删除原文件导致替换失败后丢失旧版。
+fn publish_export(tmp: &Path, target: &Path) -> eyre::Result<()> {
+    if let Err(error) = std::fs::rename(tmp, target) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error).wrap_err_with(|| format!("保存导出文件 {} 失败", target.display()));
+    }
+    Ok(())
 }
 
 /// 章节的导出位置：返回 (章节下载目录, 导出文件路径)

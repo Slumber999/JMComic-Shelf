@@ -1,4 +1,9 @@
-use std::{collections::HashSet, fs, path::PathBuf, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    sync::LazyLock,
+};
 
 use eyre::WrapErr;
 use parking_lot::Mutex;
@@ -150,6 +155,87 @@ pub fn remove_temp_favorite(app: AppHandle, comic_id: i64) -> CommandResult<()> 
     save(&app, &file).map_err(|err| CommandError::from("从临时收藏夹移除失败", err))
 }
 
+/// 只把本次移除的条目返回给短时撤销提示。后继条目用作锚点，期间新增的收藏仍在最前面。
+#[derive(Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedTempFavorite {
+    comic: Comic,
+    next_id: Option<i64>,
+}
+
+fn take_selected(comics: &mut Vec<Comic>, ids: &HashSet<i64>) -> Vec<RemovedTempFavorite> {
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(comics.len());
+    for comic in comics.drain(..).rev() {
+        if ids.contains(&comic.id) {
+            removed.push(RemovedTempFavorite {
+                comic,
+                next_id: kept.last().map(|item: &Comic| item.id),
+            });
+        } else {
+            kept.push(comic);
+        }
+    }
+    kept.reverse();
+    removed.reverse();
+    *comics = kept;
+    removed
+}
+
+fn restore_removed(comics: &mut Vec<Comic>, removed: Vec<RemovedTempFavorite>) -> usize {
+    let existing = comics.iter().map(|item| item.id).collect::<HashSet<_>>();
+    let mut known = existing.clone();
+    let mut groups: HashMap<Option<i64>, Vec<Comic>> = HashMap::new();
+    for item in removed {
+        if known.insert(item.comic.id) {
+            let anchor = item.next_id.filter(|id| existing.contains(id));
+            groups.entry(anchor).or_default().push(item.comic);
+        }
+    }
+    let mut merged = Vec::with_capacity(known.len());
+    for comic in comics.drain(..) {
+        if let Some(entries) = groups.remove(&Some(comic.id)) {
+            merged.extend(entries);
+        }
+        merged.push(comic);
+    }
+    if let Some(entries) = groups.remove(&None) {
+        merged.extend(entries);
+    }
+    *comics = merged;
+    known.len() - existing.len()
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn remove_temp_favorites(
+    app: AppHandle,
+    comic_ids: Vec<i64>,
+) -> CommandResult<Vec<RemovedTempFavorite>> {
+    let _guard = LOCK.lock();
+    let mut file = load(&app).map_err(|err| CommandError::from("读取临时收藏夹失败", err))?;
+    let removed = take_selected(&mut file.comics, &comic_ids.into_iter().collect());
+    if !removed.is_empty() {
+        save(&app, &file).map_err(|err| CommandError::from("从临时收藏夹移除失败", err))?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn restore_temp_favorites(
+    app: AppHandle,
+    entries: Vec<RemovedTempFavorite>,
+) -> CommandResult<usize> {
+    let _guard = LOCK.lock();
+    let mut file = load(&app).map_err(|err| CommandError::from("读取临时收藏夹失败", err))?;
+    let added = restore_removed(&mut file.comics, entries);
+    if added > 0 {
+        save(&app, &file).map_err(|err| CommandError::from("还原临时收藏夹失败", err))?;
+    }
+    Ok(added)
+}
+
 /// 合并导入条目：按 id 去重，返回新增数量
 pub fn merge_entries(app: &AppHandle, entries: Vec<TempFavoriteInput>) -> eyre::Result<usize> {
     let _guard = LOCK.lock();
@@ -196,6 +282,31 @@ pub fn import_temp_favorites(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_keeps_order_metadata_and_later_additions() {
+        let book = |id| Comic {
+            id,
+            name: format!("title-{id}"),
+            ..Default::default()
+        };
+        let mut comics: Vec<_> = (1..=6).map(book).collect();
+        let removed = take_selected(&mut comics, &HashSet::from([1, 2, 4, 6]));
+        assert_eq!(comics, vec![book(3), book(5)]);
+        comics.insert(0, book(7));
+        assert_eq!(restore_removed(&mut comics, removed), 4);
+        assert_eq!(comics, [7, 1, 2, 3, 4, 5, 6].map(book));
+        let removed = take_selected(&mut comics, &HashSet::from([2]));
+        comics.insert(
+            0,
+            Comic {
+                id: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(restore_removed(&mut comics, removed), 0);
+        assert_eq!(comics[0].name, "");
+    }
 
     #[test]
     fn import_preserves_order_and_first_occurrence() {

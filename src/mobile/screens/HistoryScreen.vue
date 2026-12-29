@@ -22,6 +22,7 @@ import { LIST_PAGE_SIZE, pageCountOf, slicePage } from '../paging.ts'
 import { usePullRefresh } from '../usePullRefresh.ts'
 import { useScreenScroll } from '../useScrollHost.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
+import { usePageLayer } from '../useNavStack.ts'
 
 /// 历史接口没有分页元数据（只有保留上限），和桌面一样只拉第一页
 const HISTORY_PAGE = 1
@@ -35,6 +36,7 @@ const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarge
 const items = ref<WatchHistoryItem[]>([])
 const localItems = ref<LocalHistoryEntry[]>([])
 const calendarOpen = ref(false)
+usePageLayer(calendarOpen)
 const isLocal = computed(() => historySource.value === 'local')
 const page = ref(1)
 const loading = ref(false)

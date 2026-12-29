@@ -1,10 +1,15 @@
+mod archive_index;
+
+pub(crate) fn clear_archive_indices() {
+    archive_index::clear();
+}
+
 use std::{
     cmp::Ordering,
     collections::HashMap,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering as AtomicOrdering},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -14,7 +19,6 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
-use tracing::instrument;
 
 use crate::{
     downloader::download_img_task::calculate_block_num,
@@ -36,19 +40,22 @@ pub struct ReaderState {
     next_token: AtomicU32,
     chapters: RwLock<HashMap<u32, ChapterSource>>,
     page_cache: Mutex<PageCache>,
+    pdf_cache: Mutex<PageCache>,
 }
 
 /// 一个章节的图片来源
 #[derive(Debug, Clone)]
 enum ChapterSource {
     /// 下载目录：一话对应一个目录，里面是图片
-    Dir { pages: Vec<PathBuf> },
+    Dir { pages: Arc<[PathBuf]> },
     /// 导出目录：一话对应一个 cbz
-    Cbz { path: PathBuf, pages: Vec<String> },
+    Cbz { path: PathBuf, pages: Arc<[String]> },
+    /// None 表示文件损坏，只有用户选择在线阅读后才访问网络。
+    Pdf(Option<crate::pdf_reader::Chapter>),
     /// 在线阅读：没下载过，图片从禁漫服务器实时取
     Remote {
         chapter_id: i64,
-        prepared: Option<RemotePages>,
+        prepared: Option<Arc<RemotePages>>,
     },
 }
 
@@ -73,7 +80,11 @@ pub struct ReaderChapter {
     pub chapter_id: i64,
     /// 是否已下载（目录里有本章图片）
     pub downloaded: bool,
-    /// 是否已导出（导出目录里有本章 cbz）
+    /// 实际采用的归档来源，与是否同时存在导出文件分开判断。
+    pub pdf: bool,
+    pub cbz: bool,
+    pub ratios: Vec<f32>,
+    /// 是否已导出（CBZ 或 PDF）
     pub exported: bool,
 }
 
@@ -81,6 +92,7 @@ pub struct ReaderChapter {
 #[serde(rename_all = "camelCase")]
 pub struct ReaderComic {
     pub title: String,
+    pub author: Vec<String>,
     pub chapters: Vec<ReaderChapter>,
 }
 
@@ -140,6 +152,9 @@ pub(crate) async fn read_page_bytes(
 impl ChapterSource {
     fn page_count(&self) -> usize {
         match self {
+            ChapterSource::Pdf(chapter) => {
+                chapter.as_ref().map_or(0, crate::pdf_reader::Chapter::len)
+            }
             ChapterSource::Dir { pages } => pages.len(),
             ChapterSource::Cbz { pages, .. } => pages.len(),
             ChapterSource::Remote { prepared, .. } => {
@@ -157,6 +172,9 @@ impl ChapterSource {
 
     fn read_local_page(&self, index: usize) -> eyre::Result<(Bytes, &'static str)> {
         match self {
+            ChapterSource::Pdf(chapter) => {
+                chapter.as_ref().ok_or_eyre("无法读取本地 PDF")?.read(index)
+            }
             ChapterSource::Dir { pages } => {
                 let path = pages.get(index).ok_or_eyre("页码超出范围")?;
                 let data =
@@ -166,19 +184,7 @@ impl ChapterSource {
             }
             ChapterSource::Cbz { path, pages } => {
                 let name = pages.get(index).ok_or_eyre("页码超出范围")?;
-                let file = File::open(path).wrap_err(format!("打开cbz`{}`失败", path.display()))?;
-                let mut archive = zip::ZipArchive::new(file)
-                    .wrap_err(format!("解析cbz`{}`失败", path.display()))?;
-                let entry = archive.by_name(name).wrap_err("在cbz中找不到该页")?;
-                // 上限只防坏包：cbz 里声明的尺寸不可信，坏条目声明天文数字会一口气分配把进程带走
-                if entry.size() > MAX_CBZ_PAGE_BYTES {
-                    return Err(eyre!("cbz 里的图片过大：{}", entry.size()));
-                }
-                let mut buffer = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-                entry
-                    .take(MAX_CBZ_PAGE_BYTES)
-                    .read_to_end(&mut buffer)
-                    .wrap_err("读取cbz中的图片失败")?;
+                let buffer = archive_index::cbz(path)?.read(name)?;
                 Ok((Bytes::from(buffer), content_type_of(name)))
             }
             ChapterSource::Remote { .. } => Err(eyre!("在线章节请使用 read_remote_page")),
@@ -186,7 +192,11 @@ impl ChapterSource {
     }
 
     /// 在线阅读：下载 + 还原拼图 + 按配置格式编码
-    fn read_remote_page(&self, app: &AppHandle, index: usize) -> eyre::Result<(Bytes, &'static str)> {
+    fn read_remote_page(
+        &self,
+        app: &AppHandle,
+        index: usize,
+    ) -> eyre::Result<(Bytes, &'static str)> {
         let ChapterSource::Remote { prepared, .. } = self else {
             return Err(eyre!("不是在线章节"));
         };
@@ -266,8 +276,10 @@ pub(crate) fn file_name_string(path: &Path) -> String {
 
 /// 路径的主文件名，例如 cbz 的 `第1话.cbz` 得到 `第1话`
 pub(crate) fn stem_string(path: &Path) -> String {
-    path.file_stem()
-        .map_or_else(|| file_name_string(path), |name| name.to_string_lossy().to_string())
+    path.file_stem().map_or_else(
+        || file_name_string(path),
+        |name| name.to_string_lossy().to_string(),
+    )
 }
 
 /// 按文件名自然排序，列出目录里的图片（不递归）
@@ -288,18 +300,7 @@ pub(crate) fn list_images(dir: &Path) -> Vec<PathBuf> {
 
 /// 打开一个 cbz，读出里面图片条目的名字（按自然序）
 pub(crate) fn read_cbz_pages(path: &Path) -> eyre::Result<Vec<String>> {
-    let file = File::open(path).wrap_err(format!("打开cbz`{}`失败", path.display()))?;
-    let archive =
-        zip::ZipArchive::new(file).wrap_err(format!("解析cbz`{}`失败", path.display()))?;
-
-    let mut pages: Vec<String> = archive
-        .file_names()
-        .filter(|name| Path::new(name).is_img())
-        .map(str::to_string)
-        .collect();
-
-    pages.sort_by(|a, b| natural_cmp(a, b));
-    Ok(pages)
+    Ok(archive_index::cbz(path)?.pages.to_vec())
 }
 
 /// 目录下的子目录（跳过 `.下载中-` 临时目录），按文件名自然序
@@ -332,91 +333,336 @@ pub(crate) fn list_cbz_files(cbz_dir: &Path) -> eyre::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// 收集这部漫画的章节
-/// - 导出目录：`cbz/` 下每个 cbz 是一话
-/// - 下载目录：每个直接子目录是一话
-fn collect_chapters(comic_dir: &Path) -> eyre::Result<Vec<(String, ChapterSource)>> {
-    // 1) cbz
-    let cbz_dir = comic_dir.join("cbz");
-    if cbz_dir.is_dir() {
-        let chapters: Vec<(String, ChapterSource)> = list_cbz_files(&cbz_dir)?
-            .into_iter()
-            .filter_map(|path| match read_cbz_pages(&path) {
-                Ok(pages) if !pages.is_empty() => {
-                    Some((stem_string(&path), ChapterSource::Cbz { path, pages }))
+/// 新版按 ID，旧版按书签或文件名。单章文件优先于同一章的旧合并副本。
+fn pdf_sections(dir: &Path) -> Vec<(String, ChapterSource)> {
+    let mut files: Vec<_> = walkdir::WalkDir::new(dir.join("pdf"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        })
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    files.sort_by(|a, b| natural_cmp(&stem_string(a), &stem_string(b)));
+    let mut sections = Vec::new();
+    for path in files {
+        match archive_index::pdf(&path) {
+            Ok(chapters) => {
+                let merged = chapters.len() > 1;
+                for chapter in chapters.iter().cloned() {
+                    sections.push((
+                        merged,
+                        chapter.title.clone(),
+                        ChapterSource::Pdf(Some(chapter)),
+                    ));
                 }
-                Ok(_) => None,
-                Err(err) => {
-                    tracing::warn!("读取cbz`{}`失败: {err:?}", path.display());
-                    None
-                }
-            })
-            .collect();
-
-        if !chapters.is_empty() {
-            return Ok(chapters);
+            }
+            Err(err) => {
+                tracing::warn!("PDF 索引失败 {}: {err:?}", path.display());
+                sections.push((true, stem_string(&path), ChapterSource::Pdf(None)));
+            }
         }
     }
-
-    // 2) 子目录 = 话
-    let mut chapters: Vec<(String, ChapterSource)> = Vec::new();
-    for dir in list_subdirs(comic_dir)? {
-        let pages = list_images(&dir);
-        if !pages.is_empty() {
-            chapters.push((file_name_string(&dir), ChapterSource::Dir { pages }));
-        }
-    }
-    if !chapters.is_empty() {
-        return Ok(chapters);
-    }
-
-    let pages = list_images(comic_dir);
-    if !pages.is_empty() {
-        return Ok(vec![("全部图片".to_string(), ChapterSource::Dir { pages })]);
-    }
-
-    Err(eyre!("没有找到可阅读的图片或cbz"))
+    sections
+        .sort_by_key(|(merged, _, source)| (matches!(source, ChapterSource::Pdf(None)), *merged));
+    sections
+        .into_iter()
+        .map(|(_, title, source)| (title, source))
+        .collect()
 }
 
-/// 打开阅读器：只列章节、不做任何解码，保证打开速度
-#[instrument(
-    level = "error",
-    skip_all,
-    fields(comic_title = comic_title, comic_dir = %comic_dir.display())
-)]
+fn pdf_id(source: &ChapterSource) -> Option<i64> {
+    match source {
+        ChapterSource::Pdf(Some(chapter)) => chapter.id,
+        _ => None,
+    }
+}
+
+/// 一章可以同时拥有几种本地资源。损坏的文件只影响它匹配到的章节。
+#[derive(Default)]
+pub(crate) struct Resources {
+    download: Option<ChapterSource>,
+    cbz: Option<ChapterSource>,
+    pdf: Option<ChapterSource>,
+}
+
+impl Resources {
+    fn add(&mut self, source: ChapterSource) {
+        let slot = match source {
+            ChapterSource::Dir { .. } => &mut self.download,
+            ChapterSource::Cbz { .. } => &mut self.cbz,
+            ChapterSource::Pdf(_) => &mut self.pdf,
+            ChapterSource::Remote { .. } => return,
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|existing| existing.page_count() == 0)
+        {
+            *slot = Some(source);
+        }
+    }
+
+    pub(crate) fn has_cbz(&self) -> bool {
+        self.cbz.as_ref().is_some_and(|src| src.page_count() > 0)
+    }
+
+    pub(crate) fn has_pdf(&self) -> bool {
+        self.pdf.as_ref().is_some_and(|src| src.page_count() > 0)
+    }
+
+    pub(crate) fn archive_pages(&self) -> Option<usize> {
+        self.archive().map(ChapterSource::page_count)
+    }
+
+    pub(crate) fn archive_page(&self, index: usize) -> eyre::Result<Vec<u8>> {
+        Ok(self
+            .archive()
+            .ok_or_eyre("缺少本地文件")?
+            .read_local_page(index)?
+            .0
+            .to_vec())
+    }
+
+    fn archive(&self) -> Option<&ChapterSource> {
+        if self.has_cbz() {
+            self.cbz.as_ref()
+        } else {
+            self.pdf.as_ref().or(self.cbz.as_ref())
+        }
+    }
+
+    fn source(self) -> Option<ChapterSource> {
+        // 先找可读版本。坏包只在找不到其它本地来源时显示手动在线入口。
+        if self.download.is_some() {
+            return self.download;
+        }
+        if self.has_cbz() {
+            return self.cbz;
+        }
+        self.pdf.or(self.cbz)
+    }
+}
+
+struct LocalSection {
+    title: String,
+    id: Option<i64>,
+    source: ChapterSource,
+}
+
+fn sections(download_dir: Option<&Path>, export_dir: Option<&Path>) -> Vec<LocalSection> {
+    let mut result = Vec::new();
+    if let Some(dir) = download_dir {
+        for subdir in list_subdirs(dir).unwrap_or_default() {
+            let title = file_name_string(&subdir);
+            if matches!(title.as_str(), "pdf" | "cbz") {
+                continue;
+            }
+            let pages = list_images(&subdir);
+            if pages.is_empty() {
+                continue;
+            }
+            let id = std::fs::read_to_string(subdir.join("章节元数据.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<ChapterInfo>(&text).ok())
+                .map(|meta| meta.chapter_id)
+                .filter(|id| *id > 0);
+            result.push(LocalSection {
+                title,
+                id,
+                source: ChapterSource::Dir {
+                    pages: pages.into(),
+                },
+            });
+        }
+    }
+    if let Some(dir) = export_dir {
+        let mut files: Vec<_> = walkdir::WalkDir::new(dir.join("cbz"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_type().is_file()
+                    && e.path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"))
+            })
+            .map(walkdir::DirEntry::into_path)
+            .collect();
+        files.sort_by(|a, b| natural_cmp(&stem_string(a), &stem_string(b)));
+        for path in files {
+            let pages = match archive_index::cbz(&path) {
+                Ok(index) => index.pages.clone(),
+                Err(err) => {
+                    tracing::warn!("CBZ 索引失败 {}: {err:?}", path.display());
+                    Arc::default()
+                }
+            };
+            result.push(LocalSection {
+                title: stem_string(&path),
+                id: None,
+                source: ChapterSource::Cbz { path, pages },
+            });
+        }
+        result.extend(
+            pdf_sections(dir)
+                .into_iter()
+                .map(|(title, source)| LocalSection {
+                    title,
+                    id: pdf_id(&source),
+                    source,
+                }),
+        );
+    }
+    result
+}
+
+/// 阅读器和本地库存共用一套匹配规则。ID 优先，旧合并 PDF 用书签名匹配。
+fn match_resources(infos: &[ChapterInfo], sections: Vec<LocalSection>) -> Vec<Resources> {
+    let mut resources: Vec<_> = infos.iter().map(|_| Resources::default()).collect();
+    let mut ids = HashMap::new();
+    let mut names = HashMap::new();
+    for (index, info) in infos.iter().enumerate() {
+        if info.chapter_id > 0 {
+            ids.insert(info.chapter_id, index);
+        }
+        names
+            .entry(utils::filename_filter(&info.chapter_title))
+            .or_insert(index);
+        if let Some(path) = info.chapter_download_dir.as_deref() {
+            names.entry(file_name_string(path)).or_insert(index);
+        }
+    }
+    for section in sections {
+        let index = if let Some(id) = section.id {
+            ids.get(&id).copied()
+        } else {
+            names
+                .get(&section.title)
+                .or_else(|| names.get(&utils::filename_filter(&section.title)))
+                .copied()
+                .or_else(|| (infos.len() == 1).then_some(0))
+        };
+        if let Some(index) = index {
+            if matches!(section.source, ChapterSource::Dir { .. }) {
+                names.entry(section.title).or_insert(index);
+            }
+            resources[index].add(section.source);
+        }
+    }
+    resources
+}
+
+pub(crate) fn export_resources(infos: &[ChapterInfo], dir: &Path) -> Vec<Resources> {
+    match_resources(infos, sections(None, Some(dir)))
+}
+
+fn local_resources(sections: Vec<LocalSection>) -> Vec<(String, i64, Resources)> {
+    let mut entries = IndexMap::new();
+    for section in sections {
+        let (id, resources) = entries
+            .entry(section.title)
+            .or_insert((0, Resources::default()));
+        if let Some(chapter_id) = section.id {
+            *id = chapter_id;
+        }
+        resources.add(section.source);
+    }
+    let mut entries: Vec<_> = entries
+        .into_iter()
+        .map(|(name, (id, resources))| (name, id, resources))
+        .collect();
+    entries.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    entries
+}
+
+fn loose_images(dir: &Path) -> Vec<LocalSection> {
+    let mut pages = list_images(dir);
+    pages.retain(|p| !stem_string(p).eq_ignore_ascii_case("cover"));
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    vec![LocalSection {
+        title: "全部图片".to_owned(),
+        id: None,
+        source: ChapterSource::Dir {
+            pages: pages.into(),
+        },
+    }]
+}
+
+/// 老目录没有元数据时，按文件名合并各个来源。
 pub fn open_reader(
     catalog: &ReaderState,
     comic_title: &str,
     comic_dir: &Path,
 ) -> eyre::Result<ReaderComic> {
-    let chapters = collect_chapters(comic_dir)?;
+    let mut items = sections(Some(comic_dir), Some(comic_dir));
+    if items.is_empty() {
+        items = loose_images(comic_dir);
+    }
+    register(catalog, comic_title, &[], local_resources(items))
+}
 
-    let mut registry = catalog.chapters.write();
-    let chapters = chapters
+#[cfg(test)]
+fn collect_chapters(dir: &Path) -> eyre::Result<Vec<(String, ChapterSource)>> {
+    let mut items = sections(Some(dir), Some(dir));
+    if items.is_empty() {
+        items = loose_images(dir);
+    }
+    Ok(local_resources(items)
         .into_iter()
-        .map(|(title, source)| {
+        .filter_map(|(name, _, resources)| resources.source().map(|src| (name, src)))
+        .collect())
+}
+
+fn register(
+    catalog: &ReaderState,
+    title: &str,
+    author: &[String],
+    entries: Vec<(String, i64, Resources)>,
+) -> eyre::Result<ReaderComic> {
+    if entries.is_empty() {
+        return Err(eyre!("没有找到可阅读的图片、CBZ 或 PDF"));
+    }
+    let mut registry = catalog.chapters.write();
+    let chapters = entries
+        .into_iter()
+        .map(|(title, chapter_id, resources)| {
             let token = catalog
                 .next_token
                 .fetch_add(1, AtomicOrdering::Relaxed)
                 .wrapping_add(1);
-            let page_count = source.page_count();
-            let exported = matches!(&source, ChapterSource::Cbz { .. });
-            let downloaded = matches!(&source, ChapterSource::Dir { .. });
-            registry.insert(token, source);
-            ReaderChapter {
+            let downloaded = resources.download.is_some();
+            let exported = resources.has_pdf() || resources.has_cbz();
+            let source = resources.source().unwrap_or(ChapterSource::Remote {
+                chapter_id,
+                prepared: None,
+            });
+            let chapter = ReaderChapter {
                 token,
                 title,
-                page_count,
-                online: false,
-                chapter_id: 0,
+                chapter_id,
                 downloaded,
                 exported,
-            }
+                page_count: source.page_count(),
+                pdf: matches!(source, ChapterSource::Pdf(_)),
+                ratios: match &source {
+                    ChapterSource::Pdf(Some(chapter)) => chapter.ratios(),
+                    _ => Vec::new(),
+                },
+                cbz: matches!(source, ChapterSource::Cbz { .. }),
+                online: matches!(source, ChapterSource::Remote { .. }),
+            };
+            registry.insert(token, source);
+            chapter
         })
         .collect();
-
     Ok(ReaderComic {
-        title: comic_title.to_string(),
+        title: title.to_string(),
+        author: author.to_vec(),
         chapters,
     })
 }
@@ -426,6 +672,7 @@ pub fn open_reader(
 pub fn open_reader_remote(
     catalog: &ReaderState,
     comic_title: &str,
+    author: Vec<String>,
     chapters: Vec<(i64, String)>,
 ) -> ReaderComic {
     let mut registry = catalog.chapters.write();
@@ -448,6 +695,9 @@ pub fn open_reader_remote(
                 title,
                 page_count: 0,
                 online: true,
+                pdf: false,
+                cbz: false,
+                ratios: Vec::new(),
                 chapter_id,
                 downloaded: false,
                 exported: false,
@@ -457,6 +707,7 @@ pub fn open_reader_remote(
 
     ReaderComic {
         title: comic_title.to_string(),
+        author,
         chapters,
     }
 }
@@ -470,124 +721,47 @@ pub fn open_reader_mixed(
     download_dir: Option<&Path>,
     export_dir: Option<&Path>,
 ) -> eyre::Result<ReaderComic> {
-    // 下载目录按章节元数据里的 chapter_id 匹配（目录名可被 fmt 配置改掉，不能靠名字）
-    let mut by_id: HashMap<i64, ChapterSource> = HashMap::new();
-    let mut by_name: HashMap<String, ChapterSource> = HashMap::new();
-    if let Some(dir) = download_dir {
-        for chapter_dir in list_subdirs(dir).unwrap_or_default() {
-            let pages = list_images(&chapter_dir);
-            if pages.is_empty() {
-                continue;
-            }
-            let source = ChapterSource::Dir { pages };
-            let id = std::fs::read_to_string(chapter_dir.join("章节元数据.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<ChapterInfo>(&text).ok())
-                .map(|meta| meta.chapter_id);
-            match id {
-                Some(id) => {
-                    by_id.insert(id, source);
-                }
-                None => {
-                    by_name.insert(file_name_string(&chapter_dir), source);
-                }
-            }
+    let mut items = sections(download_dir, export_dir);
+    if items.is_empty() {
+        if let Some(dir) = download_dir {
+            items = loose_images(dir);
         }
     }
-    // 导出目录按 cbz 文件名匹配（导出时就是 filename_filter(标题)）
-    let mut by_cbz: HashMap<String, ChapterSource> = HashMap::new();
-    if let Some(dir) = export_dir {
-        if let Ok(files) = list_cbz_files(&dir.join("cbz")) {
-            for path in files {
-                if let Ok(pages) = read_cbz_pages(&path) {
-                    if !pages.is_empty() {
-                        by_cbz.insert(stem_string(&path), ChapterSource::Cbz { path, pages });
-                    }
-                }
-            }
-        }
-    }
-
     if comic.chapter_infos.is_empty() {
-        let dir = download_dir.or(export_dir).ok_or_eyre("没有可读目录")?;
-        return open_reader(catalog, &comic.name, dir);
+        return register(catalog, &comic.name, &comic.author, local_resources(items));
     }
-
-    let wanted: Vec<(String, Option<ChapterSource>)> = comic
+    let resources = match_resources(&comic.chapter_infos, items);
+    if resources
+        .iter()
+        .all(|r| r.download.is_none() && r.cbz.is_none() && r.pdf.is_none())
+    {
+        // 老目录名称完全对不上时保留可读本地文件；无关的损坏文件不能阻断所有在线章节。
+        let valid = sections(download_dir, export_dir)
+            .into_iter()
+            .filter(|entry| entry.source.page_count() > 0)
+            .collect::<Vec<_>>();
+        if !valid.is_empty() {
+            return register(catalog, &comic.name, &comic.author, local_resources(valid));
+        }
+    }
+    let entries = comic
         .chapter_infos
         .iter()
-        .map(|info| {
-            let key = utils::filename_filter(&info.chapter_title);
-            let source = by_id
-                .remove(&info.chapter_id)
-                .or_else(|| by_cbz.remove(&key))
-                .or_else(|| by_name.remove(&key));
-            (key, source)
-        })
+        .zip(resources)
+        .map(|(info, resources)| (info.chapter_title.clone(), info.chapter_id, resources))
         .collect();
-
-    // 目录名和元数据完全对不上（老版本目录）：退回纯本地列表，别把能读的章节变成在线
-    if wanted.iter().all(|(_, source)| source.is_none()) {
-        if let Some(dir) = download_dir.or(export_dir) {
-            return open_reader(catalog, &comic.name, dir);
-        }
-    }
-
-    let mut registry = catalog.chapters.write();
-    let mut chapters = Vec::with_capacity(wanted.len());
-    for (index, (key, source)) in wanted.into_iter().enumerate() {
-        let info = &comic.chapter_infos[index];
-        let token = catalog
-            .next_token
-            .fetch_add(1, AtomicOrdering::Relaxed)
-            .wrapping_add(1);
-        let downloaded = source.as_ref().is_some_and(|s| matches!(s, ChapterSource::Dir { .. })) || has_chapter_dir(download_dir, &key);
-        let exported = has_chapter_cbz(export_dir, &key);
-        let (page_count, online, chapter_source) = match source {
-            Some(ChapterSource::Dir { pages }) => (pages.len(), false, ChapterSource::Dir { pages }),
-            Some(ChapterSource::Cbz { path, pages }) => {
-                (pages.len(), false, ChapterSource::Cbz { path, pages })
-            }
-            _ => (
-                0,
-                true,
-                ChapterSource::Remote {
-                    chapter_id: info.chapter_id,
-                    prepared: None,
-                },
-            ),
-        };
-        registry.insert(token, chapter_source);
-        chapters.push(ReaderChapter {
-            token,
-            title: info.chapter_title.clone(),
-            page_count,
-            online,
-            chapter_id: info.chapter_id,
-            downloaded,
-            exported,
-        });
-    }
-
-    Ok(ReaderComic {
-        title: comic.name.clone(),
-        chapters,
-    })
+    register(catalog, &comic.name, &comic.author, entries)
 }
 
-fn has_chapter_dir(dir: Option<&Path>, key: &str) -> bool {
-    dir.is_some_and(|dir| dir.join(key).is_dir())
-}
-
-fn has_chapter_cbz(export_dir: Option<&Path>, key: &str) -> bool {
-    export_dir.is_some_and(|dir| dir.join("cbz").join(format!("{key}.cbz")).is_file())
-}
 /// 准备在线章节：请求图片地址和混淆参数，返回页数
 /// 当前章节每页是否需要前端 canvas 还原（0/1 表示不用还原）
 pub fn page_block_nums(catalog: &ReaderState, token: u32) -> Vec<u32> {
     let registry = catalog.chapters.read();
     match registry.get(&token) {
-        Some(ChapterSource::Remote { prepared: Some(pages), .. }) => pages.block_nums.clone(),
+        Some(ChapterSource::Remote {
+            prepared: Some(pages),
+            ..
+        }) => pages.block_nums.clone(),
         Some(source) => vec![0; source.page_count()],
         None => Vec::new(),
     }
@@ -651,10 +825,14 @@ pub async fn prepare_chapter(
     }
 
     let count = urls.len();
+    // 空列表不能缓存为已准备，否则同一令牌的重试永远读到 0 页。
+    if count == 0 {
+        return Err(eyre!("章节没有可用的图片"));
+    }
     let first_page = urls.first().cloned().zip(block_nums.first().copied());
     if let Some(source) = catalog.chapters.write().get_mut(&token) {
         if let ChapterSource::Remote { prepared, .. } = source {
-            *prepared = Some(RemotePages { urls, block_nums });
+            *prepared = Some(Arc::new(RemotePages { urls, block_nums }));
         }
     }
 
@@ -675,6 +853,7 @@ pub async fn prepare_chapter(
 pub fn close_reader(catalog: &ReaderState) {
     catalog.chapters.write().clear();
     catalog.page_cache.lock().clear();
+    catalog.pdf_cache.lock().clear();
 }
 
 /// 解析 `/page/{token}/{index}`
@@ -709,11 +888,7 @@ fn content_type_of(page_name: &str) -> &'static str {
 /// - `/page/{token}/{index}` 返回某一页的图片字节
 /// - 命中内存缓存时零IO；未命中时由协议工作线程读取（桌面端不在 UI 线程上，见 lib.rs）
 pub fn handle_request(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> {
-    // 取图的进入/完成时间与线程：卡顿时要能看出它是不是和命令抢同一个线程
-    let entered = crate::measure::enter("reader-page", &format!("path={path}"));
-    let response = handle_request_inner(app, path);
-    crate::measure::finish("reader-page", entered, &format!("path={path}"));
-    response
+    handle_request_inner(app, path)
 }
 
 fn handle_request_inner(app: &AppHandle, path: &str) -> tauri::http::Response<Vec<u8>> {
@@ -733,12 +908,33 @@ fn handle_request_inner(app: &AppHandle, path: &str) -> tauri::http::Response<Ve
         return not_found("chapter not found");
     };
 
+    if matches!(source, ChapterSource::Pdf(_)) {
+        // 只保留附近五页，跨章丢弃，和其他资源的 LRU 预算隔离。
+        if let Some((bytes, mime)) = state.pdf_cache.lock().get(&(token, index)) {
+            return image_response(bytes.to_vec(), mime);
+        }
+    }
     match source.read_page(app, index) {
         Ok((bytes, content_type)) => {
-            state
-                .page_cache
-                .lock()
-                .insert((token, index), (bytes.clone(), content_type));
+            if matches!(source, ChapterSource::Pdf(_)) {
+                let registry = state.chapters.read();
+                if registry.contains_key(&token) {
+                    let mut cache = state.pdf_cache.lock();
+                    cache
+                        .entries
+                        .retain(|(t, i), _| *t == token && i.abs_diff(index) <= 2);
+                    cache.bytes = cache.entries.values().map(|(data, _)| data.len()).sum();
+                    if cache.bytes + bytes.len() > 32 * 1024 * 1024 {
+                        cache.clear();
+                    }
+                    cache.insert((token, index), (bytes.clone(), content_type));
+                }
+            } else {
+                state
+                    .page_cache
+                    .lock()
+                    .insert((token, index), (bytes.clone(), content_type));
+            }
             image_response(bytes.to_vec(), content_type)
         }
         Err(err) => {
@@ -766,7 +962,10 @@ pub fn image_response(body: Vec<u8>, content_type: &str) -> tauri::http::Respons
     tauri::http::Response::builder()
         .status(tauri::http::StatusCode::OK)
         .header(tauri::http::header::CONTENT_TYPE, content_type)
-        .header(tauri::http::header::CACHE_CONTROL, "public, max-age=31536000")
+        .header(
+            tauri::http::header::CACHE_CONTROL,
+            "public, max-age=31536000",
+        )
         .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
@@ -793,6 +992,62 @@ pub fn not_found(reason: &str) -> tauri::http::Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+
+    #[test]
+    fn mixed_pdf_priority_missing_and_broken() -> eyre::Result<()> {
+        use std::io::Write;
+        let tmp = crate::export::PdfScratch::new(&std::env::temp_dir())?;
+        let root = tmp.path();
+        let pdf = root.join("pdf");
+        let cbz = root.join("cbz");
+        let download = root.join("download");
+        std::fs::create_dir_all(&pdf)?;
+        std::fs::create_dir_all(&cbz)?;
+        std::fs::create_dir_all(download.join("第1话"))?;
+        let image = download.join("第1话/001.jpg");
+        image::RgbImage::new(3, 4).save(&image)?;
+        for (name, id) in [("第1话", 1), ("第2话", 2), ("renamed", 3)] {
+            crate::export::create_pdf(
+                vec![image.clone()],
+                &pdf.join(format!("{name}.pdf")),
+                &[(0, id)],
+            )?;
+        }
+        std::fs::write(pdf.join("第4话.pdf"), b"bad")?;
+        let mut writer = zip::ZipWriter::new(File::create(cbz.join("第2话.cbz"))?);
+        writer.start_file("1.jpg", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(b"cbz")?;
+        writer.finish()?;
+        let comic = Comic {
+            chapter_infos: (1..=5)
+                .map(|id| ChapterInfo {
+                    chapter_id: id,
+                    chapter_title: format!("第{id}话"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let state = ReaderState::default();
+        let reader = open_reader_mixed(&state, &comic, Some(&download), Some(root))?;
+        let c = &reader.chapters;
+        assert!(c[0].downloaded && !c[0].pdf);
+        assert!(c[1].exported && !c[1].pdf);
+        assert!(c[2].pdf && !c[2].online && c[2].page_count == 1);
+        assert!(c[3].pdf && !c[3].online && c[3].page_count == 0);
+        assert!(c[4].online);
+        assert_eq!(
+            state.chapters.read()[&c[2].token]
+                .read_local_page(0)?
+                .0
+                .as_ref(),
+            std::fs::read(image)?
+        );
+        close_reader(&state);
+        assert!(state.chapters.read().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn natural_cmp_should_order_numbers_as_numbers() {
@@ -870,7 +1125,10 @@ mod tests {
         state.chapters.write().insert(token, source.clone());
 
         // 路径解析
-        assert_eq!(parse_page_path(&format!("/page/{token}/0")), Some((token, 0)));
+        assert_eq!(
+            parse_page_path(&format!("/page/{token}/0")),
+            Some((token, 0))
+        );
         assert_eq!(parse_page_path("/page/abc/0"), None);
         assert_eq!(parse_page_path("/other/7/0"), None);
         assert_eq!(parse_page_path("/page/7"), None);
@@ -897,10 +1155,8 @@ mod tests {
     fn handle_request_should_read_cbz_pages() {
         use std::io::Write;
 
-        let root = std::env::temp_dir().join(format!(
-            "jmcomic-shelf-reader-cbz-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jmcomic-shelf-reader-cbz-{}", uuid::Uuid::new_v4()));
         let comic_dir = root.join("漫画1");
         let cbz_dir = comic_dir.join("cbz");
         std::fs::create_dir_all(&cbz_dir).unwrap();
@@ -941,10 +1197,12 @@ mod tests {
         let comic = open_reader_remote(
             &state,
             "某本漫画",
+            vec!["测试作者".to_owned()],
             vec![(111, "第1话".to_string()), (222, "第2话".to_string())],
         );
 
         assert_eq!(comic.chapters.len(), 2);
+        assert_eq!(comic.author, ["测试作者"]);
         assert!(comic.chapters.iter().all(|chapter| chapter.online));
         assert!(comic.chapters.iter().all(|chapter| chapter.page_count == 0));
 

@@ -115,7 +115,7 @@ impl DownloadImgTask {
             .join(format!("{index_filename}.{extension}"));
         let gif_path = self.temp_download_dir.join(format!("{index_filename}.gif"));
 
-        if user_format_path.exists() || gif_path.exists() {
+        if reusable_page(&user_format_path) || reusable_page(&gif_path) {
             self.download_task
                 .downloaded_img_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -270,9 +270,13 @@ pub async fn fetch_img_data(
     retry_times: u32,
     retry_interval: Duration,
 ) -> eyre::Result<(Bytes, ImageFormat)> {
-    fetch_img_with_retry(app, url, retry_times, retry_interval, |img_data, format| {
-        async move { Ok((img_data, format)) }
-    })
+    fetch_img_with_retry(
+        app,
+        url,
+        retry_times,
+        retry_interval,
+        |img_data, format| async move { Ok((img_data, format)) },
+    )
     .await
 }
 
@@ -333,7 +337,7 @@ async fn save_img(
         let _enter = current_span.enter();
         let dst_img_data =
             decode_and_encode_img(&src_img_data, src_format, block_num, download_format)?;
-        std::fs::write(&save_path, dst_img_data)
+        write_image(&save_path, &dst_img_data)
             .wrap_err(format!("保存图片`{}`失败", save_path.display()))?;
         Ok(())
     };
@@ -346,6 +350,35 @@ async fn save_img(
     let result = receiver.await?;
     tracing::trace!("图片成功保存到磁盘");
     result
+}
+
+fn reusable_page(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|info| info.is_file() && info.len() > 0)
+}
+
+/// 不把写到一半的文件暴露给续传检查。
+pub(super) fn write_image(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_finished_pages_can_be_reused() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("0001.jpg");
+    std::fs::write(&path, b"")?;
+    assert!(!reusable_page(&path));
+    write_image(&path, b"page")?;
+    assert!(reusable_page(&path));
+    assert_eq!(std::fs::read(&path)?, b"page");
+    assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+    std::fs::remove_dir_all(dir)
 }
 
 /// 把服务端返回的图片解码 → 还原拼图 → 按目标格式编码，返回图片字节

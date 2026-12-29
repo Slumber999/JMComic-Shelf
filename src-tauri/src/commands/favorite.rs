@@ -1,4 +1,3 @@
-use eyre::eyre;
 use tauri::AppHandle;
 use tracing::instrument;
 
@@ -19,6 +18,7 @@ use crate::utils;
 pub async fn toggle_favorite(app: AppHandle, comic_id: i64) -> CommandResult<()> {
     let jm_client = app.get_jm_client();
 
+    let session = favorites_index::session();
     let resp = jm_client
         .toggle_favorite_comic(comic_id)
         .await
@@ -26,7 +26,7 @@ pub async fn toggle_favorite(app: AppHandle, comic_id: i64) -> CommandResult<()>
 
     // 取消收藏后本地索引里这本也要删掉；索引更新失败不影响这次取消收藏
     if resp.toggle_type == ToggleType::Remove {
-        if let Err(err) = favorites_index::remove_comic(&app, comic_id).await {
+        if let Err(err) = favorites_index::remove_comic(&app, comic_id, session).await {
             tracing::error!(message = ?err, "取消收藏后删除收藏夹索引失败");
         }
     }
@@ -40,13 +40,13 @@ pub async fn toggle_favorite(app: AppHandle, comic_id: i64) -> CommandResult<()>
 pub async fn get_favorite_folders(app: AppHandle) -> CommandResult<Vec<FavoriteFolderRespData>> {
     let jm_client = app.get_jm_client();
 
+    let session = favorites_index::session();
     let favorites = jm_client
         .get_favorite_folder(0, 1, FavoriteSort::FavoriteTime)
         .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
 
-    favorites_index::remember_account_uid(&favorites.folder_list);
-    if let Err(err) = favorites_index::prune_folders(&app, &favorites.folder_list).await {
+    if let Err(err) = favorites_index::prune_folders(&app, session, &favorites.folder_list).await {
         tracing::warn!(message = %err, "清理失效收藏夹索引失败");
     }
 
@@ -86,14 +86,14 @@ pub async fn get_favorite_folder(
 ) -> CommandResult<GetFavoriteResult> {
     let jm_client = app.get_jm_client();
 
+    let session = favorites_index::session();
     let get_favorite_resp_data = jm_client
         .get_favorite_folder(folder_id, page, sort)
         .await
         .map_err(|err| CommandError::from("获取收藏夹失败", err))?;
 
-    favorites_index::remember_account_uid(&get_favorite_resp_data.folder_list);
     if page == 1 {
-        if let Err(err) = favorites_index::prune_folders(&app, &get_favorite_resp_data.folder_list).await {
+        if let Err(err) = favorites_index::prune_folders(&app, session, &get_favorite_resp_data.folder_list).await {
             tracing::warn!(message = %err, "清理失效收藏夹索引失败");
         }
     }
@@ -108,21 +108,8 @@ pub async fn get_favorite_folder(
 #[specta::specta]
 #[instrument(level = "error", skip_all)]
 pub async fn sync_favorite_folder(app: AppHandle) -> CommandResult<()> {
-    let jm_client = app.get_jm_client();
-    // 同步收藏夹的方式是随便收藏一个漫画
-    // 调用两次toggle是因为要把新收藏的漫画取消收藏
-    let task1 = jm_client.toggle_favorite_comic(468_984);
-    let task2 = jm_client.toggle_favorite_comic(468_984);
-    let (resp1, resp2) =
-        tokio::try_join!(task1, task2).map_err(|err| CommandError::from("同步收藏夹失败", err))?;
-    if resp1.toggle_type == resp2.toggle_type {
-        let toggle_type = resp1.toggle_type;
-        let err_title = "同步收藏夹失败";
-        let err = eyre!("两个请求都是`{toggle_type:?}`操作");
-        return Err(CommandError::from(err_title, err));
-    }
-
-    Ok(())
+    // 保留旧版 IPC 入口，只读刷新收藏夹列表。
+    get_favorite_folders(app).await.map(|_| ())
 }
 
 #[tauri::command(async)]
@@ -196,7 +183,7 @@ pub async fn update_favorites_index(
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(comic_id = comic_id))]
 pub async fn remove_from_favorites_index(app: AppHandle, comic_id: i64) -> CommandResult<()> {
-    favorites_index::remove_comic(&app, comic_id)
+    favorites_index::remove_comic(&app, comic_id, favorites_index::session())
         .await
         .map_err(|err| CommandError::from("更新收藏夹索引失败", err))
 }

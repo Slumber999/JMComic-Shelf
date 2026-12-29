@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'
-import { NAvatar, useMessage, useNotification } from 'naive-ui'
+import { NAvatar, useDialogReactiveList, useMessage, useNotification } from 'naive-ui'
 import { PhClockCounterClockwise, PhDownloadSimple, PhGift, PhLightning } from '@phosphor-icons/vue'
 import { isTauri } from '@tauri-apps/api/core'
 import LoginDialog from '../dialogs/LoginDialog.vue'
@@ -27,12 +27,13 @@ import TasksScreen from './screens/TasksScreen.vue'
 import HistoryScreen from './screens/HistoryScreen.vue'
 import NovelScreen from './screens/NovelScreen.vue'
 import RankingScreen from './screens/RankingScreen.vue'
-import { isNovelTarget, isSearchTarget, useNavStack } from './useNavStack.ts'
+import { isNovelTarget, isSearchTarget, useNavStack, useOverlayLayer } from './useNavStack.ts'
 import type { NavEntry, ScreenTarget, MobileScreen } from './useNavStack.ts'
 import { retryResult } from './netRetry.ts'
 import { useTaskProgress } from './useTaskProgress.ts'
 import { refreshFavoriteFolders } from '../favoriteFolders.ts'
-import { SHELL_SCREENS, SHELL_SCREEN_COMPONENTS, isShellScreen } from './shellScreens.ts'
+import { SHELL_SCREEN_COMPONENTS, isShellScreen } from './shellScreens.ts'
+import { visibleItems } from './layoutPreferences.ts'
 import { usePagerSwipe } from './usePagerSwipe.ts'
 
 useSwipeDismiss()
@@ -45,8 +46,9 @@ if (isTauri()) {
   listenLogErrors()
 }
 
-const { current, currentTarget, exitHintVisible, stack, push, replace, pop, pushOverlay, closeOverlay } =
-  useNavStack('search')
+const { current, currentTarget, exitHintVisible, stack, push, replace, pop } = useNavStack('search')
+const dialogs = useDialogReactiveList()
+useOverlayLayer(computed(() => dialogs.value.length > 0), () => dialogs.value[dialogs.value.length - 1]?.destroy())
 
 /// 详情屏按目标类型二选一：小说目标渲染小说详情，其余渲染漫画详情
 const novelTarget = computed(() => {
@@ -54,11 +56,13 @@ const novelTarget = computed(() => {
   return isNovelTarget(target) ? target.novel : undefined
 })
 
-/// 根屏分页器：5 屏横向排列，顺序来自 SHELL_SCREENS（滑动 / 扇形菜单 / 高亮共用）
+/// 压入的搜索页和根屏同名，始终按栈底确定分页位置。排序不改变当前页面。
 const pagerEl = ref<HTMLElement>()
-const activeIndex = ref(0)
+const screens = computed(() => visibleItems('pages').filter(isShellScreen))
+const rootScreen = computed(() => stack.value[0].screen)
+const activeIndex = computed(() => screens.value.findIndex((screen) => screen === rootScreen.value))
 /// 已经打开过的屏（访问过就保留，返回时数据/位置都还在）
-const visitedScreens = ref<Set<string>>(new Set([SHELL_SCREENS[0]]))
+const visitedScreens = ref(new Set<MobileScreen>(['search']))
 /// 扇形菜单展开时禁用滑动切页（遮罩在挡点击）
 const fanOpen = ref(false)
 watch(fanMenuEnabled, (enabled) => {
@@ -118,8 +122,8 @@ function onPushedSearch(keyword: string) {
 const mountedScreens = computed(() => {
   const set = new Set(visitedScreens.value)
   const addAt = (index: number) => {
-    if (index >= 0 && index < SHELL_SCREENS.length) {
-      set.add(SHELL_SCREENS[index])
+    if (index >= 0 && index < screens.value.length) {
+      set.add(screens.value[index])
     }
   }
   addAt(activeIndex.value - 1)
@@ -132,44 +136,36 @@ function switchTo(screen: MobileScreen) {
   if (!isShellScreen(screen)) {
     return
   }
-  if (!visitedScreens.value.has(screen)) {
-    visitedScreens.value = new Set([...visitedScreens.value, screen])
-  }
-  if (screen !== current.value) {
+  if (screen !== current.value || hasPushed.value) {
     replace(screen)
   }
 }
 
 const { dragX, dragging, settleMs } = usePagerSwipe({
   element: pagerEl,
-  count: SHELL_SCREENS.length,
+  count: screens.value.length,
   index: activeIndex,
   enabled: () => !fanOpen.value && !hasPushed.value,
-  onCommit: (next) => switchTo(SHELL_SCREENS[next]),
+  onCommit: (next) => switchTo(screens.value[next]),
+})
+
+// 只交换页面顺序时直接对齐新位置，避免设置页从别的页面滑回来。
+const reordered = ref(false)
+watch(screens, () => {
+  reordered.value = true
+})
+watch([rootScreen, dragging], ([screen]) => {
+  visitedScreens.value.add(screen)
+  reordered.value = false
 })
 
 const trackStyle = computed(() => ({
   transform: `translate3d(calc(${-activeIndex.value * 100}% + ${dragX.value}px), 0, 0)`,
-  transition: dragging.value ? 'none' : `transform ${settleMs}ms cubic-bezier(0.22, 0.8, 0.36, 1)`,
+  transition: dragging.value || reordered.value ? 'none' : `transform ${settleMs}ms cubic-bezier(0.22, 0.8, 0.36, 1)`,
 }))
 
-watch(
-  current,
-  (screen) => {
-    // 只有栈底根屏才驱动五屏分页器；压入的搜索页也会叫 search，
-    // 不能让它把底下的根屏滚到搜索页
-    if (stack.value.length !== 1 || !isShellScreen(screen)) {
-      return
-    }
-    activeIndex.value = SHELL_SCREENS.indexOf(screen)
-    if (!visitedScreens.value.has(screen)) {
-      visitedScreens.value = new Set([...visitedScreens.value, screen])
-    }
-  },
-  { immediate: true },
-)
-
 const loginDialogShowing = ref(false)
+useOverlayLayer(loginDialogShowing)
 // 顶栏角标与任务页共用同一份下载 / 导出任务进度
 const { activeCount: activeTaskCount } = useTaskProgress()
 const { refreshNotifications } = useNotifications()
@@ -215,6 +211,7 @@ const barPanel = ref<BarPanel>()
 const signPanelOpen = computed(() => barPanel.value === 'sign')
 const linePanelOpen = computed(() => barPanel.value === 'line')
 const tasksOpen = computed(() => current.value === 'tasks')
+useOverlayLayer(computed(() => !!barPanel.value), closeBarPanel)
 
 function closeBarPanel() {
   barPanel.value = undefined
@@ -364,16 +361,9 @@ watch(
     if (target !== undefined) readerShowing.value = true
   },
 )
-// 阅读器打开时压一层历史：返回键先关阅读器，再回到详情
+useOverlayLayer(readerShowing)
 watch(readerShowing, (value) => {
-  if (value) {
-    pushOverlay(() => {
-      readerShowing.value = false
-    })
-    return
-  }
-  store.readerTarget = undefined
-  closeOverlay()
+  if (!value) store.readerTarget = undefined
 })
 
 /// 小说阅读器浮层：详情页点章节后由 store.novelReaderTarget 触发
@@ -384,15 +374,9 @@ watch(
     if (target !== undefined) novelReaderShowing.value = true
   },
 )
+useOverlayLayer(novelReaderShowing)
 watch(novelReaderShowing, (value) => {
-  if (value) {
-    pushOverlay(() => {
-      novelReaderShowing.value = false
-    })
-    return
-  }
-  store.novelReaderTarget = undefined
-  closeOverlay()
+  if (!value) store.novelReaderTarget = undefined
 })
 
 /// 浏览器预览没有 Tauri 后端：给一份能渲染外壳的默认配置，真实运行永远走后端
@@ -603,13 +587,14 @@ function onFanNavigate(screen: MobileScreen) {
     </header>
 
     <main class="screen-host">
-      <!-- 5 屏横向分页：顺序来自 SHELL_SCREENS，跟手位移 + 松手切换 -->
+      <!-- 横向分页与扇形菜单共享顺序 -->
       <div ref="pagerEl" class="pager">
         <div class="track" :class="{ 'is-dragging': dragging }" :style="trackStyle">
           <!-- 屏按 flex 顺序并排，位移只由轨道负责，别在屏上再加一次 -->
-          <div v-for="screen in SHELL_SCREENS" :key="screen" class="slide">
+          <div v-for="screen in screens" :key="screen" class="slide">
             <screen-page
               v-if="mountedScreens.has(screen)"
+              :active="!hasPushed && rootScreen === screen"
               :view="SHELL_SCREEN_COMPONENTS[screen]"
               @navigate="navigate"
               @login="loginDialogShowing = true" />
@@ -626,6 +611,7 @@ function onFanNavigate(screen: MobileScreen) {
           class="pushed">
           <screen-page
             :view="layer.view"
+            :active="index === pushedLayers.length - 1"
             :view-props="layer.props"
             @navigate="navigate"
             @search="onPushedSearch" />
@@ -633,7 +619,12 @@ function onFanNavigate(screen: MobileScreen) {
       </div>
     </main>
 
-    <fan-menu v-if="fanMenuEnabled" :current="current" @navigate="onFanNavigate" @open-change="fanOpen = $event" />
+    <fan-menu
+      v-if="fanMenuEnabled"
+      :current="current"
+      :screens="screens"
+      @navigate="onFanNavigate"
+      @open-change="fanOpen = $event" />
 
     <div v-if="exitHintVisible" class="exit-hint">{{ t('mobile.exitHint') }}</div>
 

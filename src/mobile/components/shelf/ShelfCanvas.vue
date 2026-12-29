@@ -5,6 +5,7 @@ import {
   DEPTH_X,
   DEPTH_Y,
   bodyHeight,
+  coverWindow,
   clamp,
   footprint,
   pullDistance,
@@ -51,9 +52,8 @@ function bookBand(rect: DOMRect): { top: number; bottom: number } | undefined {
 
 const wrapRef = ref<HTMLElement>()
 const canvasRef = ref<HTMLCanvasElement>()
-const focusedName = ref('')
-const focusedAuthor = ref('')
 const focusedIndex = ref(0)
+const focusedBook = computed(() => props.books[focusedIndex.value])
 
 let ctx: CanvasRenderingContext2D | undefined
 let width = 0
@@ -132,7 +132,7 @@ const spineTextures = new Map<number, SpineTexture>()
 
 function spineTexture(book: ShelfBook, index: number, spine: number, bodyH: number): HTMLCanvasElement {
   // 序号画在纹理里：排序变了序号也变，缓存键必须带上名次
-  const key = index + 'x' + Math.round(spine) + 'x' + Math.round(bodyH)
+  const key = index + 'x' + Math.round(spine) + 'x' + Math.round(bodyH) + book.name
   const tinted = tints.has(book.id)
   const cached = spineTextures.get(book.id)
   if (cached && cached.key === key && cached.tinted === tinted) return cached.canvas
@@ -176,171 +176,62 @@ function spineTexture(book: ShelfBook, index: number, spine: number, bodyH: numb
   return canvas
 }
 
-function ensureImage(book: ShelfBook, onSettled?: () => void) {
-  if (images.has(book.id)) {
-    onSettled?.()
-    return
-  }
-  const img = new Image()
-  img.crossOrigin = 'anonymous'
-  img.decoding = 'async'
-  img.src = book.cover
-  img.onload = () => {
-    // 先重绘：取主色失败（自定义协议图会污染画布）也不能让封面一直空着
-    dirty = true
-    schedule()
-    try {
-      sampleTint(img, book.id)
-    } catch (error) {
-      console.error('封面取色失败', error)
-    }
-    onSettled?.()
-  }
-  img.onerror = () => onSettled?.()
-  images.set(book.id, img)
-}
-
-/// 封面调度：优先队列补满 6 并发，剩余的空闲时每批 5 本慢慢补
+// 只保留可见书目和两侧预取区。大书库也不在后台加载所有封面。
 const COVER_CONCURRENCY = 6
-const COVER_IDLE_BATCH = 5
-let coverToken = 0
-let coverPrime: ShelfBook[] = []
-let coverIdle: ShelfBook[] = []
-const coverQueued = new Set<number>()
-let coverInflight = 0
-let idleHandle: number | undefined
-let idleTimer: number | undefined
+const loadingCovers = new Set<number>()
+let pendingCovers: ShelfBook[] = []
 let primeFocus = 0
 
-/// 取消未执行的空闲批次
-function cancelIdleTask() {
-  if (idleHandle !== undefined) {
-    window.cancelIdleCallback(idleHandle)
-    idleHandle = undefined
+function releaseCover(id: number) {
+  const img = images.get(id)
+  if (img) {
+    img.onload = img.onerror = null
+    if (loadingCovers.delete(id)) img.removeAttribute('src')
+    images.delete(id)
   }
-  if (idleTimer !== undefined) {
-    window.clearTimeout(idleTimer)
-    idleTimer = undefined
-  }
+  spineTextures.delete(id)
+  tints.delete(id)
 }
 
-/// 换书/卸载时作废旧队列
-function resetCoverQueue() {
-  coverToken += 1
-  coverPrime = []
-  coverIdle = []
-  coverQueued.clear()
-  coverInflight = 0
-  cancelIdleTask()
-}
-
-/// 发请求前再查一次缓存
-function startCover(token: number, book: ShelfBook) {
-  if (images.has(book.id)) return
-  coverInflight += 1
-  ensureImage(book, () => {
-    if (token !== coverToken) return
-    coverInflight -= 1
-    pump(token)
-  })
-}
-
-/// 补满并发，队列空了再排空闲批次
-function pump(token: number) {
-  if (token !== coverToken) return
-  while (coverInflight < COVER_CONCURRENCY && coverPrime.length > 0) {
-    const book = coverPrime.shift()!
-    coverQueued.delete(book.id)
-    startCover(token, book)
-  }
-  if (coverPrime.length === 0 && coverIdle.length > 0 && coverInflight === 0) {
-    scheduleIdleBatch(token)
-  }
-}
-
-/// 空闲时发下一批
-function scheduleIdleBatch(token: number) {
-  if (idleHandle !== undefined || idleTimer !== undefined) return
-  const run = () => {
-    idleHandle = undefined
-    idleTimer = undefined
-    if (token !== coverToken) return
-    let batch = 0
-    while (
-      batch < COVER_IDLE_BATCH &&
-      coverInflight < COVER_CONCURRENCY &&
-      coverPrime.length === 0 &&
-      coverIdle.length > 0
-    ) {
-      const book = coverIdle.shift()!
-      coverQueued.delete(book.id)
-      if (images.has(book.id)) continue
-      startCover(token, book)
-      batch += 1
+function pumpCovers() {
+  while (loadingCovers.size < COVER_CONCURRENCY && pendingCovers.length) {
+    const book = pendingCovers.shift()!
+    const img = new Image()
+    images.set(book.id, img)
+    loadingCovers.add(book.id)
+    img.crossOrigin = 'anonymous'
+    img.decoding = 'async'
+    img.onload = img.onerror = () => {
+      if (images.get(book.id) !== img) return
+      loadingCovers.delete(book.id)
+      img.onload = img.onerror = null
+      if (img.naturalWidth) {
+        try {
+          sampleTint(img, book.id)
+        } catch (error) {
+          console.error('封面取色失败', error)
+        }
+        dirty = true
+        schedule()
+      }
+      pumpCovers()
     }
-    pump(token)
-  }
-  // requestIdleCallback 在部分 WebView 上不可用，退回 setTimeout
-  if (typeof window.requestIdleCallback === 'function') {
-    idleHandle = window.requestIdleCallback(run, { timeout: 500 })
-  } else {
-    idleTimer = window.setTimeout(run, 80)
+    img.src = book.cover
   }
 }
 
-/// 新进视野的书插队到最前
-function prioritize(token: number) {
-  if (token !== coverToken) return
-  const books = props.books
-  const count = books.length
-  if (count === 0) return
-  const half = Math.ceil(width / metrics().pitch / 2) + 3
-  const first = Math.floor(focus - half)
-  const last = Math.ceil(focus + half)
-  for (let slot = first; slot <= last; slot += 1) {
-    if (!looping.value && (slot < 0 || slot >= count)) continue
-    const book = books[((slot % count) + count) % count]!
-    if (images.has(book.id)) continue
-    const at = coverIdle.findIndex((item) => item.id === book.id)
-    if (at >= 0) {
-      coverIdle.splice(at, 1)
-      coverPrime.unshift(book)
-    } else if (!coverQueued.has(book.id)) {
-      coverQueued.add(book.id)
-      coverPrime.unshift(book)
-    }
-  }
-  pump(token)
-}
-
-/// 首批：焦点附近 + 前 8 本 + 末 4 本，其余等空闲
 function scheduleCovers() {
-  resetCoverQueue()
-  const token = coverToken
-  const books = props.books
-  const count = books.length
-  if (count === 0) return
-  const center = looping.value ? Math.round(focus) : clamp(Math.round(focus), 0, count - 1)
   primeFocus = Math.round(focus)
-  const indexOf = (slot: number) => ((slot % count) + count) % count
-  const add = (book: ShelfBook | undefined, prime: boolean) => {
-    if (!book || images.has(book.id) || coverQueued.has(book.id)) return
-    coverQueued.add(book.id)
-    if (prime) {
-      coverPrime.push(book)
-    } else {
-      coverIdle.push(book)
-    }
+  const radius = Math.ceil(width / metrics().pitch / 2) + 10
+  const nearby = coverWindow(props.books, primeFocus, radius, looping.value)
+  for (const [id, img] of images) {
+    if (nearby.get(id)?.cover !== img.getAttribute('src')) releaseCover(id)
   }
-  // 从焦点向两边扩散：第一眼看到的先发
-  for (let offset = 0; offset <= 12; offset += 1) {
-    add(books[indexOf(center + offset)], true)
-    if (offset > 0) add(books[indexOf(center - offset)], true)
+  for (const id of spineTextures.keys()) {
+    if (!nearby.has(id)) spineTextures.delete(id)
   }
-  for (let i = 0; i < Math.min(8, count); i += 1) add(books[i], true)
-  for (let i = Math.max(0, count - 4); i < count; i += 1) add(books[i], true)
-  for (const book of books) add(book, false)
-  pump(token)
+  pendingCovers = [...nearby.values()].filter(book => !images.has(book.id))
+  pumpCovers()
 }
 
 /// 每本书在当前帧的位置：x = 书脊左边缘，topY = 书脊顶边
@@ -356,7 +247,9 @@ function slotLayout(slot: number) {
   const progress = easeOutCubic(clamp((entrance - start) / 0.52, 0, 1))
   const enterX = DEPTH_X * 56 * (1 - progress)
   const enterY = DEPTH_Y * 56 * (1 - progress)
-  const x = centerX + d * pitch - fp / 2 - weight * pull * DEPTH_X + enterX
+  // 左侧相邻书至少露出一条书脊，避免焦点书抽出时完全盖住上一本。
+  const shift = d < 0 ? Math.max(0, pull * DEPTH_X + d * (pitch - spine)) : weight * pull * DEPTH_X
+  const x = centerX + d * pitch - fp / 2 - shift + enterX
   const topY = groundY + railY(d) + weight * pull * DEPTH_Y * 0.5 - bodyH + enterY
   return { x, topY, d, weight, spine, cover, bodyH }
 }
@@ -535,8 +428,7 @@ function tick(now: number) {
   // 焦点跨槽：把新进视野的封面提到队首
   const near = Math.round(focus)
   if (near !== primeFocus) {
-    primeFocus = near
-    prioritize(coverToken)
+    scheduleCovers()
   }
   if (entrance < 1) {
     entrance = clamp((now - startAt) / 900, 0, 1)
@@ -560,13 +452,8 @@ function tick(now: number) {
   if (dirty) {
     dirty = false
     render()
-    const index = ((Math.round(focus) % props.books.length) + props.books.length) % props.books.length
-    if (index !== focusedIndex.value) {
-      focusedIndex.value = index
-      const book = props.books[index]
-      focusedName.value = book?.name ?? ''
-      focusedAuthor.value = book?.author ?? ''
-    }
+    const count = props.books.length
+    focusedIndex.value = count ? ((Math.round(focus) % count) + count) % count : 0
   }
   if (entrance < 1 || Math.abs(velocity) > 0.0005) schedule()
 }
@@ -614,6 +501,7 @@ function resize() {
   const wrap = wrapRef.value
   const canvas = canvasRef.value
   if (!wrap || !canvas) return
+  if (width !== wrap.clientWidth) primeFocus = Number.NaN
   width = wrap.clientWidth
   height = wrap.clientHeight
   dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -647,8 +535,8 @@ function hitTest(clientX: number, clientY: number): number | null {
 
 function onPointerDown(event: PointerEvent) {
   event.stopPropagation()
+  if (event.button !== 0 || gesture) return
   snapToken += 1
-  if (event.button !== 0) return
   glideToken += 1
   canvasRef.value?.setPointerCapture(event.pointerId)
   gesture = {
@@ -675,6 +563,7 @@ function onPointerMove(event: PointerEvent) {
     return
   }
   const { pitch } = metrics()
+  if (gesture.id !== event.pointerId) return
   const dx = event.clientX - gesture.startX
   if (Math.abs(dx) > 4) gesture.moved = true
   focus = clampFocus(gesture.startFocus - dx / pitch)
@@ -707,9 +596,15 @@ function flingVelocity(): number {
 function onPointerUp(event: PointerEvent) {
   event.stopPropagation()
   const current = gesture
+  if (!current || current.id !== event.pointerId) return
   gesture = undefined
+  if (event.type !== 'pointerup') {
+    velocity = 0
+    samples = []
+    snap()
+    return
+  }
   canvasRef.value?.releasePointerCapture?.(event.pointerId)
-  if (!current) return
   if (current.moved) {
     velocity = flingVelocity()
     // 甩一下松手：带着速度继续滑，速度降到阈值后由 tick 吸附
@@ -775,12 +670,18 @@ defineExpose({ openFocused, step })
 
 onMounted(() => {
   resize()
-  focus = props.startIndex ?? 0
+  focus = clampFocus(props.startIndex ?? 0)
   startAt = performance.now()
   scheduleCovers()
   watch(
     () => props.books,
     () => {
+      if (!looping.value) {
+        glideToken++
+        snapToken++
+        velocity = 0
+        focus = clampFocus(Math.round(focus))
+      }
       scheduleCovers()
       dirty = true
       schedule()
@@ -808,12 +709,15 @@ onMounted(() => {
 let resizeObserver: ResizeObserver | undefined
 let unregisterZone: (() => void) | undefined
 onBeforeUnmount(() => {
+  glideToken++
+  snapToken++
   window.removeEventListener('resize', resize)
   resizeObserver?.disconnect()
   unregisterZone?.()
   cancelAnimationFrame(raf)
   window.clearTimeout(wheelTimer)
-  resetCoverQueue()
+  pendingCovers = []
+  for (const id of images.keys()) releaseCover(id)
 })
 </script>
 
@@ -826,12 +730,13 @@ onBeforeUnmount(() => {
       @pointermove.stop="onPointerMove"
       @pointerup.stop="onPointerUp"
       @pointercancel.stop="onPointerUp"
+      @lostpointercapture.stop="onPointerUp"
       @pointerleave.stop="onPointerUp"
       @wheel.prevent.stop="onWheel" />
     <div class="shelf-caption">
-      <span class="caption-name">{{ focusedName }}</span>
-      <span class="caption-author">{{ focusedAuthor }}</span>
-      <span class="caption-count">{{ focusedIndex + 1 }} / {{ books.length }}</span>
+      <span class="caption-name">{{ focusedBook?.name }}</span>
+      <span class="caption-author">{{ focusedBook?.author }}</span>
+      <span class="caption-count">{{ focusedBook ? focusedIndex + 1 : 0 }} / {{ books.length }}</span>
     </div>
   </div>
 </template>

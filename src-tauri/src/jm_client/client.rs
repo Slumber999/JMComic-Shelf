@@ -2,20 +2,6 @@
 
 use super::*;
 
-/// 临时诊断：API 线路每次尝试的耗时写到 logcat（tag=JMAPI），adb 直接读；
-/// 桌面端没有 logcat，同一份数据落 debug 日志，冷启动时间戳可直接查
-fn api_measure(line: &str) {
-    tracing::debug!("{line}");
-    crate::android_log::log_line("JMAPI", line);
-}
-
-fn jm_now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default()
-}
-
 /// 签到接口没登录时的文案：/daily 不带 user_id、/daily_chk 没登录态都返回 `data: []`
 const SIGN_NOT_LOGGED_IN: &str = "登录态无效或已过期，请重新登录";
 
@@ -161,9 +147,6 @@ fn log_fast_retry(domain: &str, elapsed_ms: u128, reason: &str, detail: &str) {
         message = %detail,
         "API 请求快速失败，同线路再试一次"
     );
-    api_measure(&format!(
-        "api fast-retry domain={domain} ms={elapsed_ms} reason={reason}"
-    ));
 }
 
 /// 记录一次换线前的线路失败（原来的日志格式，补上 reason 便于统计）
@@ -175,9 +158,6 @@ fn log_line_failed(domain: &str, elapsed_ms: u128, reason: &str, detail: &str) {
         message = %detail,
         "API 线路失败，自动换下一条线路重试"
     );
-    api_measure(&format!(
-        "api fail domain={domain} ms={elapsed_ms} reason={reason} {detail}"
-    ));
 }
 
 /// 冷启动抢跑：还没有已知可用线路时，候选线路并发发出同一个请求，
@@ -232,11 +212,10 @@ async fn race_cold_start(
                 tasks.abort_all();
                 return Some((domain, status, body));
             }
-            Ok(Err((domain, message))) => {
+            Ok(Err((domain, _message))) => {
                 lines::mark_api_line_failed(&domain);
-                api_measure(&format!("api race fail {domain} {message}"));
             }
-            Err(err) => api_measure(&format!("api race join err {err}")),
+            Err(err) => tracing::debug!(%err, "线路探测任务异常"),
         }
     }
     None
@@ -298,7 +277,6 @@ impl JmClient {
         expect_json: bool,
     ) -> eyre::Result<(StatusCode, String)> {
         let mut candidates = lines::api_line_candidates(&self.api_domain());
-        let request_started = jm_now_ms();
         // 「同线路快速重试」整个请求只有一次预算，用完就只剩换线
         let mut retried = false;
         // 只有 GET 才把「不是 JSON」当成这次尝试失败：POST 重发可能造成重复提交
@@ -323,10 +301,6 @@ impl JmClient {
             .await
             {
                 lines::mark_api_line_ok_and_persist(&self.app, &domain);
-                api_measure(&format!(
-                    "api race ok domain={domain} total={}",
-                    jm_now_ms() - request_started
-                ));
                 return Ok((status, body));
             }
             // 抢跑期间有线路被记成失败：重新取一次候选，失败的会被熔断窗口跳过
@@ -395,10 +369,6 @@ impl JmClient {
                 };
                 // 这条线路能连通，记下来（并落盘，下次冷启动先用它）
                 lines::mark_api_line_ok_and_persist(&self.app, domain);
-                api_measure(&format!(
-                    "api ok domain={domain} index={index} ms={elapsed_ms} total={}",
-                    jm_now_ms() - request_started
-                ));
                 break (status, body);
             };
 
@@ -707,25 +677,23 @@ impl JmClient {
         let body = http_resp.text().await?;
         if status != reqwest::StatusCode::OK {
             return Err(eyre!(
-                "使用账号密码登录失败，预料之外的状态码({status}): {body}"
+                "使用账号密码登录失败，状态码({status})"
             ));
         }
         // 尝试将body解析为JmResp
         let jm_resp = serde_json::from_str::<JmResp>(&body)
-            .wrap_err(format!("将body解析为JmResp失败: {body}"))?;
+            .wrap_err("解析登录响应失败")?;
         // 检查JmResp的code字段
         if jm_resp.code != 200 {
-            return Err(eyre!("使用账号密码登录失败，预料之外的code: {jm_resp:?}"));
+            return Err(eyre!("登录失败，响应码 {}", jm_resp.code));
         }
         // 检查JmResp的data字段
-        let data = jm_resp.data.as_str().ok_or_eyre(format!(
-            "使用账号密码登录失败，data字段不是字符串: {jm_resp:?}"
-        ))?;
+        let data = jm_resp.data.as_str().ok_or_eyre("登录失败，响应数据格式不正确")?;
         // 解密data字段
         let data = decrypt_data(ts, data)?;
         // 尝试将解密后的data字段解析为GetUserProfileRespData
         let mut user_profile = serde_json::from_str::<GetUserProfileRespData>(&data).wrap_err(
-            format!("将解密后的data字段解析为GetUserProfileRespData失败: {data}"),
+            "解析用户信息失败",
         )?;
         user_profile.photo = format!("https://{IMAGE_DOMAIN}/media/users/{}", user_profile.photo);
 
@@ -806,7 +774,7 @@ impl JmClient {
             .await?;
         // 尝试将解密后的data字段解析为GetUserProfileRespData
         let mut user_profile = serde_json::from_str::<GetUserProfileRespData>(&data).wrap_err(
-            format!("将解密后的data字段解析为GetUserProfileRespData失败: {data}"),
+            "解析用户信息失败",
         )?;
         user_profile.photo = format!("https://{IMAGE_DOMAIN}/media/users/{}", user_profile.photo);
 

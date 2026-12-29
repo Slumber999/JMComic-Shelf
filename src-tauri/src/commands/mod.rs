@@ -34,4 +34,7 @@ pub use crate::data_backup::{
     get_data_stats, import_favorites_backup, import_favorites_backup_path,
     import_temp_favorites_backup, import_temp_favorites_backup_path,
 };
-pub use crate::temp_favorites::{get_temp_favorites, add_temp_favorite, remove_temp_favorite, import_temp_favorites};
+pub use crate::temp_favorites::{
+    add_temp_favorite, get_temp_favorites, import_temp_favorites, remove_temp_favorite,
+    remove_temp_favorites, restore_temp_favorites,
+};

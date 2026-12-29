@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { pausePdf, resumePdf, deletePdf } from '../../pdfTasks.ts'
 import { computed } from 'vue'
 import { PhArrowClockwise, PhCaretRight, PhPause, PhTrash } from '@phosphor-icons/vue'
 import { useDialog } from 'naive-ui'
@@ -27,7 +28,6 @@ interface TaskRow {
   done: number
   total: number
   percentage: number
-  locked?: boolean
   canPause: boolean
   canResume: boolean
 }
@@ -104,7 +104,7 @@ const rows = computed<TaskRow[]>(() => {
             ? 0
             : progress.percentage,
       canPause: progress.state === 'Pending' || progress.state === 'Downloading',
-      canResume: progress.state === 'Paused',
+      canResume: progress.state === 'Paused' || progress.state === 'Failed',
     })
   }
   for (const [uuid, progress] of store.exportProgresses) {
@@ -119,9 +119,8 @@ const rows = computed<TaskRow[]>(() => {
       done: progress.current,
       total: progress.total,
       percentage: progress.state === 'End' ? 100 : progress.percentage,
-      locked: progress.exportType === 'pdf' && progress.state === 'Processing',
-      canPause: progress.exportType === 'cbz' && progress.state === 'Processing',
-      canResume: progress.state === 'Paused',
+      canPause: progress.state === 'Processing',
+      canResume: progress.state === 'Paused' || progress.state === 'Error',
     })
   }
   return list.sort((a, b) => stateOrder[a.stateClass] - stateOrder[b.stateClass])
@@ -150,6 +149,11 @@ async function toggleTask(row: TaskRow) {
   }
 
   const uuid = row.id as string
+  if (store.exportProgresses.get(uuid)?.exportType === 'pdf') {
+    if (row.canResume) resumePdf(uuid)
+    else pausePdf(uuid)
+    return
+  }
   const result = row.canResume
     ? await commands.resumeExportTask(uuid)
     : await commands.pauseExportTask(uuid)
@@ -166,7 +170,7 @@ function removeTask(row: TaskRow) {
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       if (row.kind === 'export' && store.exportProgresses.get(String(row.id))?.exportType === 'pdf') {
-        store.exportProgresses.delete(String(row.id))
+        deletePdf(String(row.id))
         return
       }
       const result =
@@ -211,14 +215,14 @@ function removeTask(row: TaskRow) {
           </div>
           <span class="progress-text">{{ row.done }}/{{ row.total }}</span>
         </div>
-        <div v-if="!row.locked" class="task-actions">
+        <div class="task-actions">
           <button
             v-if="row.canPause || row.canResume"
             class="action"
             type="button"
             @click="toggleTask(row)">
             <component :is="row.canResume ? PhCaretRight : PhPause" :size="14" />
-            {{ row.canResume ? t('progressList.resume') : t('progressList.pause') }}
+            {{ row.stateClass === 'failed' ? t('common.retry') : row.canResume ? t('progressList.resume') : t('progressList.pause') }}
           </button>
           <button class="action danger" type="button" @click="removeTask(row)">
             <ph-trash :size="14" />

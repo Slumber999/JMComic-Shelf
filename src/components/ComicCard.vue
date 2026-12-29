@@ -51,6 +51,11 @@ const message = useMessage()
 const { groups, createFavoriteGroup, addComicsToGroup } = useFavoriteGroups()
 const pos = ref<{ x: number; y: number }>()
 const progress = computed(() => getProgress(props.comicId))
+function dismissMenu(event: KeyboardEvent) {
+  if (!pos.value) return
+  event.stopPropagation()
+  pos.value = undefined
+}
 function context(event: MouseEvent) {
   ;(event.currentTarget as HTMLElement).focus({ preventScroll: true })
   pos.value = { x: event.clientX, y: event.clientY }
@@ -60,7 +65,7 @@ function detail() {
   if (props.local) emit('detail')
   else void openComicDetail(props.comicId)
 }
-function click(event: MouseEvent) {
+function click(event: MouseEvent | KeyboardEvent) {
   if (props.selectable && (props.picking || event.ctrlKey || event.metaKey)) emit('select', true)
   else detail()
 }
@@ -83,12 +88,11 @@ function options(favorites: DropdownOption[]): DropdownOption[] {
   if (props.selectable)
     list.push(
       { key: 'choose', label: t('desktop.choose') },
-      { key: 'multi', label: t('desktop.select') },
       { key: 'page', label: t('desktop.selectPage') },
     )
   list.push(
     line('b'),
-    { key: 'download', label: t('comic.downloadAllChapters') },
+    { key: 'download', label: t('common.download') },
     { key: 'cbz', label: t('downloaded.exportCbz') },
     { key: 'pdf', label: t('downloaded.exportPdf') },
     line('c'),
@@ -110,8 +114,7 @@ async function act(key: string, favorite: (key: string) => Promise<void>) {
       case 'read':
         return props.local ? emit('read') : readComic()
       case 'choose':
-      case 'multi':
-        return emit('select', key === 'multi')
+        return emit('select', false)
       case 'page':
         return emit('page')
       case 'delete':
@@ -214,10 +217,15 @@ async function showComicDownloadDirInFileManager() {
   <div
     class="book-card"
     :class="{ marked: selected }"
-    tabindex="-1"
+    tabindex="0"
+    role="button"
+    aria-haspopup="menu"
+    :aria-pressed="picking ? selected : undefined"
+    @keydown.enter.self.stop.prevent="!pos && click($event)"
+    @keydown.space.self.stop.prevent="!pos && click($event)"
     @contextmenu.stop.prevent="context"
     @click.stop="click"
-    @keydown.esc="pos = undefined">
+    @keydown.esc="dismissMenu">
     <div class="relative">
       <GridCover :id="comicId" :dir="comicDownloadDir" :title="comicTitle" />
       <PhCheck v-if="selected" class="mark left-1" :size="16" weight="bold" />
@@ -231,6 +239,7 @@ async function showComicDownloadDirInFileManager() {
     <small :title="comicAuthor">{{ comicAuthor }}</small>
     <FavoriteButton
       :comic="localComic"
+      :author="comicAuthor"
       :comic-id="comicId"
       :is-favorite="isFavorite"
       show-temp
@@ -257,11 +266,16 @@ async function showComicDownloadDirInFileManager() {
   border-radius: 8px;
   padding: 4px;
   border: 1px solid #efefef;
-  transition: background 0.15s;
+  transition: background 0.15s, border-color 0.15s;
   user-select: none;
 }
 .book-card:hover {
-  background: #fafafa;
+  background: #fffcf8;
+  border-color: #efc7a6;
+}
+.book-card:focus-visible {
+  outline: 2px solid #e47821;
+  outline-offset: -2px;
 }
 .book-card.marked {
   border-color: #ff841a;
@@ -282,7 +296,7 @@ async function showComicDownloadDirInFileManager() {
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 12px;
-  color: #888;
+  color: #70757d;
 }
 .mark {
   position: absolute;

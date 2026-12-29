@@ -1,18 +1,16 @@
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{atomic::AtomicU32, Arc},
-};
-
-use eyre::{eyre, OptionExt, WrapErr};
+use super::PdfWriter;
+#[cfg(test)]
+use eyre::OptionExt;
+use eyre::{eyre, WrapErr};
+#[cfg(test)]
 use lopdf::{
     content::{Content, Operation},
     dictionary, Bookmark, Document, Object, Stream,
 };
-use parking_lot::Mutex;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use tauri::{AppHandle, Manager};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::{collections::BTreeMap, io::Read};
+use tauri::AppHandle;
 use tauri_specta::Event;
 use tracing::instrument;
 
@@ -82,17 +80,65 @@ impl Drop for PdfScratch {
     }
 }
 
-pub(crate) struct PdfImages {
-    pub paths: Vec<PathBuf>,
-    // Only files created for this export belong to the guard.
-    _scratch: Option<PdfScratch>,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
+};
+static RUNNING: LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) struct PdfRun(String, Arc<AtomicBool>);
+impl PdfRun {
+    pub fn start(id: &str) -> eyre::Result<Self> {
+        let mut map = RUNNING.lock();
+        eyre::ensure!(!map.contains_key(id), "PDF 任务已经在运行");
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(id.into(), flag.clone());
+        Ok(Self(id.into(), flag))
+    }
+    pub fn check(&self) -> eyre::Result<()> {
+        eyre::ensure!(!self.1.load(Ordering::Acquire), "PDF 导出已中止");
+        Ok(())
+    }
+}
+impl Drop for PdfRun {
+    fn drop(&mut self) {
+        RUNNING.lock().remove(&self.0);
+    }
+}
+pub(crate) fn interrupt_pdf(id: &str) -> bool {
+    if let Some(flag) = RUNNING.lock().get(id) {
+        flag.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
 }
 
-pub(crate) fn chapter_images(
+pub(crate) fn append_chapter(
     app: &AppHandle,
+    writer: &mut PdfWriter,
     chapter: &ChapterInfo,
-    task_id: &str,
-) -> eyre::Result<PdfImages> {
+    run: &PdfRun,
+    archive: Option<&crate::reader::Resources>,
+) -> eyre::Result<()> {
+    let task_id = &run.0;
+    let check = || run.check();
+    check()?;
+    writer.chapter(chapter.chapter_id, &chapter.chapter_title)?;
+    let mut page = |bytes: Vec<u8>, current: usize, total: usize| -> eyre::Result<()> {
+        check()?;
+        writer
+            .page(bytes)
+            .wrap_err_with(|| format!("{} 第 {current} 页写入失败", chapter.chapter_title))?;
+        let _ = ExportPdfEvent::Images {
+            uuid: task_id.to_owned(),
+            current: current as u32,
+            total: total as u32,
+        }
+        .emit(app);
+        check()
+    };
     if let Some(dir) = chapter
         .chapter_download_dir
         .as_ref()
@@ -100,38 +146,33 @@ pub(crate) fn chapter_images(
     {
         let paths = get_image_paths(dir, false)?;
         if !paths.is_empty() {
-            return Ok(PdfImages {
-                paths,
-                _scratch: None,
-            });
+            for (i, path) in paths.iter().enumerate() {
+                page(std::fs::read(path)?, i + 1, paths.len())?;
+            }
+            return Ok(());
         }
     }
-    let cache = app.path().app_cache_dir()?;
-    std::fs::create_dir_all(&cache)?;
-    let scratch = PdfScratch::new(&cache)?;
-    let format = crate::types::DownloadFormat::Jpeg;
-    let paths = tauri::async_runtime::block_on(async {
-        let jobs = cbz_direct::chapter_images(app, chapter, format).await?;
-        let mut paths = Vec::with_capacity(jobs.len());
-        let total = jobs.len() as u32;
-        for (i, url, blocks, ext) in jobs {
-            let bytes = cbz_direct::download_and_encode_img(app, &url, blocks, format).await?;
-            let path = scratch.path().join(format!("{i:06}.{ext}"));
-            std::fs::write(&path, bytes)?;
-            paths.push(path);
-            let _ = ExportPdfEvent::Images {
-                uuid: task_id.to_owned(),
-                current: paths.len() as u32,
-                total,
+    if let Some(resource) = archive {
+        if let Some(total) = resource.archive_pages() {
+            eyre::ensure!(total > 0, "本地文件损坏，无法导出");
+            for i in 0..total {
+                page(resource.archive_page(i)?, i + 1, total)?;
             }
-            .emit(app);
+            return Ok(());
         }
-        Ok::<_, eyre::Report>(paths)
-    })?;
-    Ok(PdfImages {
-        paths,
-        _scratch: Some(scratch),
-    })
+    }
+    let format = crate::types::DownloadFormat::Jpeg;
+    let jobs = tauri::async_runtime::block_on(cbz_direct::chapter_images(app, chapter, format))?;
+    let total = jobs.len();
+    eyre::ensure!(total > 0, "章节没有图片");
+    for (i, (_, url, blocks, _)) in jobs.into_iter().enumerate() {
+        check()?;
+        let bytes = tauri::async_runtime::block_on(cbz_direct::download_and_encode_img(
+            app, &url, blocks, format,
+        ))?;
+        page(bytes, i + 1, total)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -243,203 +284,162 @@ fn pdf_internal(
         app: app.clone(),
         success: false,
     };
-    // 用来记录创建pdf的进度
-    let created_count = Arc::new(AtomicU32::new(0));
-
     let extension = ExportFormat::Pdf.extension();
-    let comic_export_dir = comic.get_comic_export_dir(app)?;
-    let pdf_export_dir = comic_export_dir.join(extension);
-    std::fs::create_dir_all(&pdf_export_dir)?;
-    comic.save_metadata_to_dir(&comic_export_dir)?;
-    crate::local_index::invalidate();
-
-    // 章节和它们对应的pdf路径(用于合并)
-    let chapter_with_pdf_path = Arc::new(Mutex::new(Vec::new()));
-
-    // 并发处理
-    let current_span = tracing::Span::current();
-    let create_pdf_concurrency = app.get_config().read().create_pdf_concurrency;
-    let thread_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(create_pdf_concurrency)
-        .build()
-        .wrap_err("rayon线程池创建失败")?;
-
-    thread_pool.install(|| {
-        let selected_chapters = selected_chapters.into_par_iter();
-        selected_chapters.try_for_each(|mut chapter_info| -> eyre::Result<()> {
-            let _enter = current_span.enter();
-            let span = tracing::error_span!(
-                "export_pdf_rayon",
-                comic_id = comic.id,
-                comic_title = comic.name,
-                chapter_id = chapter_info.chapter_id,
-                chapter_title = chapter_info.chapter_title
-            );
-            let _enter = span.enter();
-
-            // 创建pdf文件（顺带建好目录）
-            let local = chapter_info.is_downloaded == Some(true)
-                && chapter_info
-                    .chapter_download_dir
-                    .as_ref()
-                    .is_some_and(|dir| dir.is_dir());
-            let pdf_path = if local && comic.comic_download_dir.is_some() {
-                chapter_export_path(comic, &chapter_info, &pdf_export_dir, extension)?.1
-            } else {
-                pdf_export_dir.join(format!(
-                    "{}.pdf",
-                    crate::utils::filename_filter(&chapter_info.chapter_title)
-                ))
-            };
-            // 跳过逻辑
-            let should_skip = match skip_mode {
-                ExportSkipMode::SkipExported
-                    if chapter_info.is_pdf_exported || pdf_path.exists() =>
-                {
-                    true
-                }
-                ExportSkipMode::SkipExisting if pdf_path.exists() => true,
-                _ => false,
-            };
-
-            if should_skip {
-                // 如果文件存在且需要合并，记录路径
-                if enable_merge && pdf_path.exists() {
-                    chapter_with_pdf_path
-                        .lock()
-                        .push((chapter_info.clone(), pdf_path));
-                }
-                // 更新进度
-                let current = created_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let _ = ExportPdfEvent::CreateProgress {
-                    uuid: create_event_uuid.clone(),
-                    current,
-                }
-                .emit(app);
-                return Ok(());
-            }
-
-            let images = chapter_images(app, &chapter_info, &create_event_uuid)?;
-            create_pdf(images.paths, &pdf_path).wrap_err("创建pdf失败")?;
-            chapter_info.is_pdf_exported = true;
-
-            // 更新创建pdf的进度
-            chapter_with_pdf_path.lock().push((chapter_info, pdf_path));
-            // 发送创建pdf进度事件
-            let current = created_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let _ = ExportPdfEvent::CreateProgress {
-                uuid: create_event_uuid.clone(),
-                current,
-            }
-            .emit(app);
-
-            Ok(())
-        })
-    })?;
-
-    create_error_event_guard.success = true;
-
-    // 发送创建pdf完成事件
-    let _ = ExportPdfEvent::CreateEnd {
-        uuid: create_event_uuid.clone(),
-        comic_id: comic.id,
-        chapter_export_dir: pdf_export_dir.clone(),
-    }
-    .emit(app);
-
-    // 合并PDF
-    if enable_merge {
-        let chapter_and_pdf_path_pairs = std::mem::take(&mut *chapter_with_pdf_path.lock());
-        merge_pdf_files(
-            app,
-            comic,
-            create_event_uuid,
-            &comic_export_dir,
-            chapter_and_pdf_path_pairs,
-        )?;
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::cast_possible_truncation)]
-#[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-fn merge_pdf_files(
-    app: &AppHandle,
-    comic: &Comic,
-    merge_event_uuid: String,
-    comic_export_dir: &Path,
-    mut chapter_and_pdf_path_pairs: Vec<(ChapterInfo, PathBuf)>,
-) -> eyre::Result<()> {
-    chapter_and_pdf_path_pairs.sort_by(|(a, _), (b, _)| a.order.cmp(&b.order));
-    let chapter_pdf_paths: Vec<PathBuf> = chapter_and_pdf_path_pairs
-        .into_iter()
-        .map(|(_, pdf_path)| pdf_path)
-        .collect();
-
-    // 发送开始合并pdf事件
-    let _ = ExportPdfEvent::MergeStart {
-        uuid: merge_event_uuid.clone(),
-        comic_title: comic.name.clone(),
-        total: 1,
-    }
-    .emit(app);
-    // 如果success为false，drop时发送MergeError事件
-    let mut merge_error_event_guard = PdfMergeErrorEventGuard {
-        uuid: merge_event_uuid.clone(),
-        app: app.clone(),
-        success: false,
-    };
-
-    let extension = ExportFormat::Pdf.extension();
-    let comic_download_dir_name = comic
+    let root = comic.get_comic_export_dir(app)?;
+    let dir = root.join(extension);
+    std::fs::create_dir_all(&dir)?;
+    let name = comic
         .get_comic_download_dir_name()
         .unwrap_or_else(|_| crate::utils::filename_filter(&comic.name));
-    let pdf_dir = comic_export_dir.join(extension);
-    std::fs::create_dir_all(&pdf_dir).wrap_err(format!("创建目录`{}`失败", pdf_dir.display()))?;
-    let save_path = pdf_dir.join(format!("{comic_download_dir_name}.{extension}"));
-
-    // 合并pdf
-    let chapter_files = chapter_pdf_paths.clone();
-    merge_pdf_file(chapter_pdf_paths, &save_path).wrap_err("合并pdf失败")?;
-    // 合并成功后删掉分章 pdf：只保留 pdf/{漫画名}.pdf 这一份
-    for path in chapter_files {
-        if path != save_path {
-            let _ = std::fs::remove_file(&path);
+    let target = dir.join(format!("{name}.pdf"));
+    let mut chapters = selected_chapters;
+    chapters.sort_by_key(|c| c.order);
+    let uuid = create_event_uuid;
+    let run = PdfRun::start(&uuid)?;
+    let archives: std::collections::HashMap<_, _> = comic
+        .chapter_infos
+        .iter()
+        .map(|c| c.chapter_id)
+        .zip(crate::reader::export_resources(&comic.chapter_infos, &root))
+        .collect();
+    let mut name_counts = std::collections::HashMap::new();
+    for info in &comic.chapter_infos {
+        *name_counts
+            .entry(crate::utils::filename_filter(&info.chapter_title))
+            .or_insert(0usize) += 1;
+    }
+    let mut outputs = std::collections::HashSet::new();
+    let mut merged = if enable_merge {
+        Some(PdfWriter::new(&target)?)
+    } else {
+        None
+    };
+    if !enable_merge {
+        let _ = ExportPdfEvent::SplitPlan {
+            uuid: uuid.clone(),
+            chapter_ids: chapters.iter().map(|c| c.chapter_id).collect(),
         }
+        .emit(app);
     }
-
-    // 发送合并pdf进度事件
-    let _ = ExportPdfEvent::MergeProgress {
-        uuid: merge_event_uuid.clone(),
-        current: 1,
+    let mut saved = false;
+    for (index, chapter) in chapters.iter().enumerate() {
+        let local = chapter.is_downloaded == Some(true)
+            && chapter
+                .chapter_download_dir
+                .as_ref()
+                .is_some_and(|dir| dir.is_dir());
+        run.check()?;
+        let mut path = if local && comic.comic_download_dir.is_some() {
+            chapter_export_path(comic, chapter, &dir, extension)?.1
+        } else {
+            dir.join(format!(
+                "{}.pdf",
+                crate::utils::filename_filter(&chapter.chapter_title)
+            ))
+        };
+        if !enable_merge
+            && name_counts
+                .get(&crate::utils::filename_filter(&chapter.chapter_title))
+                .is_some_and(|n| *n > 1)
+        {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            path = path.with_file_name(format!("{stem} ({}).pdf", chapter.chapter_id));
+        }
+        eyre::ensure!(
+            enable_merge || outputs.insert(path.clone()),
+            "章节导出文件名冲突"
+        );
+        let skip = match skip_mode {
+            ExportSkipMode::SkipExported => chapter.is_pdf_exported || path.is_file(),
+            ExportSkipMode::SkipExisting => path.is_file(),
+            _ => false,
+        };
+        if let Some(writer) = merged.as_mut() {
+            append_chapter(
+                app,
+                writer,
+                chapter,
+                &run,
+                archives.get(&chapter.chapter_id),
+            )?;
+        } else if !skip {
+            let mut writer = PdfWriter::new(&path)?;
+            append_chapter(
+                app,
+                &mut writer,
+                chapter,
+                &run,
+                archives.get(&chapter.chapter_id),
+            )?;
+            run.check()?;
+            writer.finish()?;
+            if !saved {
+                comic.save_metadata_to_dir(&root)?;
+                saved = true;
+            }
+        }
+        let _ = ExportPdfEvent::CreateProgress {
+            uuid: uuid.clone(),
+            current: (index + 1) as u32,
+        }
+        .emit(app);
     }
-    .emit(app);
-    merge_error_event_guard.success = true;
-    // 发送合并pdf完成事件
-    let _ = ExportPdfEvent::MergeEnd {
-        uuid: merge_event_uuid,
+    create_error_event_guard.success = true;
+    let _ = ExportPdfEvent::CreateEnd {
+        uuid: uuid.clone(),
         comic_id: comic.id,
-        chapter_export_dir: save_path,
+        chapter_export_dir: dir,
     }
     .emit(app);
+    if let Some(writer) = merged {
+        let _ = ExportPdfEvent::MergeStart {
+            uuid: uuid.clone(),
+            comic_title: comic.name.clone(),
+            total: 1,
+        }
+        .emit(app);
+        let mut guard = PdfMergeErrorEventGuard {
+            uuid: uuid.clone(),
+            app: app.clone(),
+            success: false,
+        };
+        run.check()?;
+        writer.finish()?;
+        comic.save_metadata_to_dir(&root)?;
+
+        let _ = ExportPdfEvent::MergeProgress {
+            uuid: uuid.clone(),
+            current: 1,
+        }
+        .emit(app);
+        guard.success = true;
+        let _ = ExportPdfEvent::MergeEnd {
+            uuid,
+            comic_id: comic.id,
+            chapter_export_dir: target,
+        }
+        .emit(app);
+    }
     Ok(())
 }
 
+// 旧版生成器仅用于生成兼容性测试样本。
+#[cfg(test)]
 /// 用`image_paths`中的图片创建PDF文件，保存到`pdf_path`
 #[allow(clippy::similar_names)]
 #[allow(clippy::cast_possible_truncation)]
 #[instrument(level = "error", skip_all, fields(pdf_path = %pdf_path.display()))]
-pub(crate) fn create_pdf(image_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Result<()> {
+pub(crate) fn create_pdf(
+    image_paths: Vec<PathBuf>,
+    pdf_path: &Path,
+    starts: &[(usize, i64)],
+) -> eyre::Result<()> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
     let mut page_ids = vec![];
 
+    let mut markers = starts.iter().copied().peekable();
     for image_path in image_paths {
-        if !image_path.is_file() {
-            continue;
-        }
-
         let buffer = read_image_to_buffer(&image_path)
             .wrap_err(format!("将`{}`读取到buffer失败", image_path.display()))?;
         let (width, height) = image::image_dimensions(&image_path)
@@ -491,6 +491,12 @@ pub(crate) fn create_pdf(image_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Re
         // 将图片以 XObject 的形式添加到文档中
         // Do 操作只能引用 XObject(所以前面定义的 Do 操作的参数是 img_name, 而不是 img_id)
         doc.add_xobject(page_id, img_name.as_bytes(), img_id)?;
+        // 章节首张写入稳定 ID。合并时页面字典会保留，旧阅读器可忽略此扩展。
+        if let Some((_, id)) = markers.next_if(|(start, _)| *start == page_ids.len()) {
+            doc.get_object_mut(page_id)?
+                .as_dict_mut()?
+                .set("JMChapterID", id);
+        }
         // 记录新创建的页面的 ID
         page_ids.push(page_id);
     }
@@ -515,22 +521,12 @@ pub(crate) fn create_pdf(image_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Re
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).wrap_err(format!("保存`{}`失败", tmp_path.display()));
     }
-    // Windows 上 rename 不覆盖已存在的目标
-    if pdf_path.exists() {
-        std::fs::remove_file(pdf_path)
-            .wrap_err(format!("删除旧的pdf`{}`失败", pdf_path.display()))?;
-    }
-    std::fs::rename(&tmp_path, pdf_path).wrap_err(format!(
-        "将`{}`重命名为`{}`失败",
-        tmp_path.display(),
-        pdf_path.display()
-    ))?;
-
-    Ok(())
+    super::publish_export(&tmp_path, pdf_path)
 }
 
 /// 读取`image_path`中的图片数据到buffer中
 #[instrument(level = "error", skip_all, fields(image_path = %image_path.display()))]
+#[cfg(test)]
 fn read_image_to_buffer(image_path: &Path) -> eyre::Result<Vec<u8>> {
     let file =
         std::fs::File::open(image_path).wrap_err(format!("打开`{}`失败", image_path.display()))?;
@@ -545,6 +541,7 @@ fn read_image_to_buffer(image_path: &Path) -> eyre::Result<Vec<u8>> {
 /// 将`chapter_pdf_paths`中的PDF按顺序合并成一个，保存到`pdf_path`中
 #[allow(clippy::cast_possible_truncation)]
 #[instrument(level = "error", skip_all, fields(pdf_path = %pdf_path.display()))]
+#[cfg(test)]
 fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Result<()> {
     let mut doc = Document::with_version("1.5");
     let mut doc_page_ids = vec![];
@@ -621,22 +618,25 @@ fn merge_pdf_file(chapter_pdf_paths: Vec<PathBuf>, pdf_path: &Path) -> eyre::Res
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err).wrap_err(format!("保存`{}`失败", tmp_path.display()));
     }
-    // Windows 上 rename 不覆盖已存在的目标
-    if pdf_path.exists() {
-        std::fs::remove_file(pdf_path)
-            .wrap_err(format!("删除旧的pdf`{}`失败", pdf_path.display()))?;
-    }
-    std::fs::rename(&tmp_path, pdf_path).wrap_err(format!(
-        "将`{}`重命名为`{}`失败",
-        tmp_path.display(),
-        pdf_path.display()
-    ))?;
-    Ok(())
+    super::publish_export(&tmp_path, pdf_path)
 }
 
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
+    #[test]
+    fn interrupt_is_scoped_to_one_attempt() -> eyre::Result<()> {
+        let first = PdfRun::start("first")?;
+        let other = PdfRun::start("second")?;
+        assert!(PdfRun::start("first").is_err());
+        assert!(interrupt_pdf("first"));
+        assert!(first.check().is_err());
+        other.check()?;
+        drop(first);
+        assert!(!interrupt_pdf("first"));
+        PdfRun::start("first")?.check()
+    }
+
     #[test]
     fn pdf_scratch_is_private_and_cleans_on_error() -> eyre::Result<()> {
         let root = PdfScratch::new(&std::env::temp_dir())?;
@@ -650,6 +650,85 @@ mod scratch_tests {
         assert!(!path.exists());
         assert!(second.path().is_dir());
         assert_eq!(std::fs::read(existing)?, b"original");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use crate::pdf_reader;
+
+    #[test]
+    fn streaming_roundtrip_and_rollback() -> eyre::Result<()> {
+        let tmp = PdfScratch::new(&std::env::temp_dir())?;
+        let target = tmp.path().join("merged.pdf");
+        let bitmap = image::RgbImage::from_pixel(120, 180, image::Rgb([90, 30, 10]));
+        let mut writer = PdfWriter::new(&target)?;
+        for (id, title, ext) in [(10, "第一章 (上)", "jpg"), (20, "第二章", "png")] {
+            let file = tmp.path().join(format!("page.{ext}"));
+            bitmap.save(&file)?;
+            writer.chapter(id, title)?;
+            writer.page(std::fs::read(file)?)?;
+        }
+        writer.finish()?;
+        assert_eq!(Document::load(&target)?.get_pages().len(), 2);
+        let chapters = pdf_reader::open(&target)?;
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "第一章 (上)");
+        assert_eq!(chapters[1].id, Some(20));
+        assert_eq!(
+            image::load_from_memory(&chapters[1].read(0)?.0)?.to_rgb8(),
+            bitmap
+        );
+        let original = std::fs::read(&target)?;
+        let mut writer = PdfWriter::new(&target)?;
+        writer.chapter(30, "empty")?;
+        assert!(writer.finish().is_err());
+        assert_eq!(std::fs::read(target)?, original);
+        assert_eq!(std::fs::read_dir(tmp.path())?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_split_merged_and_tagged_pdf() -> eyre::Result<()> {
+        let tmp = PdfScratch::new(&std::env::temp_dir())?;
+        let root = tmp.path();
+        let jpg = root.join("1.jpg");
+        let png = root.join("2.png");
+        let bitmap = image::RgbImage::from_pixel(120, 180, image::Rgb([90, 30, 10]));
+        bitmap.save(&jpg)?;
+        bitmap.save(&png)?;
+        let a = root.join("第1话 (上).pdf");
+        let b = root.join("第2话.pdf");
+        create_pdf(vec![jpg.clone(), png.clone()], &a, &[])?;
+        create_pdf(vec![png.clone()], &b, &[])?;
+        let original = pdf_reader::open(&a)?;
+        assert_eq!(original[0].len(), 2);
+        assert_eq!(original[0].read(0)?.0.as_ref(), std::fs::read(&jpg)?);
+        assert_eq!(
+            image::load_from_memory(&original[0].read(1)?.0)?.to_rgb8(),
+            bitmap
+        );
+        let merged = root.join("合并.pdf");
+        merge_pdf_file(vec![a.clone(), b.clone()], &merged)?;
+        let chapters = pdf_reader::open(&merged)?;
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "第1话 (上)");
+        assert_eq!(chapters[1].title, "第2话");
+        assert_eq!(chapters[0].len(), 2);
+        assert_eq!(chapters[1].len(), 1);
+        create_pdf(vec![jpg], &a, &[(0, 555)])?;
+        create_pdf(vec![png], &b, &[(0, 777)])?;
+        merge_pdf_file(vec![a, b], &merged)?;
+        let chapters = pdf_reader::open(&merged)?;
+        assert_eq!(chapters[0].id, Some(555));
+        assert_eq!(chapters[1].id, Some(777));
+        std::fs::write(
+            &merged,
+            b"%PDF-1.5\n1 0 obj\n<< /Length 99999999 >>stream\n",
+        )?;
+        assert!(pdf_reader::open(&merged).is_err());
         Ok(())
     }
 }

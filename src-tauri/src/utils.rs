@@ -24,6 +24,10 @@ pub fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(
 
 /// 在目标目录内完成写入再替换。并发保存使用各自的临时文件，不预先删除原件。
 pub fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
+    write_bytes_atomic(path, contents.as_bytes())
+}
+
+pub fn write_bytes_atomic(path: &Path, contents: &[u8]) -> eyre::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -32,7 +36,7 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> eyre::Result<()> {
         .wrap_err_with(|| format!("创建 `{}` 失败", tmp.display()))?;
 
     let result = file
-        .write_all(contents.as_bytes())
+        .write_all(contents)
         .and_then(|_| file.sync_all());
     drop(file);
     if let Err(err) = result.and_then(|_| std::fs::rename(&tmp, path)) {
@@ -107,6 +111,22 @@ pub async fn get_comic(app: AppHandle, aid: i64) -> eyre::Result<Comic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_backup_replaces_previous_contents_and_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("gallery.zip");
+        std::fs::write(&path, b"old").unwrap();
+        write_bytes_atomic(&path, &[0, 255, 7]).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 7]);
+        let blocked = dir.join("blocked.zip");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_bytes_atomic(&blocked, b"new").is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn missing_and_broken_json_are_distinct() {

@@ -121,6 +121,8 @@ pub enum ExportTaskEvent {
 #[serde(tag = "event", content = "data")]
 pub enum ExportPdfEvent {
     #[serde(rename_all = "camelCase")]
+    SplitPlan { uuid: String, chapter_ids: Vec<i64> },
+    #[serde(rename_all = "camelCase")]
     CreateStart {
         uuid: String,
         comic_title: String,

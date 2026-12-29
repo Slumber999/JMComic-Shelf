@@ -35,6 +35,7 @@ import GalleryPanel from '../components/GalleryPanel.vue'
 import { galleryEnabled } from '../useGalleryEnabled.ts'
 import { useZipExport } from '../useZipExport.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
+import { usePageLayer } from '../useNavStack.ts'
 
 const MEMORY_KEY = 'local'
 /// 本地封面请求宽度：3 列卡片在高 DPR 手机上要 ~390 设备像素，取 720（后端缩略图上限也是 720），
@@ -81,6 +82,7 @@ const deleteDone = ref(0)
 const deleteTotal = ref(0)
 /// 标签区默认收起；展开状态只记在本会话里
 const tagsExpanded = ref(tagsExpandedInSession)
+usePageLayer(computed(() => !galleryActive.value && tagsExpanded.value), () => { tagsExpanded.value = false })
 watch(tagsExpanded, (value) => {
   tagsExpandedInSession = value
 })
@@ -273,11 +275,11 @@ const pageComics = computed(() => slicePage(filteredComics.value, page.value, LI
 /// 位置记忆的上下文：来源或标签变了，旧页码就作废
 const context = computed(() => JSON.stringify({ source: store.localLibrarySource, tags: selectedTags.value }))
 
-async function load() {
+async function load(force = false) {
   loading.value = true
   failed.value = false
   try {
-    const list = await commands.getLocalComics(store.localLibrarySource)
+    const list = await commands.getLocalComics(store.localLibrarySource, force)
     comics.value = list
     // 后端按元数据 mtime 倒序返回：把这份名次留给「下载顺序」排序用
     downloadOrder.value = new Map(list.map((comic, position) => [comic.id, position]))
@@ -517,7 +519,7 @@ async function exportSelectedPdf() {
   for (const { job, name, split } of jobs) {
     const result = await job
     if (result.status === 'error') {
-      failed++
+      if (result.error.code !== 'pdf_cancelled') failed++
     } else {
       exported++
       lastPath = result.data[result.data.length - 1] ?? ''
@@ -545,9 +547,7 @@ async function exportSelectedPdf() {
   if (failed > 0) {
     parts.push(t('mobile.pdfSaveFailed', { count: failed }))
   }
-  if (parts.length === 0) {
-    parts.push(t('mobile.batchFailed', { count: targets.length }))
-  }
+  if (!parts.length) return
   const summary = parts.join('，')
   if (failed > 0) {
     message.warning(summary, { duration: 10000 })
@@ -578,7 +578,7 @@ async function refresh() {
   exit()
   page.value = 1
   void loadFavoriteOrder()
-  await load()
+  await load(true)
   scrollToTop()
 }
 

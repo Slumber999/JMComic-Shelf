@@ -129,23 +129,28 @@ async function getWeekly() {
   }
 }
 
-onMounted(async () => {
-  getRanking()
+onMounted(() => void getRanking())
 
-  const result = await commands.getWeeklyInfo()
-  if (result.status === 'error') {
-    showError(result.error)
-    return
-  }
-
-  weeklyInfo.value = result.data
-
-  // 接口没给分类/类型时不做默认选中：留空显示，别在空数组上取下标
-  const firstCategory = result.data.categories[0]
-  const lastType = result.data.type[result.data.type.length - 1]
-  if (firstCategory !== undefined && lastType !== undefined) {
-    selectedCategoryId.value = firstCategory.id
-    currentWeeklyTypeId.value = lastType.id
+watch(currentView, async (view) => {
+  if (view !== 'weekly' || weeklyInfo.value || weeklyLoading.value) return
+  weeklyLoading.value = true
+  try {
+    const result = await commands.getWeeklyInfo()
+    if (result.status === 'error') {
+      showError(result.error)
+      return
+    }
+    weeklyInfo.value = result.data
+    const firstCategory = result.data.categories[0]
+    const lastType = result.data.type[result.data.type.length - 1]
+    if (firstCategory && lastType) {
+      selectedCategoryId.value = firstCategory.id
+      currentWeeklyTypeId.value = lastType.id
+    }
+  } catch (error) {
+    console.error(error)
+  } finally {
+    weeklyLoading.value = false
   }
 })
 </script>

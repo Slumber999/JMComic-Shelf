@@ -4,7 +4,7 @@ import { NModal, NDropdown, NButton, NSpin, useMessage } from 'naive-ui'
 import { PhCheck, PhX } from '@phosphor-icons/vue'
 import { commands } from '../bindings.ts'
 import { useI18n } from '../i18n.ts'
-import { useTagLibrary, cleanTags } from '../search/useFavoriteTags.ts'
+import { useTagLibrary, tagPickerGroups, type TagPanel } from '../search/useFavoriteTags.ts'
 
 const props = defineProps<{ mobile?: boolean }>()
 const library = useTagLibrary()
@@ -12,7 +12,8 @@ const { t } = useI18n()
 const message = useMessage()
 const loading = ref(false)
 const failed = ref(false)
-const choices = ref<string[]>([])
+const groups = ref<ReturnType<typeof tagPickerGroups>>([])
+const choices = computed(() => groups.value.flatMap(group => group.items))
 const selected = ref<string[]>([])
 const initial = ref<string[]>([])
 const quick = computed(() => (library.panel?.kind === 'quick' ? library.panel : undefined))
@@ -24,27 +25,39 @@ function close() {
   if (!library.saving) library.panel = undefined
 }
 
+async function loadChoices(panel: Extract<TagPanel, { kind: 'picker' }>) {
+  const { comicId, author, tags } = panel
+  // 详情页和本地漫画已有完整数据。只有漫画 ID 的独立阅读器按需补齐作者。
+  if (tags && author?.length) return tagPickerGroups(author, tags)
+  if (!author?.length) {
+    const detail = await commands.getComic(comicId)
+    if (detail.status === 'ok') return tagPickerGroups(detail.data.author ?? [], detail.data.tags ?? [])
+    if (tags?.length) return tagPickerGroups([], tags)
+  }
+  const result = await commands.getComicTags(comicId)
+  if (result.status === 'error') throw result.error
+  return tagPickerGroups(author ?? [], result.data)
+}
+
 async function prepare() {
   const panel = library.panel
   if (!panel) return
   failed.value = false
   loading.value = true
-  choices.value = selected.value = initial.value = []
+  groups.value = []
+  selected.value = initial.value = []
   try {
     if (panel.kind === 'quick') {
       if (library.uid) await library.load()
       return
     }
-    const [ok, result] = await Promise.all([
-      library.load(),
-      panel.tags?.length ? { status: 'ok' as const, data: panel.tags } : commands.getComicTags(panel.comicId),
-    ])
+    const [ok, result] = await Promise.all([library.load(), loadChoices(panel)])
     if (library.panel !== panel) return
-    if (!ok || result.status !== 'ok') {
+    if (!ok) {
       failed.value = true
       return
     }
-    choices.value = cleanTags(result.data)
+    groups.value = result
     initial.value = choices.value.filter((tag) => library.tags.includes(tag))
     selected.value = [...initial.value]
   } catch {
@@ -158,16 +171,19 @@ onBeforeUnmount(() => window.removeEventListener('storage', onStorage))
       <div v-else-if="!choices.length" class="hint">{{ t('tagPicker.empty') }}</div>
       <template v-else>
         <div class="choices">
-          <button
-            v-for="tag in choices"
-            :key="tag"
-            type="button"
-            :aria-pressed="selected.includes(tag)"
-            :disabled="library.saving"
-            @click="toggle(tag)">
-            <PhCheck v-if="selected.includes(tag)" :size="14" />
-            {{ tag }}
-          </button>
+          <template v-for="group in groups" :key="group.label">
+            <strong v-if="groups.length > 1 || group.label === 'tagPicker.authors'">{{ t(group.label) }}</strong>
+            <button
+              v-for="tag in group.items"
+              :key="tag"
+              type="button"
+              :aria-pressed="selected.includes(tag)"
+              :disabled="library.saving"
+              @click="toggle(tag)">
+              <PhCheck v-if="selected.includes(tag)" :size="14" />
+              {{ tag }}
+            </button>
+          </template>
         </div>
         <footer>
           <span>{{ t('tagPicker.count', { count: selected.length }) }}</span>
@@ -231,7 +247,17 @@ button {
   gap: 9px;
   padding: 2px 18px 20px;
 }
+.choices strong {
+  flex-basis: 100%;
+  font-size: 13px;
+  font-weight: 500;
+  color: #777;
+}
+.choices strong:not(:first-child) {
+  margin-top: 6px;
+}
 .choices button {
+  max-width: 100%;
   display: inline-flex;
   gap: 4px;
   align-items: center;

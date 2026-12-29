@@ -40,6 +40,15 @@ if (isReaderWindow) {
   window.addEventListener('storage', resetReader)
   onScopeDispose(() => window.removeEventListener('storage', resetReader))
 } else {
+  // 右键菜单等弹层会传送到 body，和主界面使用相同的中文字形。
+  const root = document.documentElement
+  const initialLang = root.lang
+  root.classList.add('desktop-main')
+  watch(locale, (lang) => { root.lang = lang }, { immediate: true })
+  onScopeDispose(() => {
+    root.classList.remove('desktop-main')
+    root.lang = initialLang
+  })
   watch(() => store.userProfile?.uid, () => {
     try {
       localStorage.setItem(accountKey, String(Date.now()))
@@ -75,6 +84,32 @@ const themeOverrides: GlobalThemeOverrides = {
     optionHeightMedium: '36px',
   },
 }
+
+// 独立阅读窗口保留原有配色和排版。
+if (!isReaderWindow) {
+  themeOverrides.common = {
+    ...themeOverrides.common,
+    fontFamily: 'var(--shelf-font)',
+    textColor1: '#272a30',
+    textColor2: '#3e424a',
+    textColor3: '#757b84',
+    placeholderColor: '#989da6',
+    borderColor: '#e1e3e7',
+    dividerColor: '#ededef',
+    hoverColor: '#f5f6f7',
+    primaryColorHover: '#ff902e',
+    primaryColorSuppl: '#ff902e',
+    boxShadow2: '0 4px 20px #22263214, 0 1px 4px #2226320a',
+  }
+  themeOverrides.Dropdown = {
+    ...themeOverrides.Dropdown,
+    borderRadius: '10px',
+    padding: '5px',
+    optionColorActive: '#fff1e4',
+    optionTextColorActive: '#b74e08',
+    optionHeightMedium: '34px',
+  }
+}
 </script>
 
 <template>
@@ -95,6 +130,19 @@ const themeOverrides: GlobalThemeOverrides = {
 </template>
 
 <style>
+html.desktop-main {
+  --shelf-font: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+}
+
+html.desktop-main:lang(zh-TW) {
+  --shelf-font: 'Segoe UI', 'Microsoft JhengHei UI', 'Microsoft JhengHei', 'PingFang TC', system-ui, sans-serif;
+}
+
+html.desktop-main body,
+html.desktop-main :is(button, input, select, textarea) {
+  font-family: var(--shelf-font);
+}
+
 html.desktop-app,
 html.desktop-app * {
   scrollbar-width: none;

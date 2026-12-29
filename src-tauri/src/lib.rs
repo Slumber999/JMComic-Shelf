@@ -41,7 +41,7 @@ mod lines;
 mod reader_window;
 mod local_index;
 mod logger;
-mod measure;
+mod pdf_reader;
 mod reader;
 mod responses;
 mod session;
@@ -149,9 +149,11 @@ pub fn run() {
             sync_favorite_folder,
             open_comic_reader,
             open_reader_by_id,
+            reader_online_token,
             prepare_reader_chapter,
             reader_page_block_nums,
             close_reader,
+            get_local_comic,
             get_local_comics,
             get_local_tags_all,
             get_downloaded_comics,
@@ -159,6 +161,7 @@ pub fn run() {
             export_cbz_without_download,
             export_cbz_chapters_without_download,
             export_comic_zip,
+            interrupt_pdf,
             export_comic_pdf,
             pause_export_task,
             resume_export_task,
@@ -199,6 +202,8 @@ pub fn run() {
             get_temp_favorites,
             add_temp_favorite,
             remove_temp_favorite,
+            remove_temp_favorites,
+            restore_temp_favorites,
             import_temp_favorites,
             open_log_file,
             open_reader_window,
@@ -235,6 +240,7 @@ pub fn run() {
             let uri = request.uri().clone();
             let path = uri.path().to_string();
             let query = uri.query().map(str::to_string);
+            #[cfg(mobile)]
             let log_path = path.clone();
 
             // 这个回调在 Windows 上跑在 WebView2 的 UI 线程（窗口线程）里：
@@ -242,8 +248,6 @@ pub fn run() {
             // 所以桌面端把活交给工作线程，算完由它自己 respond（wry 内部会 PostMessage
             #[cfg(desktop)]
             {
-                let entered = measure::enter("protocol", &format!("path={log_path}"));
-                let worker_path = log_path.clone();
                 // responder 放在槽里：线程起不来（极端情况）时主线程还能回一个 504，
                 // 不能让这条请求永远挂着；线程起来后由工作线程取走并在算完时 respond。
                 let slot = std::sync::Arc::new(parking_lot::Mutex::new(Some(responder)));
@@ -254,11 +258,6 @@ pub fn run() {
                         let response = covers::handle_cover_request(&app, &path, query.as_deref())
                             .or_else(|| gallery::handle_request(&app, &path))
                             .unwrap_or_else(|| reader::handle_request(&app, &path));
-                        measure::finish(
-                            "protocol-handle",
-                            entered,
-                            &format!("path={worker_path}"),
-                        );
                         if let Some(responder) = worker_slot.lock().take() {
                             responder.respond(response);
                         }
@@ -269,7 +268,6 @@ pub fn run() {
                         responder.respond(reader::timeout_response());
                     }
                 }
-                measure::finish("protocol-return", entered, &format!("path={log_path}"));
             }
 
             // Android 上 wry 只等 10s，超时把 Err(Timeout) unwrap 成 panic，release 的
@@ -302,6 +300,15 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if window.label() == READER_WINDOW_LABEL {
+                if let tauri::WindowEvent::Resized(size) = event {
+                    reader_window::remember_resize(window, size.width);
+                }
+                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                    reader_window::save_width(window.app_handle());
+                }
+            }
             // 阅读窗口关掉了就释放它的后端缓存
             if matches!(event, tauri::WindowEvent::Destroyed) && window.label() == READER_WINDOW_LABEL {
                 if let Some(reader_state) = window.try_state::<ReaderState>() {
@@ -319,6 +326,7 @@ pub fn run() {
                     if let Some(reader_window) =
                         window.app_handle().get_webview_window(READER_WINDOW_LABEL)
                     {
+                        reader_window::save_width(window.app_handle());
                         let _ = reader_window.close();
                     }
 
@@ -352,6 +360,8 @@ pub fn run() {
         })
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
+            #[cfg(desktop)]
+            app.manage(reader_window::ReaderWidth::default());
             builder.mount_events(app);
 
             let app_data_dir = app
@@ -433,7 +443,6 @@ pub fn run() {
                         None => tracing::debug!(ms, "启动预热完成"),
                         Some(err) => tracing::debug!(ms, message = %err, "启动预热失败，忽略"),
                     }
-                    crate::android_log::log_line("JMAPI", &format!("warmup categories ms={ms}"));
                 });
             }
 

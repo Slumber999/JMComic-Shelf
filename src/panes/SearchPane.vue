@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useUndoMessage } from '../useUndoMessage.ts'
 import FavoriteTagLabel from '../components/FavoriteTagLabel.vue'
 import { useTagManagement } from '../search/useTagManagement.ts'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
@@ -17,6 +18,7 @@ import { useFavoriteTags } from '../search/useFavoriteTags.ts'
 import { useLocalTags } from '../localTags.ts'
 import { tagExpandLabel } from '../tagCloudPaging.ts'
 
+const showUndo = useUndoMessage()
 const store = useStore()
 const { t, locale } = useI18n()
 const message = useMessage()
@@ -250,8 +252,14 @@ function pushHistory(keyword: string) {
 
 function onHistorySelect(key: string) {
   if (key === '__clear__') {
+    const before = history.value
     history.value = []
     saveHistory()
+    showUndo(t('undo.historyAll'), () => {
+      history.value = [...new Set([...history.value, ...before])].slice(0, MAX_HISTORY)
+      saveHistory()
+      return true
+    })
     return
   }
   if (!key.startsWith('query:')) return
@@ -260,6 +268,7 @@ function onHistorySelect(key: string) {
 }
 
 function home() {
+  if (listRef.value) listRef.value.scrollTop = 0
   requestId++
   searching.value = false
   searchInput.value = ''
@@ -466,6 +475,14 @@ function resetFilters() {
   yearSelected.value = 0
   monthSelected.value = 0
 }
+defineExpose({
+  home,
+  back() {
+    if (!store.searchResult && !searching.value) return false
+    home()
+    return true
+  },
+})
 </script>
 
 <template>
@@ -521,160 +538,160 @@ function resetFilters() {
       </n-button>
     </n-input-group>
 
-    <div class="flex items-center gap-1 box-border px-2">
-      <n-select
-        class="w-40%"
-        size="small"
-        clearable
-        :placeholder="t('search.categoryPlaceholder')"
-        :value="categorySelected"
-        :options="categoryOptions"
-        :show-checkmark="false"
-        @update:value="onCategorySelect" />
+    <div ref="listRef" class="search-scroll">
+      <div class="flex items-center gap-1 box-border px-2">
+        <n-select
+          class="w-40%"
+          size="small"
+          clearable
+          :placeholder="t('search.categoryPlaceholder')"
+          :value="categorySelected"
+          :options="categoryOptions"
+          :show-checkmark="false"
+          @update:value="onCategorySelect" />
 
-      <n-select
-        class="w-24%"
-        size="small"
-        :disabled="browsingCategorySlug !== null"
-        :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
-        :value="yearSelected"
-        :options="yearOptions"
-        :show-checkmark="false"
-        @update:value="onYearChange($event)" />
-      <n-select
-        class="w-22%"
-        size="small"
-        :disabled="browsingCategorySlug !== null"
-        :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
-        :value="monthSelected"
-        :options="monthOptions"
-        :show-checkmark="false"
-        @update:value="onMonthChange($event)" />
+        <n-select
+          class="w-24%"
+          size="small"
+          :disabled="browsingCategorySlug !== null"
+          :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
+          :value="yearSelected"
+          :options="yearOptions"
+          :show-checkmark="false"
+          @update:value="onYearChange($event)" />
+        <n-select
+          class="w-22%"
+          size="small"
+          :disabled="browsingCategorySlug !== null"
+          :title="browsingCategorySlug !== null ? t('desktop.categoryDates') : undefined"
+          :value="monthSelected"
+          :options="monthOptions"
+          :show-checkmark="false"
+          @update:value="onMonthChange($event)" />
 
-      <n-dropdown trigger="click" :options="historyOptions" @select="onHistorySelect">
-        <n-button size="small" :title="t('search.history')" :aria-label="t('search.history')">
-          <PhClockCounterClockwise :size="17" />
+        <n-dropdown trigger="click" :options="historyOptions" @select="onHistorySelect">
+          <n-button size="small" :title="t('search.history')" :aria-label="t('search.history')">
+            <PhClockCounterClockwise :size="17" />
+          </n-button>
+        </n-dropdown>
+        <n-button size="small" :disabled="!yearSelected && !monthSelected && !categorySelected" @click="clearFilters">
+          {{ t('search.resetFilters') }}
         </n-button>
-      </n-dropdown>
-      <n-button size="small" :disabled="!yearSelected && !monthSelected && !categorySelected" @click="clearFilters">
-        {{ t('search.resetFilters') }}
-      </n-button>
-    </div>
-    <div v-if="store.searchResult || searchInput || yearSelected || monthSelected" class="query-row">
-      <button
-        v-for="token in applied"
-        :key="token"
-        class="chosen"
-        :class="{ negative: token.startsWith('-') }"
-        @click="removeTag(token)">
-        {{ token }} ×
-      </button>
-      <button v-if="yearSelected" class="chosen" @click="onYearChange(0)">
-        {{ t('search.year', { year: yearSelected }) }} ×
-      </button>
-      <button v-if="monthSelected" class="chosen" @click="onMonthChange(0)">
-        {{ t('search.month', { month: monthSelected }) }} ×
-      </button>
-      <button v-if="store.searchResult || searchInput" class="ml-auto" @click="home">{{ t('desktop.home') }}</button>
-    </div>
-
-    <!-- 常用标签（官方 + 本地）：展开状态跟视图走（首页展开、搜索收起），用户点标题可手动覆盖 -->
-    <div
-      v-if="categoryResp?.blocks.length || localTags.length || favoriteTags.length"
-      :class="{ 'tag-home': true, opened: officialTagsExpanded }">
-      <div class="flex items-center gap-1 text-xs text-gray-500 cursor-pointer select-none" @click="toggleTagList">
-        <n-icon size="14">
-          <PhTag />
-        </n-icon>
-        <span>{{ tagsHeaderText }}</span>
-        <span class="text-gray-4">{{ officialTagsExpanded ? t('common.collapse') : t('common.expand') }}</span>
       </div>
-      <div v-if="officialTagsExpanded" class="tag-groups">
-        <div v-for="block in categoryResp?.blocks" :key="block.title" class="flex items-start gap-1">
-          <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ block.title }}</span>
-          <div class="flex flex-wrap gap-1">
-            <n-button
-              v-for="tag in block.content"
-              :key="`${block.title}-${tag}`"
-              size="tiny"
-              secondary
-              :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
-              @click="onTagClick(tag)">
-              {{ tag }}
-            </n-button>
-          </div>
-        </div>
+      <div v-if="applied.length || yearSelected || monthSelected" class="query-row">
+        <button
+          v-for="token in applied"
+          :key="token"
+          class="chosen"
+          :class="{ negative: token.startsWith('-') }"
+          @click="removeTag(token)">
+          {{ token }} ×
+        </button>
+        <button v-if="yearSelected" class="chosen" @click="onYearChange(0)">
+          {{ t('search.year', { year: yearSelected }) }} ×
+        </button>
+        <button v-if="monthSelected" class="chosen" @click="onMonthChange(0)">
+          {{ t('search.month', { month: monthSelected }) }} ×
+        </button>
+      </div>
 
-        <div v-if="favoriteTags.length > 0" class="flex items-start gap-1">
-          <FavoriteTagLabel v-model="editingTags" class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5" />
-          <div class="flex flex-wrap items-center gap-1">
-            <n-button
-              v-for="tag in favoriteTags"
-              :key="tag"
-              size="tiny"
-              secondary
-              :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
-              :disabled="editingTags && library.saving"
-              @click="editingTags ? removeFavoriteTag(tag) : onTagClick(tag)">
-              {{ tag }}<span v-if="editingTags">&nbsp;×</span>
-            </n-button>
+      <!-- 常用标签（官方 + 本地）：展开状态跟视图走（首页展开、搜索收起），用户点标题可手动覆盖 -->
+      <div
+        v-if="categoryResp?.blocks.length || localTags.length || favoriteTags.length"
+        :class="{ 'tag-home': true, opened: officialTagsExpanded }">
+        <button type="button" class="tag-toggle" :aria-expanded="officialTagsExpanded" @click="toggleTagList">
+          <n-icon size="14">
+            <PhTag />
+          </n-icon>
+          <span>{{ tagsHeaderText }}</span>
+          <span class="text-gray-4">{{ officialTagsExpanded ? t('common.collapse') : t('common.expand') }}</span>
+        </button>
+        <div v-if="officialTagsExpanded" class="tag-groups">
+          <div v-for="block in categoryResp?.blocks" :key="block.title" class="flex items-start gap-1">
+            <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ block.title }}</span>
+            <div class="flex flex-wrap gap-1">
+              <n-button
+                v-for="tag in block.content"
+                :key="`${block.title}-${tag}`"
+                size="tiny"
+                secondary
+                :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
+                @click="onTagClick(tag)">
+                {{ tag }}
+              </n-button>
+            </div>
           </div>
-        </div>
 
-        <!-- 本地标签云：来自已下载 / 已导出漫画的元数据，样式和官方标签一致，点一下就是按这个标签搜索
-             默认只显示前 30 个，点「展开更多」每次再多 50 个；搜索 / 分类浏览时整块收起回 30 -->
-        <div v-if="localTags.length > 0" class="flex items-start gap-1">
-          <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ t('search.local') }}</span>
-          <div class="flex flex-wrap items-center gap-1">
-            <n-button
-              v-for="tag in visibleLocalTags"
-              :key="`local-${tag.name}`"
-              size="tiny"
-              secondary
-              :type="applied.includes('-' + tag.name) ? 'error' : keywordTokens.has(tag.name) ? 'primary' : 'default'"
-              @click="onTagClick(tag.name)">
-              {{ tag.name }}
-            </n-button>
-            <span
-              v-if="hasMoreLocalTags"
-              class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
-              @click="loadMoreLocalTags">
-              {{ tagExpandLabel(t, remainingLocalTags) }}
-            </span>
-            <span
-              v-if="canCollapseLocalTags"
-              class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
-              @click="collapseLocalTags">
-              {{ t('common.collapse') }}
-            </span>
+          <div v-if="favoriteTags.length > 0" class="flex items-start gap-1">
+            <FavoriteTagLabel v-model="editingTags" class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5" />
+            <div class="flex flex-wrap items-center gap-1">
+              <n-button
+                v-for="tag in favoriteTags"
+                :key="tag"
+                size="tiny"
+                secondary
+                :type="applied.includes('-' + tag) ? 'error' : keywordTokens.has(tag) ? 'primary' : 'default'"
+                :disabled="editingTags && library.saving"
+                @click="editingTags ? removeFavoriteTag(tag) : onTagClick(tag)">
+                {{ tag }}<span v-if="editingTags">&nbsp;×</span>
+              </n-button>
+            </div>
+          </div>
+
+          <!-- 本地标签云：来自已下载 / 已导出漫画的元数据，样式和官方标签一致，点一下就是按这个标签搜索
+               默认只显示前 30 个，点「展开更多」每次再多 50 个；搜索 / 分类浏览时整块收起回 30 -->
+          <div v-if="localTags.length > 0" class="flex items-start gap-1">
+            <span class="text-xs text-gray-400 shrink-0 w-18 text-right pt-0.5">{{ t('search.local') }}</span>
+            <div class="flex flex-wrap items-center gap-1">
+              <n-button
+                v-for="tag in visibleLocalTags"
+                :key="`local-${tag.name}`"
+                size="tiny"
+                secondary
+                :type="applied.includes('-' + tag.name) ? 'error' : keywordTokens.has(tag.name) ? 'primary' : 'default'"
+                @click="onTagClick(tag.name)">
+                {{ tag.name }}
+              </n-button>
+              <span
+                v-if="hasMoreLocalTags"
+                class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
+                @click="loadMoreLocalTags">
+                {{ tagExpandLabel(t, remainingLocalTags) }}
+              </span>
+              <span
+                v-if="canCollapseLocalTags"
+                class="text-xs text-gray-4 cursor-pointer select-none hover:text-gray-6"
+                @click="collapseLocalTags">
+                {{ t('common.collapse') }}
+              </span>
+            </div>
           </div>
         </div>
       </div>
-    </div>
 
-    <div v-if="searching" class="flex flex-col items-center gap-3 py-8 text-orange">
-      <loading-spinner :size="14" />
-      <span class="text-sm text-gray-500">{{ t('search.searching') }}</span>
-    </div>
+      <div v-if="searching" class="flex flex-col items-center gap-3 py-8 text-orange">
+        <loading-spinner :size="14" />
+        <span class="text-sm text-gray-500">{{ t('search.searching') }}</span>
+      </div>
 
-    <div v-if="!searching && store.searchResult?.content.length === 0" class="text-sm text-gray-500 text-center py-6">
-      {{ browsingCategorySlug ? t('search.emptyCategory') : t('search.nothingFound') }}
+      <div v-if="!searching && store.searchResult?.content.length === 0" class="text-sm text-gray-500 text-center py-6">
+        {{ browsingCategorySlug ? t('search.emptyCategory') : t('search.nothingFound') }}
+      </div>
+      <div
+        v-show="!officialTagsExpanded"
+        v-if="store.searchResult !== undefined && !searching"
+        class="box-border px-2 comic-grid">
+        <ComicCard
+          v-for="comicInSearch in store.searchResult.content"
+          :key="comicInSearch.id"
+          :comic-id="comicInSearch.id"
+          :comic-title="comicInSearch.name"
+          :comic-author="comicInSearch.author"
+          :comic-downloaded="comicInSearch.isDownloaded"
+          :comic-download-dir="comicInSearch.comicDownloadDir"
+          :is-favorite="comicInSearch.isFavorite" />
+      </div>
     </div>
-    <div
-      ref="listRef"
-      v-if="store.searchResult !== undefined && !searching"
-      class="overflow-auto box-border px-2 flex-1 comic-grid">
-      <ComicCard
-        v-for="comicInSearch in store.searchResult.content"
-        :key="comicInSearch.id"
-        :comic-id="comicInSearch.id"
-        :comic-title="comicInSearch.name"
-        :comic-author="comicInSearch.author"
-        :comic-downloaded="comicInSearch.isDownloaded"
-        :comic-download-dir="comicInSearch.comicDownloadDir"
-        :is-favorite="comicInSearch.isFavorite" />
-    </div>
-
     <div
       v-if="searchPageCount > 0 && !searching && !officialTagsExpanded"
       class="flex items-center justify-center gap-3 box-border p-2 pt-0 mt-auto">
@@ -695,14 +712,23 @@ function resetFilters() {
   width: 64px;
 }
 
+.search-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.search-scroll > * {
+  flex-shrink: 0;
+}
 .query-row {
   display: flex;
   align-items: center;
   padding: 0 8px;
   gap: 6px;
   flex-wrap: wrap;
-  max-height: 100px;
-  overflow: auto;
   flex: none;
 }
 .query-row button {
@@ -723,15 +749,32 @@ function resetFilters() {
   margin: 0 8px;
   padding-top: 8px;
   border-top: 1px solid #efefef;
-  overflow: auto;
-  flex: 0 1 auto;
   min-height: 30px;
 }
-.tag-home.opened {
-  flex: 1 1 auto;
+.tag-toggle {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 6px;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px;
+  background: white;
+  color: #545961;
+  font-size: 13px;
+  cursor: pointer;
 }
-.tag-home.opened ~ .overflow-auto {
-  display: none;
+.tag-toggle span:last-child {
+  margin-left: auto;
+  color: #777b82;
+  font-size: 12px;
+}
+.tag-toggle:hover {
+  background: #faf8f5;
+}
+.tag-toggle:focus-visible, .query-row button:focus-visible {
+  outline: 2px solid #e47821;
+  outline-offset: -2px;
 }
 .tag-groups {
   display: flex;
@@ -745,7 +788,8 @@ function resetFilters() {
 }
 .tag-groups > div > span {
   text-align: left;
-  color: #727579;
+  color: #585c64;
+  font-weight: 600;
   padding-top: 5px;
 }
 .tag-groups > div > div {
@@ -753,7 +797,7 @@ function resetFilters() {
 }
 .tag-groups :deep(.n-button) {
   font-size: 13px;
-  height: 27px;
+  height: 29px;
   padding: 0 10px;
   border-radius: 7px;
 }

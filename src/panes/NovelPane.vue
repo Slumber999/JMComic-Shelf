@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
-import { showError } from '../errors.ts'
-import { commands, NovelMeta } from '../bindings.ts'
+import { watch } from 'vue'
+import { useNovelList } from './useNovelList.ts'
 import { NButton, NIcon, NInput } from 'naive-ui'
 import { PhArrowClockwise, PhMagnifyingGlass } from '@phosphor-icons/vue'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
@@ -12,75 +11,17 @@ import { novelUpdateTime } from './novel.ts'
 const store = useStore()
 const { t } = useI18n()
 
-/// /novels 的排序参数，mr = 最近更新；这个接口忽略 page，列表一次取完
-const NOVEL_ORDER = 'mr'
+const { keyword, activeQuery, novels, total, loading, failed, search, refresh, clearSearch } = useNovelList()
 
-const keyword = ref<string>('')
-/// 已经生效的搜索词：为空表示在看小说列表
-const activeQuery = ref<string>('')
-const novels = ref<NovelMeta[]>([])
-const total = ref<number>(0)
-const loading = ref<boolean>(false)
-const failed = ref<boolean>(false)
-
-onMounted(loadList)
-
-// 详情页点了小说的作者名/标签：填进搜索框并直接搜
-watch(
-  () => store.pendingNovelSearch,
-  (query) => {
-    if (query === undefined) {
-      return
-    }
-    store.pendingNovelSearch = undefined
-    keyword.value = query
-    void search()
-  },
-)
-
-async function loadList() {
-  loading.value = true
-  failed.value = false
-  const result = await commands.getNovelList(NOVEL_ORDER, 1)
-  loading.value = false
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    failed.value = true
-    return
-  }
-  novels.value = result.data.list ?? []
-  total.value = result.data.total
-  activeQuery.value = ''
+// 首次挂载可能由详情页的作者或标签跳转触发，避免重复请求列表。
+function consumeQuery(query: string | undefined) {
+  if (query === undefined) return
+  store.pendingNovelSearch = undefined
+  keyword.value = query
+  void search()
 }
-
-/// 搜索框回车：清空（或只有空白）就回到小说列表
-async function search() {
-  const query = keyword.value.trim()
-  if (query === '') {
-    await loadList()
-    return
-  }
-
-  loading.value = true
-  failed.value = false
-  const result = await commands.searchNovels(query)
-  loading.value = false
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    failed.value = true
-    return
-  }
-  novels.value = result.data.list ?? []
-  total.value = result.data.total
-  activeQuery.value = query
-}
-
-function clearSearch() {
-  keyword.value = ''
-  void loadList()
-}
+watch(() => store.pendingNovelSearch, consumeQuery)
+consumeQuery(store.pendingNovelSearch ?? '')
 </script>
 
 <template>
@@ -108,7 +49,7 @@ function clearSearch() {
         secondary
         :title="t('novel.refresh')"
         :loading="loading"
-        @click="loadList">
+        @click="refresh">
         <template #icon>
           <n-icon size="18">
             <PhArrowClockwise />
@@ -124,7 +65,7 @@ function clearSearch() {
 
     <div v-else-if="failed" class="flex flex-col items-center gap-3 py-16">
       <span class="text-sm text-gray-500">{{ t('novel.loadFailed') }}</span>
-      <n-button size="small" @click="loadList">{{ t('novel.retry') }}</n-button>
+      <n-button size="small" @click="refresh">{{ t('novel.retry') }}</n-button>
     </div>
 
     <div v-else-if="novels.length === 0" class="flex justify-center py-16">

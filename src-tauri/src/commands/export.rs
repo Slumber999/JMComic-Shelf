@@ -74,12 +74,12 @@ pub fn export_cbz(app: AppHandle, comic: Comic) -> CommandResult<()> {
         .map_err(|err| CommandError::from("导出cbz失败", err))?;
 
     let task = app.get_export_manager().create_task(
-        uuid::Uuid::new_v4().to_string(),
         comic.id,
         comic.name.clone(),
         ExportTaskKind::Cbz,
         total,
         comic_export_dir,
+        None,
     );
 
     export::cbz(&app, &comic, &task, skip_mode).map_err(|err| {
@@ -123,15 +123,15 @@ pub fn export_cbz_chapters(
         .map_err(|err| CommandError::from("导出指定章节cbz失败", err))?;
 
     let task = app.get_export_manager().create_task(
-        uuid::Uuid::new_v4().to_string(),
         comic.id,
         comic_title.clone(),
         ExportTaskKind::Cbz,
         total,
         comic_export_dir,
+        Some(chapter_ids.into_iter().collect()),
     );
 
-    export::cbz_chapters(&app, &comic, chapter_ids, &task, ExportSkipMode::None)
+    export::cbz(&app, &comic, &task, ExportSkipMode::None)
         .wrap_err(format!("漫画`{comic_title}`导出指定章节cbz失败"))
         .map_err(|err| {
             task.set_state(ExportTaskState::Failed);
@@ -283,4 +283,10 @@ pub async fn export_cbz_chapters_without_download(
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn interrupt_pdf(task_id: String) -> bool {
+    crate::export::interrupt_pdf(&task_id)
 }

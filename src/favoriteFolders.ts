@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
 import { commands } from './bindings.ts'
 import type { FavoriteFolderRespData } from './bindings.ts'
 import { useStore } from './store.ts'
@@ -50,10 +50,11 @@ const cached = readCache()
 export const favoriteFolders = ref<FavoriteFolderRespData[]>(cached?.list ?? [])
 let cachedAt = cached?.savedAt ?? 0
 let cachedUid = cached?.uid ?? ''
-let pending: Promise<void> | undefined
+let pending: { uid: string; task: Promise<void> } | undefined
 
 /// 退出登录 / 换账号时清空
 export function clearFavoriteFolderCache(): void {
+  pending = undefined
   favoriteFolders.value = []
   cachedAt = 0
   cachedUid = ''
@@ -72,19 +73,20 @@ export async function refreshFavoriteFolders(force = false): Promise<void> {
     return
   }
 
-  if (cachedUid !== '' && cachedUid !== profile.uid) {
+  if ((cachedUid && cachedUid !== profile.uid) || (pending && pending.uid !== profile.uid)) {
     clearFavoriteFolderCache()
   }
   if (!force && Date.now() - cachedAt < FRESH_MS) {
     return
   }
   if (pending !== undefined) {
-    return pending
+    return pending.task
   }
 
-  pending = commands
+  const task: Promise<void> = commands
     .getFavoriteFolders()
     .then((result) => {
+      if (pending?.task !== task || store.userProfile?.uid !== profile.uid) return
       if (result.status === 'error') {
         console.error(result.error)
         return
@@ -98,7 +100,27 @@ export async function refreshFavoriteFolders(force = false): Promise<void> {
       console.error('读取收藏夹列表失败', error)
     })
     .finally(() => {
-      pending = undefined
+      if (pending?.task === task) pending = undefined
     })
-  return pending
+  pending = { uid: profile.uid, task }
+  return task
+}
+
+// 列表、索引和标签可以并行。同一路只接受最新结果；换账号或文件夹后全部失效。
+export function useFavoriteRequests(folder: () => number) {
+  const store = useStore()
+  let context = 0
+  const latest = new Map<string, symbol>()
+  const invalidate = () => {
+    context++
+    latest.clear()
+  }
+  watch([() => store.userProfile?.uid, folder], invalidate, { flush: 'sync' })
+  onScopeDispose(invalidate)
+  return (kind?: 'list' | 'index' | 'tags') => {
+    const version = context
+    const token = Symbol()
+    if (kind) latest.set(kind, token)
+    return () => version === context && (!kind || latest.get(kind) === token)
+  }
 }

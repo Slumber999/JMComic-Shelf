@@ -13,6 +13,8 @@ import {
 import {
   PhArrowsClockwise,
   PhCaretDown,
+  PhCaretRight,
+  PhSlidersHorizontal,
   PhDownloadSimple,
   PhTrash,
   PhUploadSimple,
@@ -39,6 +41,9 @@ import { LOCAL_HISTORY_LIMITS, localHistoryLimit, setLocalHistoryLimit } from '.
 import { fanMenuEnabled, setFanMenuEnabled } from '../useFanMenu.ts'
 import { galleryEnabled, setGalleryEnabled } from '../useGalleryEnabled.ts'
 import { importFavoriteGroupsBackup, serializeFavoriteGroups } from '../useFavoriteGroups.ts'
+import LayoutEditor from '../components/LayoutEditor.vue'
+
+const editingLayout = ref(false)
 
 const store = useStore()
 const { t } = useI18n()
@@ -489,6 +494,11 @@ async function copyRepoUrl() {
 
     <section class="block">
       <h2 class="block-title">{{ t('settings.tab.interface') }}</h2>
+      <button type="button" class="field layout-link" @click="editingLayout = true">
+        <PhSlidersHorizontal :size="19" color="#ed7300" />
+        <span class="field-label">{{ t('layout.title') }}</span>
+        <PhCaretRight :size="16" color="#98989e" />
+      </button>
       <div class="field">
         <span class="field-label">{{ t('settings.language') }}</span>
         <n-select
@@ -694,11 +704,19 @@ async function copyRepoUrl() {
       </button>
     </section>
     <input ref="backupInput" type="file" hidden @change="onBackupFile" />
+    <LayoutEditor v-if="editingLayout" @close="editingLayout = false" />
     <input ref="folderInput" type="file" webkitdirectory multiple hidden @change="onFolderFiles" />
   </section>
 </template>
 
 <style scoped>
+.layout-link {
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+}
 .settings {
   display: flex;
   flex-direction: column;

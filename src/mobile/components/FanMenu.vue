@@ -4,14 +4,12 @@ import type { Component } from 'vue'
 import { PhSquaresFour, PhX } from '@phosphor-icons/vue'
 import { useI18n } from '../../i18n.ts'
 import { readerHand } from '../useReaderHand.ts'
-import {
-  SHELL_SCREEN_META,
-  SHELL_SCREENS,
-} from '../shellScreens.ts'
+import { SHELL_SCREEN_META } from '../shellScreens.ts'
 import type { ShellScreen } from '../shellScreens.ts'
 import type { MobileScreen } from '../useNavStack.ts'
+import { useOverlayLayer } from '../useNavStack.ts'
 
-const props = defineProps<{ current: MobileScreen }>()
+const props = defineProps<{ current: MobileScreen; screens: ShellScreen[] }>()
 const emit = defineEmits<{ navigate: [screen: MobileScreen]; 'open-change': [open: boolean] }>()
 
 const { t } = useI18n()
@@ -26,9 +24,8 @@ interface FanItem {
   ly: number
 }
 
-/// 5 项全部排在外层一圈：180°~270° 均分（每项 22.5°），角度反着排让搜索在最上、设置在最下
+/// 所有根屏按分页器顺序在 180°~270° 间均分，第一项落在正上方。
 const OUTER_RADIUS = 164
-const ANGLE_STEP = 90 / (SHELL_SCREENS.length - 1)
 /// 标签沿径向朝外
 const LABEL_OFFSET = 36
 /// 命中判定半径：按钮半径 26px 再加一点手指容差
@@ -49,10 +46,9 @@ function fanOffset(radius: number, angle: number, labelOffset: number) {
 const mirrored = computed(() => readerHand.value === 'left')
 const mirrorX = (value: number) => (mirrored.value ? -value : value)
 
-/// 5 项都排在外层，顺序全部来自 SHELL_SCREENS，但落角反向：0 项落 270°（正上方）
 const items = computed<FanItem[]>(() =>
-  SHELL_SCREENS.map((screen, index) => {
-    const angle = 180 + (SHELL_SCREENS.length - 1 - index) * ANGLE_STEP
+  props.screens.map((screen, index) => {
+    const angle = 270 - (90 * index) / Math.max(1, props.screens.length - 1)
     const offset = fanOffset(OUTER_RADIUS, angle, LABEL_OFFSET)
     return {
       ...metaOf(screen),
@@ -93,6 +89,7 @@ function closeFan() {
   highlighted.value = undefined
   holdOpened = false
 }
+useOverlayLayer(open, closeFan)
 
 watch(open, (value) => {
   emit('open-change', value)

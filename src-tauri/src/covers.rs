@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use tokio::sync::Semaphore;
 
@@ -52,32 +52,6 @@ const COVER_FETCH_CONCURRENCY: usize = 8;
 static COVER_FETCH_SEM: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(COVER_FETCH_CONCURRENCY));
 
-/// 临时测量：时间线写到 logcat（tag=JMCOVER），adb logcat 直接读；
-/// 应用没有权限自己创建外部文件目录，所以不走文件
-static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
-
-/// 1x1 透明 PNG：测量信标的响应体
-const PIXEL_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
-    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82,
-];
-
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default()
-}
-
-fn measure(line: String) {
-    crate::android_log::log_line("JMCOVER", &line);
-    // 桌面端没有 logcat：同一份时间线也写进 debug 日志（Android 顺手进文件，方便对照）
-    tracing::debug!("{line}");
-}
-
 /// 简单的LRU：用IndexMap的插入顺序当访问顺序，超预算就从最旧的开始淘汰
 #[derive(Default)]
 struct CoverCache {
@@ -116,13 +90,6 @@ pub fn handle_cover_request(
     path: &str,
     query: Option<&str>,
 ) -> Option<tauri::http::Response<Vec<u8>>> {
-    if path == "/cover-measure" {
-        if let Some(data) = query.and_then(|query| query.strip_prefix("d=")) {
-            measure(format!("js {}", percent_decode(data)));
-        }
-        return Some(image_response(PIXEL_PNG.to_vec(), "image/png"));
-    }
-
     if let Some(rest) = path.strip_prefix("/cover/") {
         let comic_id = rest.parse::<i64>().ok()?;
         let width = thumb_width_of(query);
@@ -146,50 +113,19 @@ fn cover_response(
     local_dir: Option<String>,
     width: u32,
 ) -> tauri::http::Response<Vec<u8>> {
-    // 临时测量：进入/返回各打一个时间点，并统计同时在处理的请求数
-    let entered = now_ms();
-    let inflight = INFLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
-    measure(format!(
-        "cover-enter id={comic_id} w={width} t0={entered} inflight={inflight} thread={}",
-        crate::measure::thread_name(),
-    ));
-    let outcome = cover_payload(app, comic_id, local_dir, width);
-    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-
-    match outcome {
-        Ok(payload) => {
-            measure(format!(
-                "cover id={comic_id} w={width} t0={entered} t1={} src={} bytes={} wait_ms={} net_ms={} total_ms={} inflight={inflight} thread={}",
-                now_ms(),
-                payload.src,
-                payload.bytes.len(),
-                payload.wait_ms,
-                payload.net_ms,
-                now_ms().saturating_sub(entered),
-                crate::measure::thread_name(),
-            ));
-            image_response(payload.bytes, payload.content_type)
-        }
+    match cover_payload(app, comic_id, local_dir, width) {
+        Ok(payload) => image_response(payload.bytes, payload.content_type),
         Err(err) => {
-            measure(format!(
-                "cover id={comic_id} t0={entered} t1={} src=fail total_ms={} thread={} message={err}",
-                now_ms(),
-                now_ms().saturating_sub(entered),
-                crate::measure::thread_name(),
-            ));
             tracing::error!(message = %err, "获取封面失败");
             not_found("fetch cover failed")
         }
     }
 }
 
-/// 封面字节 + 来源标记；wait_ms/net_ms 只在走网络时有意义
+/// 封面字节和响应类型
 struct CoverPayload {
     bytes: Vec<u8>,
     content_type: &'static str,
-    src: &'static str,
-    wait_ms: u128,
-    net_ms: u128,
 }
 
 fn cover_payload(
@@ -209,9 +145,6 @@ fn cover_payload(
                         width,
                         bytes,
                         content_type_of_cover(&path),
-                        "local",
-                        0,
-                        0,
                     );
                 }
                 Ok(_) => tracing::warn!(path = %path.display(), "本地封面是空文件，改用在线封面"),
@@ -220,7 +153,7 @@ fn cover_payload(
         }
         // 1.5 导出目录没有独立封面：从 cbz 里取第一张图，失效时安静地回落
         if let Some((bytes, content_type)) = local_cbz_cover(app, &dir) {
-            return processed_cover(app, comic_id, width, bytes, content_type, "local-cbz", 0, 0);
+            return processed_cover(app, comic_id, width, bytes, content_type);
         }
         // 1.6 下载目录是散图：取第一话目录里自然序第一张图（和导出目录同一套「第一页当封面」）
         if let Some((bytes, content_type)) = local_chapter_cover(app, &dir) {
@@ -230,9 +163,6 @@ fn cover_payload(
                 width,
                 bytes,
                 content_type,
-                "local-chapter",
-                0,
-                0,
             );
         }
     }
@@ -242,9 +172,6 @@ fn cover_payload(
         return Ok(CoverPayload {
             bytes: bytes.to_vec(),
             content_type,
-            src: "ram",
-            wait_ms: 0,
-            net_ms: 0,
         });
     }
 
@@ -258,41 +185,29 @@ fn cover_payload(
             return Ok(CoverPayload {
                 bytes,
                 content_type,
-                src: "thumb-disk",
-                wait_ms: 0,
-                net_ms: 0,
             });
         }
     }
 
     // 4. 在线封面（JmClient 内部会按线路健康顺序自动 fallback）
     let url = format!("https://{IMAGE_DOMAIN}/media/albums/{comic_id}_3x4.jpg");
-    let net_started = now_ms();
-    let (bytes, content_type, wait_ms) = fetch_cover(app, &url, width)?;
-    let net_ms = now_ms().saturating_sub(net_started);
+    let (bytes, content_type) = fetch_cover(app, &url, width)?;
     processed_cover(
         app,
         comic_id,
         width,
         bytes.to_vec(),
         content_type,
-        if width > 0 { "thumb-net" } else { "net" },
-        wait_ms,
-        net_ms,
     )
 }
 
 /// 统一收尾：需要缩略图就缩放 + 落盘，然后进内存缓存
-#[allow(clippy::too_many_arguments)]
 fn processed_cover(
     app: &AppHandle,
     comic_id: i64,
     width: u32,
     bytes: Vec<u8>,
     content_type: &'static str,
-    src: &'static str,
-    wait_ms: u128,
-    net_ms: u128,
 ) -> eyre::Result<CoverPayload> {
     if width == 0 {
         COVER_CACHE
@@ -301,9 +216,6 @@ fn processed_cover(
         return Ok(CoverPayload {
             bytes,
             content_type,
-            src,
-            wait_ms,
-            net_ms,
         });
     }
 
@@ -323,9 +235,6 @@ fn processed_cover(
     Ok(CoverPayload {
         bytes: thumb,
         content_type: "image/jpeg",
-        src,
-        wait_ms,
-        net_ms,
     })
 }
 
@@ -414,26 +323,24 @@ fn fetch_cover(
     app: &AppHandle,
     url: &str,
     width: u32,
-) -> eyre::Result<(Bytes, &'static str, u128)> {
+) -> eyre::Result<(Bytes, &'static str)> {
     let jm_client = app.get_jm_client();
     let semaphore = if width > 0 {
         &THUMB_FETCH_SEM
     } else {
         &COVER_FETCH_SEM
     };
-    let (bytes, wait_ms) = tauri::async_runtime::block_on(async {
-        let started = now_ms();
+    let bytes = tauri::async_runtime::block_on(async {
         let _permit = semaphore
             .acquire()
             .await
             .wrap_err("等待封面下载并发许可失败")?;
-        let wait_ms = now_ms().saturating_sub(started);
         let (bytes, _format) = jm_client.get_img_data_and_format(url).await?;
-        Ok::<_, eyre::Report>((bytes, wait_ms))
+        Ok::<_, eyre::Report>(bytes)
     })
     .wrap_err("下载封面失败")?;
     // 在线封面固定是 jpg
-    Ok((bytes, "image/jpeg", wait_ms))
+    Ok((bytes, "image/jpeg"))
 }
 
 fn local_cover_path(app: &AppHandle, dir: &str) -> Option<PathBuf> {

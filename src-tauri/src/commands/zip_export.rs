@@ -80,6 +80,7 @@ fn export_comic_pdf_inner(
     split: bool,
     task_id: &str,
 ) -> eyre::Result<Vec<String>> {
+    let run = crate::export::PdfRun::start(task_id)?;
     let (comic_dir, comic_name) = match source {
         LocalLibrarySource::DownloadDir => local_index::comic_dir_and_name(app, comic_id),
         LocalLibrarySource::ExportDir => local_index::export_comic_dir_and_name(app, comic_id),
@@ -90,7 +91,7 @@ fn export_comic_pdf_inner(
         .wrap_err("读取漫画元数据失败")?;
     let downloaded = local_index::comic_dir_and_name(app, comic_id)
         .and_then(|(dir, _)| crate::types::Comic::from_metadata(&dir.join("元数据.json")).ok());
-    let wanted: Vec<&crate::types::ChapterInfo> = comic
+    let mut wanted: Vec<&crate::types::ChapterInfo> = comic
         .chapter_infos
         .iter()
         .filter(|chapter| chapter_ids.is_empty() || chapter_ids.contains(&chapter.chapter_id))
@@ -134,47 +135,84 @@ fn export_comic_pdf_inner(
     let display_name = utils::filename_filter(&comic_name);
     let scratch = crate::export::PdfScratch::new(&download_dir)?;
     let temp_dir = scratch.path();
-    let result = (|| -> eyre::Result<Vec<String>> {
-        if split {
-            let mut paths = Vec::new();
-            for chapter in &wanted {
-                let pages = crate::export::chapter_images(app, chapter, task_id)?;
-                let name = format!("{}.pdf", utils::filename_filter(&chapter.chapter_title));
-                let local = temp_dir.join(&name);
-                crate::export::create_pdf(pages.paths, &local)?;
-                let folder = format!("禁漫书架/{display_name}");
-                paths.push(publish_pdf(app, &local, &name, &folder)?);
-                progress(paths.len());
-            }
-            Ok(paths)
-        } else {
-            let pages = wanted
+    wanted.sort_by_key(|c| c.order);
+    let archives = local_index::export_comic_dir_and_name(app, comic_id)
+        .map(|(dir, _)| crate::reader::export_resources(&comic.chapter_infos, &dir));
+    let resource = |id| {
+        archives.as_ref().and_then(|list| {
+            comic
+                .chapter_infos
                 .iter()
-                .enumerate()
-                .map(|(index, c)| {
-                    let pages = crate::export::chapter_images(app, c, task_id)?;
-                    progress(index + 1);
-                    Ok(pages)
-                })
-                .collect::<eyre::Result<Vec<_>>>()?;
-            let _ = ExportPdfEvent::MergeStart {
-                uuid: task_id.to_owned(),
-                comic_title: comic_name.clone(),
-                total: 1,
-            }
-            .emit(app);
-            let images = pages.iter().flat_map(|p| p.paths.iter().cloned()).collect();
-            let name = format!("{comic_id}-{display_name}.pdf");
-            let local = temp_dir.join(&name);
-            crate::export::create_pdf(images, &local)?;
-            Ok(vec![publish_pdf(app, &local, &name, "")?])
+                .position(|c| c.chapter_id == id)
+                .and_then(|i| list.get(i))
+        })
+    };
+    if split {
+        let _ = ExportPdfEvent::SplitPlan {
+            uuid: task_id.into(),
+            chapter_ids: wanted.iter().map(|c| c.chapter_id).collect(),
         }
-    })();
-
-    result
+        .emit(app);
+        let mut paths = Vec::new();
+        let mut used = HashSet::new();
+        let names: std::collections::HashMap<_, _> = comic
+            .chapter_infos
+            .iter()
+            .enumerate()
+            .map(|(index, c)| {
+                (
+                    c.chapter_id,
+                    unique_folder(&mut used, &c.chapter_title, index),
+                )
+            })
+            .collect();
+        for chapter in &wanted {
+            let name = format!("{}.pdf", names[&chapter.chapter_id]);
+            let local = temp_dir.join(&name);
+            let mut writer = crate::export::PdfWriter::new(&local)?;
+            crate::export::append_chapter(
+                app,
+                &mut writer,
+                chapter,
+                &run,
+                resource(chapter.chapter_id),
+            )?;
+            run.check()?;
+            writer.finish()?;
+            run.check()?;
+            let folder = format!("禁漫书架/{display_name}");
+            paths.push(publish_pdf(app, &local, &name, &folder)?);
+            progress(paths.len());
+        }
+        Ok(paths)
+    } else {
+        let name = format!("{comic_id}-{display_name}.pdf");
+        let local = temp_dir.join(&name);
+        let mut writer = crate::export::PdfWriter::new(&local)?;
+        for (index, chapter) in wanted.iter().enumerate() {
+            crate::export::append_chapter(
+                app,
+                &mut writer,
+                chapter,
+                &run,
+                resource(chapter.chapter_id),
+            )?;
+            progress(index + 1);
+        }
+        let _ = ExportPdfEvent::MergeStart {
+            uuid: task_id.into(),
+            comic_title: comic_name,
+            total: 1,
+        }
+        .emit(app);
+        run.check()?;
+        writer.finish()?;
+        run.check()?;
+        Ok(vec![publish_pdf(app, &local, &name, "")?])
+    }
 }
 
-/// 把临时 PDF 发布到下载目录：安卓走 MediaStore（sub_dir 为空时放应用子目录），桌面复制到下载目录
+/// 把临时 PDF 发布到下载目录：安卓走 MediaStore（sub_dir 为空时放应用子目录），桌面移动到下载目录
 fn publish_pdf(app: &AppHandle, local: &Path, name: &str, sub_dir: &str) -> eyre::Result<String> {
     #[cfg(target_os = "android")]
     {
@@ -195,7 +233,7 @@ fn publish_pdf(app: &AppHandle, local: &Path, name: &str, sub_dir: &str) -> eyre
     };
     std::fs::create_dir_all(&dir).wrap_err(format!("创建目录`{}`失败", dir.display()))?;
     let dst = dir.join(name);
-    std::fs::copy(local, &dst).wrap_err(format!("复制 PDF 到`{}`失败", dst.display()))?;
+    std::fs::rename(local, &dst).wrap_err(format!("发布 PDF 到`{}`失败", dst.display()))?;
     Ok(dst.to_string_lossy().to_string())
 }
 

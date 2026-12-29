@@ -3,9 +3,11 @@ import { ref } from 'vue'
 import { PhX } from '@phosphor-icons/vue'
 import { useI18n } from '../../i18n.ts'
 import { useCommentKeywords } from '../../commentBlock.ts'
+import { useOverlayLayer } from '../useNavStack.ts'
 
 /// 评论屏蔽设置：底部抽屉里增删关键词，直接走 commentBlock 的共享列表，改动立即同步到评论页和抽屉
 const showing = defineModel<boolean>('showing', { required: true })
+useOverlayLayer(showing)
 
 const { t } = useI18n()
 const { keywords, blockHighFreq, setBlockHighFreq, addKeyword, removeKeyword } = useCommentKeywords()

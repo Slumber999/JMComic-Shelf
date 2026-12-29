@@ -267,7 +267,7 @@ pub fn delete_comic_dir(
     std::fs::remove_dir_all(&comic_dir).wrap_err(format!("删除`{}`失败", comic_dir.display()))?;
     tracing::info!(comic_id, comic_title = %name, bytes, "已删除本地漫画");
 
-    local_index::invalidate();
+    local_index::changed(&comic_dir);
     Ok(bytes)
 }
 

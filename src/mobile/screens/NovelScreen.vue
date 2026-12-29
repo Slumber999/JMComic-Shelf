@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhArrowClockwise, PhMagnifyingGlass } from '@phosphor-icons/vue'
-import { commands } from '../../bindings.ts'
+import { useNovelList } from '../../panes/useNovelList.ts'
 import type { NovelMeta } from '../../bindings.ts'
-import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { useStore } from '../../store.ts'
 import ComicGrid from '../components/ComicGrid.vue'
@@ -17,8 +16,6 @@ import { usePullRefresh } from '../usePullRefresh.ts'
 import { useScreenScroll } from '../useScrollHost.ts'
 import type { MobileScreen, NovelTarget } from '../useNavStack.ts'
 
-/// /novels 的排序参数：mr = 最近更新；该接口忽略 page，一次取完列表
-const NOVEL_ORDER = 'mr'
 const MEMORY_KEY = 'novel'
 
 const { t } = useI18n()
@@ -27,72 +24,14 @@ const { scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
 const emit = defineEmits<{ navigate: [screen: MobileScreen, target?: NovelTarget] }>()
 
-const keyword = ref('')
-/// 已经生效的搜索词：为空表示在看小说列表
-const activeQuery = ref('')
-const novels = ref<NovelMeta[]>([])
-const total = ref(0)
 const page = ref(1)
-const loading = ref(false)
-const failed = ref(false)
+const { keyword, activeQuery, novels, total, loading, failed, search, refresh: reload, clearSearch } =
+  useNovelList(() => {
+    page.value = 1
+  })
 
 const pageCount = computed(() => pageCountOf(novels.value.length, LIST_PAGE_SIZE))
 const pageNovels = computed(() => slicePage(novels.value, page.value, LIST_PAGE_SIZE))
-
-async function loadList() {
-  loading.value = true
-  failed.value = false
-  try {
-    const response = await commands.getNovelList(NOVEL_ORDER, 1)
-    if (response.status === 'error') {
-      showError(response.error)
-      failed.value = true
-      return
-    }
-    novels.value = response.data.list ?? []
-    total.value = response.data.total
-    activeQuery.value = ''
-    page.value = 1
-  } catch (error) {
-    console.error(error)
-    failed.value = true
-  } finally {
-    loading.value = false
-  }
-}
-
-async function search() {
-  const query = keyword.value.trim()
-  if (query === '') {
-    await loadList()
-    return
-  }
-
-  loading.value = true
-  failed.value = false
-  try {
-    const response = await commands.searchNovels(query)
-    if (response.status === 'error') {
-      showError(response.error)
-      failed.value = true
-      return
-    }
-    novels.value = response.data.list ?? []
-    total.value = response.data.total
-    activeQuery.value = query
-    page.value = 1
-  } catch (error) {
-    console.error(error)
-    failed.value = true
-  } finally {
-    loading.value = false
-  }
-}
-
-function clearSearch() {
-  keyword.value = ''
-  void loadList()
-}
 
 function changePage(next: number) {
   page.value = next
@@ -110,14 +49,7 @@ function memoryContext(): string {
 /// 主动刷新 / 下拉刷新：按当前模式重拉，回到第一页
 async function refresh() {
   clearListMemory(MEMORY_KEY)
-  if (activeQuery.value !== '') {
-    // 只重拉已经生效的搜索词，输入框里没提交的改动不参与
-    keyword.value = activeQuery.value
-    await search()
-  } else {
-    await loadList()
-  }
-  scrollToTop()
+  if (await reload()) scrollToTop()
 }
 
 const { pullDistance, refreshing } = usePullRefresh(refresh)
@@ -157,15 +89,8 @@ onMounted(async () => {
   if (searchedFromPending) {
     return
   }
-  if (saved !== undefined && (savedState?.query ?? '') !== '') {
-    keyword.value = savedState?.query ?? ''
-    await search()
-    page.value = Math.min(saved.page, pageCount.value)
-    await restore(saved.scrollTop)
-    return
-  }
-  await loadList()
-  if (saved !== undefined) {
+  keyword.value = savedState?.query ?? ''
+  if ((await search()) && saved !== undefined) {
     page.value = Math.min(saved.page, pageCount.value)
     await restore(saved.scrollTop)
   }
@@ -202,7 +127,7 @@ onBeforeUnmount(() => save(page.value, memoryContext()))
         type="button"
         :aria-label="t('novel.refresh')"
         :title="t('novel.refresh')"
-        @click="loadList">
+        @click="refresh">
         <ph-arrow-clockwise :size="16" />
       </button>
     </div>
@@ -217,7 +142,7 @@ onBeforeUnmount(() => save(page.value, memoryContext()))
       :loading-text="t('novel.loading')"
       :failed-text="t('novel.loadFailed')"
       :empty-text="activeQuery === '' ? t('novel.empty') : t('novel.searchEmpty', { query: activeQuery })"
-      @retry="loadList" />
+      @retry="refresh" />
 
     <template v-else>
       <comic-grid>

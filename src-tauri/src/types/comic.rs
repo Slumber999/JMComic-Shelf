@@ -240,9 +240,10 @@ impl Comic {
         let comic_json =
             serde_json::to_string_pretty(&comic).wrap_err("将Comic序列化为json失败")?;
 
-        std::fs::write(&metadata_path, comic_json)
+        crate::utils::write_file_atomic(&metadata_path, &comic_json)
             .wrap_err(format!("写入文件`{}`失败", metadata_path.display()))?;
 
+        crate::local_index::changed(dir);
         Ok(())
     }
 
@@ -316,6 +317,12 @@ impl Comic {
             return Ok(());
         }
 
+        let indices: HashMap<_, _> = self
+            .chapter_infos
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.chapter_id, i))
+            .collect();
         for entry in WalkDir::new(comic_download_dir)
             .into_iter()
             .filter_map(Result::ok)
@@ -340,11 +347,8 @@ impl Comic {
                 .and_then(serde_json::Value::as_i64)
                 .ok_or_eyre(format!("`{}`没有`chapterId`字段", metadata_path.display()))?;
 
-            if let Some(chapter_info) = self
-                .chapter_infos
-                .iter_mut()
-                .find(|chapter| chapter.chapter_id == chapter_id)
-            {
+            if let Some(&index) = indices.get(&chapter_id) {
+                let chapter_info = &mut self.chapter_infos[index];
                 let parent = metadata_path
                     .parent()
                     .ok_or_eyre(format!("`{}`没有父目录", metadata_path.display()))?;
@@ -362,5 +366,4 @@ impl Comic {
         }
         Ok(())
     }
-
 }

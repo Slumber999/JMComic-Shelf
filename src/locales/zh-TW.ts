@@ -1,4 +1,24 @@
 export default {
+  layout: {
+    spacer: '空白塊', addSpace: '新增空白塊', removeSpace: '刪除空白塊',
+    home: '搜尋首頁', officialTags: '官方標籤', savedTags: '收藏標籤', recent: '最近閱讀',
+    homeHint: '拖曳調整首頁各區域的順序。最近閱讀來自本機紀錄，沒有內容的區域會自動收合。',
+    emptyHome: '所有區域已隱藏', drop: '拖到此處恢復', hiddenHint: '點選恢復，也可以拖回上方清單',
+    discardTitle: '放棄未儲存的佈局？', keepEditing: '繼續編輯', discard: '放棄修改',
+    hiddenItem: '已隱藏「{name}」', movedTo: '已移至{area}',
+    title: '自訂佈局', pages: '主頁面', categories: '搜尋分類', reader: '閱讀器',
+    readerRail: '側邊欄', readerTools: '底部欄', preview: '即時預覽', save: '完成',
+    reset: '恢復預設', hide: '隱藏', restore: '恢復', hidden: '已隱藏', drag: '拖曳排序',
+    order: '顯示順序', empty: '分類列已隱藏', error: '儲存失敗，請檢查裝置空間',
+    pagesHint: '拖動右側把手調整滑動順序，快捷選單也會同步調整。',
+    categoriesPending: '同人、韓漫等分類會在搜尋頁載入後出現。若未出現，請在搜尋頁下拉重新整理。',
+    categoriesHint: '拖動調整順序，點減號隱藏。隱藏的分類可在下方恢復。',
+    readerHint: '拖動右側把手，跨過底部欄標題即可換欄。隱藏返回後，可用系統返回退出閱讀器。左手模式下底欄順序反轉。',
+  },
+  undo: {
+    action: '撤銷', done: '已撤銷', failed: '未能還原，請檢查目前內容',
+    history: '已刪除搜尋紀錄', historyAll: '已清空搜尋歷史',
+  },
   common: {
     loading: '載入中…',
     add: '新增',
@@ -700,6 +720,7 @@ export default {
     tabCompleted: '已完成',
   },
   tagPicker: {
+    authors: '作者',
     title: '收藏標籤',
     remove: '取消收藏標籤',
     copy: '複製標籤',
@@ -784,6 +805,9 @@ export default {
     exporting: '匯出中 {count}',
   },
   reader: {
+    pdfFailed: '本機 PDF 無法讀取，檔案可能已損壞或格式不支援',
+    cbzFailed: '本機 CBZ 無法讀取，檔案可能已損壞',
+    pdfOnline: '線上閱讀本章',
     chapterOption: '{index}. {title}({pages}頁)',
     firstChapter: '已經是第一章',
     prevChapter: '上一章：{title}',

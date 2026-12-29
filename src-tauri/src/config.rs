@@ -69,10 +69,17 @@ pub struct Config {
     pub language: Language,
 }
 
+// 读取或备份失败时，用默认值启动，但禁止自动保存和关窗写回覆盖原文件。
+struct ReadOnlyConfig;
+
 impl Config {
     pub fn new(app: &AppHandle) -> eyre::Result<Self> {
         let app_data_dir = app.path().app_data_dir()?;
-        let config = Self::load_from_dir(&app_data_dir)?;
+        let config = Self::load_from_dir(&app_data_dir).unwrap_or_else(|err| {
+            eprintln!("[config] 配置加载失败，本次只读使用默认配置：{err:#}");
+            app.manage(ReadOnlyConfig);
+            Self::default(&app_data_dir)
+        });
         #[cfg(desktop)]
         let config = config.with_desktop_defaults(&Self::default(&app_data_dir));
         Ok(config)
@@ -109,16 +116,17 @@ impl Config {
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                 return Self::recover_from_broken_file(&path, app_data_dir);
             }
-            Err(err) => {
-                eprintln!("[config] 读取配置失败（{err}），本次使用默认配置，保留原文件");
-                return Ok(Self::default(app_data_dir));
-            }
+            Err(err) => return Err(err.into()),
         };
         config.write_to(&path)?;
         Ok(config)
     }
 
     pub fn save(&self, app: &AppHandle) -> eyre::Result<()> {
+        eyre::ensure!(
+            app.try_state::<ReadOnlyConfig>().is_none(),
+            "启动时无法读取或备份配置，为保护原文件已暂停写入。请检查配置目录后重启"
+        );
         self.write_to(&app.path().app_data_dir()?.join("config.json"))
     }
 
@@ -127,18 +135,14 @@ impl Config {
     }
 
     fn recover_from_broken_file(path: &Path, app_data_dir: &Path) -> eyre::Result<Self> {
-        let backup = app_data_dir.join("config.json.bak");
-        let config = Self::default(app_data_dir);
-        // 启动阶段日志尚未初始化。备份失败时保留原文件，只在内存中回落。
-        match std::fs::rename(path, &backup) {
-            Ok(()) => {
-                eprintln!("[config] 配置文件解析失败，已备份为 {}", backup.display());
-                config.write_to(path)?;
-            }
-            Err(err) => {
-                eprintln!("[config] 备份失败（{err}），本次使用默认配置，保留原文件");
-            }
+        let mut backup = app_data_dir.join("config.json.bak");
+        if backup.is_file() {
+            backup = app_data_dir.join(format!("config.json.{}.bak", uuid::Uuid::new_v4()));
         }
+        std::fs::rename(path, &backup)?;
+        eprintln!("[config] 配置文件解析失败，已备份为 {}", backup.display());
+        let config = Self::default(app_data_dir);
+        config.write_to(path)?;
         Ok(config)
     }
 
@@ -206,7 +210,7 @@ impl Config {
             blocked_tags: Vec::new(),
             manual_blocked_tags: Vec::new(),
             split_reader: false,
-            window_width: 600,
+            window_width: 780,
             window_height: 720,
             create_pdf_concurrency: cpu_core_num,
             enable_merge_pdf: true,
@@ -381,12 +385,24 @@ mod tests {
     }
 
     #[test]
+    fn repeated_recovery_keeps_both_backups() {
+        let dir = temp_dir();
+        for text in ["first", "second"] {
+            std::fs::write(dir.join("config.json"), text).unwrap();
+            Config::load_from_dir(&dir).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("config.json.bak")).unwrap(), "first");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_backup_preserves_broken_config() {
         let dir = temp_dir();
         let path = dir.join("config.json");
         std::fs::write(&path, "{").unwrap();
         std::fs::create_dir(dir.join("config.json.bak")).unwrap();
-        Config::load_from_dir(&dir).unwrap();
+        assert!(Config::load_from_dir(&dir).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
         let _ = std::fs::remove_dir_all(&dir);
     }

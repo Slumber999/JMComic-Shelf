@@ -155,6 +155,7 @@ function flush(): void {
 /// 右下角弹一条错误通知：标题是「哪件事失败了」，正文是原因 + 建议，
 /// 完整报错只进控制台和日志
 export function showError(error: CommandError): void {
+  if (error.code === 'pdf_cancelled') return
   const kind = classify(error.code)
   // 启动阶段自动登录失败属于常态，只记日志
   if (kind === 'auth' && inAuthGrace()) {

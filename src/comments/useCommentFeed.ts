@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref, shallowRef } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { commands, type Comment } from '../bindings.ts'
 import { filterComments, useCommentKeywords } from '../commentBlock.ts'
 import { useStore } from '../store.ts'
@@ -120,6 +120,16 @@ export function useCommentFeed(batchSize: number, buffered: boolean, cache?: Com
     finished.value = loading.value = false
     return loadMore()
   }
+
+  watch(
+    () => store.userProfile?.uid,
+    () => {
+      if (!myMode.value) return
+      myMode.value = false
+      void refresh()
+    },
+    { flush: 'sync' },
+  )
 
   function snapshot(): CommentFeedSnapshot {
     return { raw: raw.value, page, total: total.value, finished: finished.value, paused: paused.value }

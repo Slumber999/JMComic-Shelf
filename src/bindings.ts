@@ -554,6 +554,14 @@ async galleryAddPagePng(token: number, index: number, comicId: number, comicTitl
     else return { status: "error", error: e  as any };
 }
 },
+async readerOnlineToken(chapterId: number) : Promise<Result<number, CommandError>> {
+    try {
+        return { status: "ok", data: await TAURI_INVOKE("reader_online_token", { chapterId }) };
+    } catch (e) {
+        if(e instanceof Error) throw e;
+        return { status: "error", error: e as any };
+    }
+},
 async prepareReaderChapter(token: number) : Promise<Result<number, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("prepare_reader_chapter", { token }) };
@@ -571,8 +579,11 @@ async closeReader() : Promise<void> {
  * 前端会同时发起 `save_config` 和这个命令，如果在这里读配置就会和写配置竞争，
  * 经常读到旧的来源，表现为「点了没切换，再点一次才行」
  */
-async getLocalComics(source: LocalLibrarySource) : Promise<Comic[]> {
-    return await TAURI_INVOKE("get_local_comics", { source });
+async getLocalComic(comicId: number, source: LocalLibrarySource): Promise<Comic | null> {
+    return await TAURI_INVOKE("get_local_comic", { comicId, source });
+},
+async getLocalComics(source: LocalLibrarySource, refresh: boolean) : Promise<Comic[]> {
+    return await TAURI_INVOKE("get_local_comics", { source, refresh });
 },
 /**
  * 标签云：下载目录 + 导出目录共用的一份标签统计
@@ -738,6 +749,9 @@ async deleteExportTask(uuid: string, deleteFiles: boolean) : Promise<Result<null
 async syncExportTasks() : Promise<void> {
     await TAURI_INVOKE("sync_export_tasks");
 },
+async interruptPdf(taskId: string): Promise<boolean> {
+    return await TAURI_INVOKE("interrupt_pdf", { taskId });
+},
 async exportPdf(comic: Comic, taskId: string) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("export_pdf", { comic, taskId }) };
@@ -871,6 +885,22 @@ async addTempFavorite(comic: Comic) : Promise<Result<null, CommandError>> {
 async removeTempFavorite(comicId: number) : Promise<Result<null, CommandError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("remove_temp_favorite", { comicId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeTempFavorites(comicIds: number[]) : Promise<Result<RemovedTempFavorite[], CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_temp_favorites", { comicIds }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async restoreTempFavorites(entries: RemovedTempFavorite[]) : Promise<Result<number, CommandError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("restore_temp_favorites", { entries }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1151,7 +1181,7 @@ imgTotal: number | null;
  * 当前正在处理的章节标题（仅直接导出时会上报）
  */
 chapterTitle: string | null } } | { event: "Error"; data: { uuid: string } } | { event: "End"; data: { uuid: string; comicId: number; chapterExportDir: string } }
-export type ExportPdfEvent = { event: "Images"; data: { uuid: string; current: number; total: number } } | { event: "CreateStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "CreateProgress"; data: { uuid: string; current: number } } | { event: "CreateError"; data: { uuid: string } } | { event: "CreateEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } } | { event: "MergeStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "MergeProgress"; data: { uuid: string; current: number } } | { event: "MergeError"; data: { uuid: string } } | { event: "MergeEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } }
+export type ExportPdfEvent = { event: "SplitPlan"; data: { uuid: string; chapterIds: number[] } } | { event: "Images"; data: { uuid: string; current: number; total: number } } | { event: "CreateStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "CreateProgress"; data: { uuid: string; current: number } } | { event: "CreateError"; data: { uuid: string } } | { event: "CreateEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } } | { event: "MergeStart"; data: { uuid: string; comicTitle: string; total: number } } | { event: "MergeProgress"; data: { uuid: string; current: number } } | { event: "MergeError"; data: { uuid: string } } | { event: "MergeEnd"; data: { uuid: string; comicId: number; chapterExportDir: string } }
 /**
  * 导出跳过模式
  */
@@ -1234,6 +1264,7 @@ export type Language = "zh-CN" | "zh-TW"
  */
 export type DataStats = { favoritesBytes: number; favoritesCount: number; tagsBytes: number; tagsCount: number; galleryBytes: number; galleryCount: number; tempFavoritesBytes: number; tempFavoritesCount: number }
 
+export type RemovedTempFavorite = { comic: Comic; nextId: number | null }
 export type TempFavoriteInput = { id: number; name: string; author: string }
 export type GalleryImportFile = { path: string; data: string }
 export type GalleryImportResult = { imported: number; skipped: number }
@@ -1353,12 +1384,12 @@ chapterId: number;
 /**
  * 是否已下载（目录里有本章图片）
  */
-downloaded: boolean; 
+downloaded: boolean; pdf: boolean; cbz: boolean; ratios: number[];
 /**
- * 是否已导出（导出目录里有本章 cbz）
+ * 是否已导出（CBZ 或 PDF）
  */
 exported: boolean }
-export type ReaderComic = { title: string; chapters: ReaderChapter[] }
+export type ReaderComic = { title: string; author: string[]; chapters: ReaderChapter[] }
 /**
  * 阅读窗口要显示的漫画：传 comic 表示本地库存，只传 comic_id 表示从网络读
  */

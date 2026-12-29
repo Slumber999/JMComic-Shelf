@@ -61,30 +61,60 @@ pub struct UpdateFavoritesIndexResult {
     pub total: usize,
 }
 
-static ACCOUNT_UID: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+#[derive(Default)]
+struct Account {
+    generation: u64,
+    uid: Option<String>,
+}
 
+impl Account {
+    fn switch(&mut self, uid: Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.uid = uid.filter(|id| !id.is_empty());
+    }
+
+    fn resolve(&mut self, session: u64, candidate: Option<&str>) -> eyre::Result<Option<String>> {
+        eyre::ensure!(session == self.generation, "账号已切换，放弃旧收藏请求");
+        if let Some(uid) = candidate.filter(|id| !id.is_empty()) {
+            if let Some(current) = &self.uid {
+                eyre::ensure!(current == uid, "收藏夹与当前账号不匹配");
+            } else {
+                self.uid = Some(uid.to_owned());
+            }
+        }
+        Ok(self.uid.clone())
+    }
+}
+
+static ACCOUNT: LazyLock<RwLock<Account>> = LazyLock::new(Default::default);
 static INDEX_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// 登出时清掉：换账号后索引文件不是同一份
-pub fn reset_account_uid() {
-    *ACCOUNT_UID.write() = None;
+pub fn session() -> u64 {
+    ACCOUNT.read().generation
 }
 
-/// 收藏夹列表里带账号 uid，拿到列表的地方顺手登记一下
-pub fn remember_account_uid(folder_list: &[FavoriteFolderRespData]) {
-    if let Some(uid) = folder_list
-        .iter()
-        .map(|folder| folder.uid.as_str())
-        .find(|uid| !uid.is_empty())
-    {
-        *ACCOUNT_UID.write() = Some(uid.to_string());
-    }
+pub fn switch_account(uid: Option<String>) {
+    ACCOUNT.write().switch(uid);
+}
+
+#[test]
+fn stale_folder_response_cannot_rebind_account() {
+    let mut account = Account::default();
+    let first = account.generation;
+    assert_eq!(account.resolve(first, Some("A")).unwrap().as_deref(), Some("A"));
+    account.switch(Some("B".to_owned()));
+    assert!(account.resolve(first, Some("A")).is_err());
+    assert!(account.resolve(account.generation, Some("A")).is_err());
+    assert_eq!(account.uid.as_deref(), Some("B"));
+    account.switch(None);
+    assert!(account.resolve(first, Some("A")).is_err());
+    assert!(account.uid.is_none());
 }
 
 /// 读取某层的索引；拿不到 uid、没有文件、文件读坏都当「还没有索引」
 pub async fn get(app: &AppHandle, folder_id: i64) -> Option<FavoritesFolderIndex> {
-    let uid = match account_uid(app).await {
+    let uid = match account_uid(app, session(), &[]).await {
         Ok(uid) => uid,
         Err(err) => {
             tracing::error!(message = ?err, "读取收藏夹索引失败");
@@ -108,11 +138,11 @@ pub async fn build(
 ) -> eyre::Result<BuildFavoritesIndexResult> {
     let jm_client = app.get_jm_client().inner().clone();
 
+    let epoch = session();
     let first_page = jm_client
         .get_favorite_folder(folder_id, 1, FavoriteSort::FavoriteTime)
         .await?;
-    remember_account_uid(&first_page.folder_list);
-    let uid = account_uid(app).await?;
+    let uid = account_uid(app, epoch, &first_page.folder_list).await?;
 
     let name = folder_name_of(&first_page.folder_list, folder_id);
     let comic_resp_datas = jm_client
@@ -150,6 +180,7 @@ pub async fn build(
             comics,
         },
     );
+    eyre::ensure!(epoch == session(), "账号已切换，停止更新收藏索引");
     save_index_file(app, &uid, &index_file)?;
 
     Ok(BuildFavoritesIndexResult { added, total })
@@ -162,11 +193,11 @@ pub async fn update(
 ) -> eyre::Result<UpdateFavoritesIndexResult> {
     let jm_client = app.get_jm_client().inner().clone();
 
+    let epoch = session();
     let first_page = jm_client
         .get_favorite_folder(folder_id, 1, FavoriteSort::FavoriteTime)
         .await?;
-    remember_account_uid(&first_page.folder_list);
-    let uid = account_uid(app).await?;
+    let uid = account_uid(app, epoch, &first_page.folder_list).await?;
 
     let count = first_page.count;
     let total = first_page
@@ -251,6 +282,7 @@ pub async fn update(
             comics,
         },
     );
+    eyre::ensure!(epoch == session(), "账号已切换，停止更新收藏索引");
     save_index_file(app, &uid, &index_file)?;
 
     Ok(UpdateFavoritesIndexResult {
@@ -261,8 +293,8 @@ pub async fn update(
 }
 
 /// 从该账号所有收藏夹层里删掉这本漫画（本地取消收藏后调用）
-pub async fn remove_comic(app: &AppHandle, comic_id: i64) -> eyre::Result<()> {
-    let uid = account_uid(app).await?;
+pub async fn remove_comic(app: &AppHandle, comic_id: i64, epoch: u64) -> eyre::Result<()> {
+    let uid = account_uid(app, epoch, &[]).await?;
     let _guard = INDEX_WRITE_LOCK.lock().await;
 
     let mut index_file = load_index_file(app, &uid)?;
@@ -287,8 +319,8 @@ pub async fn remove_comic(app: &AppHandle, comic_id: i64) -> eyre::Result<()> {
 
 
 /// 官方收藏夹被删除后，把索引文件里对应的层一起清掉
-pub async fn prune_folders(app: &AppHandle, folder_list: &[FavoriteFolderRespData]) -> eyre::Result<()> {
-    let uid = account_uid(app).await?;
+pub async fn prune_folders(app: &AppHandle, epoch: u64, folder_list: &[FavoriteFolderRespData]) -> eyre::Result<()> {
+    let uid = account_uid(app, epoch, folder_list).await?;
     let mut valid: HashSet<String> = folder_list.iter().map(|folder| folder.fid.clone()).collect();
     // 「全部」层不是真实文件夹，索引里也要保留
     valid.insert("0".to_string());
@@ -301,28 +333,19 @@ pub async fn prune_folders(app: &AppHandle, folder_list: &[FavoriteFolderRespDat
     }
     save_index_file(app, &uid, &index_file)
 }
-/// 解析当前账号 uid：缓存 → 收藏夹列表 → 用户信息（一个自建收藏夹都没有时列表是空的）
-async fn account_uid(app: &AppHandle) -> eyre::Result<String> {
-    if let Some(uid) = ACCOUNT_UID.read().clone() {
+/// 优先复用登录信息或当前收藏夹的 uid。无自建文件夹时从个人资料补齐。
+async fn account_uid(
+    app: &AppHandle,
+    epoch: u64,
+    folders: &[FavoriteFolderRespData],
+) -> eyre::Result<String> {
+    let candidate = folders.iter().map(|f| f.uid.as_str()).find(|id| !id.is_empty());
+    if let Some(uid) = ACCOUNT.write().resolve(epoch, candidate)? {
         return Ok(uid);
     }
-
-    let jm_client = app.get_jm_client();
-    let favorites = jm_client
-        .get_favorite_folder(0, 1, FavoriteSort::FavoriteTime)
-        .await?;
-    remember_account_uid(&favorites.folder_list);
-
-    if let Some(uid) = ACCOUNT_UID.read().clone() {
-        return Ok(uid);
-    }
-
-    let uid = jm_client.get_user_profile().await?.uid;
-    if uid.is_empty() {
-        return Err(eyre!("没拿到当前账号的uid"));
-    }
-    *ACCOUNT_UID.write() = Some(uid.clone());
-    Ok(uid)
+    let profile = app.get_jm_client().get_user_profile().await?;
+    ACCOUNT.write().resolve(epoch, Some(&profile.uid))?
+        .ok_or_else(|| eyre!("没拿到当前账号的uid"))
 }
 
 pub(crate) fn index_dir(app: &AppHandle) -> eyre::Result<PathBuf> {

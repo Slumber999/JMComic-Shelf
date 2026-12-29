@@ -21,6 +21,7 @@ const props = withDefaults(
     variant?: 'icon' | 'button'
     showTemp?: boolean
     comic?: Comic
+    author?: string
   }>(),
   { isFavorite: undefined, variant: 'icon', showTemp: false, comic: undefined },
 )
@@ -103,7 +104,12 @@ async function onFavoriteSelect(key: string) {
   }
 
   if (key === 'favorite-tags') {
-    tagLibrary.panel = { kind: 'picker', comicId: props.comicId, tags: props.comic?.tags }
+    tagLibrary.panel = {
+      kind: 'picker',
+      comicId: props.comicId,
+      tags: props.comic?.tags,
+      author: props.comic?.author?.length ? props.comic.author : props.author,
+    }
     return
   }
 

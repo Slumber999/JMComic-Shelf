@@ -29,3 +29,23 @@ export const waveWeight = (distance: number) => {
   const value = Math.cos((d / RADIUS) * (Math.PI / 2))
   return value * value
 }
+
+/// 从焦点向两侧取书，循环时用 ID 去重。开销只取决于预取范围。
+export function coverWindow<T extends { id: number }>(
+  books: readonly T[], center: number, radius: number, loop: boolean,
+) {
+  const result = new Map<number, T>()
+  const count = books.length
+  const add = (slot: number) => {
+    const book = books[loop ? ((slot % count) + count) % count : slot]
+    if (book) result.set(book.id, book)
+  }
+  if (count) {
+    add(center)
+    for (let offset = 1; offset <= radius && result.size < count; offset++) {
+      add(center + offset)
+      add(center - offset)
+    }
+  }
+  return result
+}

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { hasVisibleOverlay, dismissOverlay } from '../desktopOverlay.ts'
+import PdfFailure from '../reader/PdfFailure.vue'
+import type { ReaderChapter as PdfChapter } from '../bindings.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { showError } from '../errors.ts'
 import { Comic, commands, ReaderComic } from '../bindings.ts'
@@ -16,9 +19,11 @@ import { recordLocalHistory } from './history.ts'
 import { readerPageUrl } from './protocol.ts'
 import { useReaderWidthRuler } from './readerWidth.ts'
 import { useI18n } from '../i18n.ts'
+import { useChapterLoader } from './useChapterLoader.ts'
 import ReaderPage from './ReaderPage.vue'
 import FavoriteButton from '../components/FavoriteButton.vue'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
+import { captureAnchor } from './scrollAnchor.ts'
 import { pageAtOffset } from './pageAtOffset.ts'
 import CommentDrawer from './CommentDrawer.vue'
 import type { CommentTarget } from '../comments/useComments.ts'
@@ -37,7 +42,7 @@ const pageIndex = ref<number>(0)
 // 默认用上下滑动
 const readingMode = ref<ReadingMode>('scroll')
 const opening = ref<boolean>(false)
-const preparing = ref<boolean>(false)
+const { preparing, chapterFailed, blockNums, cancelChapter, loadChapter } = useChapterLoader(showError)
 /// 阅读器的收藏按钮只用来取初始状态，后续状态由 FavoriteButton 自己维护
 const isFavorite = ref<boolean>(false)
 /// 评论抽屉
@@ -50,10 +55,6 @@ const commentTarget = computed<CommentTarget | undefined>(() =>
 )
 
 let closed = true
-let chapterRequest = 0
-const blockNums = ref<number[]>([])
-const chapterFailed = ref(false)
-
 const scrollContainer = ref<HTMLElement>()
 // 滚动模式才接管滚轮：翻页模式的滚轮要留给翻页
 let lastFlipAt = 0
@@ -127,10 +128,12 @@ async function open() {
       ? await commands.openComicReader(props.comic)
       : await commands.openReaderById(props.comicId ?? 0)
 
-  // 本地目录里没有可读图片 / cbz（例如只导出过 PDF）：回落到在线，和手机端同一套判断
+  if (closed) return
+  // 目录已移动时按 ID 重新查找。损坏的 PDF 由用户选择是否在线阅读。
   if (result.status === 'error' && props.comic !== undefined) {
     console.error(result.error)
     result = await commands.openReaderById(props.comic.id)
+    if (closed) return
   }
 
   if (result.status === 'error') {
@@ -141,18 +144,13 @@ async function open() {
     return
   }
 
-  // 加载期间用户可能已经关掉阅读器，此时不能再往已释放的会话里写状态
-  if (closed) {
-    return
-  }
-
   readerComic.value = result.data
   restoreProgress()
 
   // 收藏状态：本地库存的 comic 自带；只传 comicId 时后台查一次，别挡住章节加载
   if (props.comic !== undefined) {
     isFavorite.value = props.comic.is_favorite
-  } else {
+  } else if (!result.data.chapters.some((chapter) => chapter.pdf || chapter.cbz)) {
     void commands.getComic(comicId.value).then((comicResult) => {
       if (comicResult.status === 'ok') {
         isFavorite.value = comicResult.data.is_favorite
@@ -160,9 +158,8 @@ async function open() {
     })
   }
 
-  const ready = await ensureChapterReady(chapterIndex.value)
   opening.value = false
-  if (!ready || closed) return
+  if (!(await loadChapter(currentChapter.value)) || closed) return
   saveProgress()
 
   await nextTick()
@@ -177,7 +174,7 @@ async function close() {
     return
   }
   closed = true
-  chapterRequest++
+  cancelChapter()
 
   readerComic.value = undefined
   chapterIndex.value = 0
@@ -185,49 +182,6 @@ async function close() {
   // 阅读窗口里换漫画会重建组件：新会话不能被旧实例的卸载清掉
   if (props.keepSessionOnUnmount !== true) {
     await commands.closeReader()
-  }
-}
-
-async function ensureChapterReady(index: number): Promise<boolean> {
-  const request = ++chapterRequest
-  const chapter = chapters.value[index]
-  blockNums.value = []
-  chapterFailed.value = false
-  preparing.value = false
-  if (!chapter) return false
-  if (!chapter.online) return true
-
-  preparing.value = true
-  let ready = false
-  try {
-    if (!chapter.pageCount) {
-      const pages = await commands.prepareReaderChapter(chapter.token)
-      if (request !== chapterRequest) return false
-      if (pages.status === 'error') {
-        showError(pages.error)
-        return false
-      }
-      chapter.pageCount = pages.data
-    }
-    // 重访已有页数的章节也需要重新取得对应的切图信息。
-    const blocks = await commands.readerPageBlockNums(chapter.token)
-    if (request !== chapterRequest) return false
-    if (blocks.status === 'error') {
-      showError(blocks.error)
-      return false
-    }
-    if (blocks.data.length !== chapter.pageCount) return false
-    blockNums.value = blocks.data
-    ready = true
-    return true
-  } catch (error) {
-    console.error(error)
-    return false
-  } finally {
-    if (request === chapterRequest) {
-      chapterFailed.value = !ready
-      preparing.value = false
-    }
   }
 }
 
@@ -289,6 +243,12 @@ function goToPage(index: number) {
   })
 }
 
+function readOnline(chapter: PdfChapter, token: number) {
+  if (closed || currentChapter.value !== chapter || (!chapter.pdf && !chapter.cbz)) return
+  Object.assign(chapter, { token, online: true, pdf: false, cbz: false, ratios: [], pageCount: 0 })
+  void goToChapter(chapterIndex.value)
+}
+
 async function goToChapter(index: number) {
   const count = chapters.value.length
   if (count === 0) {
@@ -298,7 +258,7 @@ async function goToChapter(index: number) {
   chapterIndex.value = Math.min(Math.max(index, 0), count - 1)
   pageIndex.value = 0
 
-  if (!(await ensureChapterReady(chapterIndex.value)) || closed) return
+  if (!(await loadChapter(currentChapter.value)) || closed) return
 
   saveProgress()
 
@@ -350,44 +310,21 @@ function currentPageElement(): HTMLElement | null {
   return container.querySelector<HTMLElement>(`[data-page-index="${pageIndex.value}"]`)
 }
 
-/// 宽度变化前的滚动锚点：记下当前页在容器里的位置和页内偏移
-interface ScrollAnchor {
-  pageTop: number
-  pageHeight: number
-  scrollTop: number
-}
+const viewportWidth = ref(0)
+watch(scrollContainer, (container, _, cleanup) => {
+  if (!container) return
+  const resize = () => { viewportWidth.value = container.clientWidth }
+  const observer = new ResizeObserver(resize)
+  observer.observe(container)
+  resize()
+  cleanup(() => observer.disconnect())
+})
 
-function captureScrollAnchor(): ScrollAnchor | undefined {
-  const container = scrollContainer.value
-  if (container === undefined) {
-    return undefined
-  }
-  const page = currentPageElement()
-  if (page === null) {
-    return undefined
-  }
-  return { pageTop: page.offsetTop, pageHeight: page.offsetHeight, scrollTop: container.scrollTop }
-}
-
-/// 宽度变化后（nextTick 等布局完成）按比例还原滚动位置，让同一条缝停在屏幕原位：
-/// newScrollTop = newPageTop + (oldScrollTop - oldPageTop) / oldPageHeight * newPageHeight
-async function keepScrollAnchor(before: ScrollAnchor | undefined) {
-  if (before === undefined) {
-    return
-  }
-
-  await nextTick()
-
-  const container = scrollContainer.value
-  const page = currentPageElement()
-  if (container === undefined || page === null) {
-    return
-  }
-
-  container.scrollTop =
-    before.pageHeight === 0
-      ? page.offsetTop
-      : page.offsetTop + ((before.scrollTop - before.pageTop) / before.pageHeight) * page.offsetHeight
+function preservePosition() {
+  if (readingMode.value !== 'scroll') return
+  const restore = captureAnchor(scrollContainer.value)
+  // 子组件在发出 resizing 后才切换到真实尺寸。
+  if (restore) queueMicrotask(() => void nextTick(restore))
 }
 
 // ---------- 交互 ----------
@@ -457,7 +394,7 @@ function onKeydown(event: KeyboardEvent) {
     event.ctrlKey ||
     event.metaKey ||
     commentDrawerShowing.value ||
-    document.querySelector('.n-base-select-menu, .n-modal-mask') ||
+    hasVisibleOverlay() ||
     (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]'))
   ) {
     return
@@ -523,9 +460,7 @@ const { readerWidth, rulerLeft, rulerRight, syncHandleLeft, startWidthDrag } = u
 
 // 拖刻度尺改宽度：每页跟着变矮，总高度变短，scrollTop 不动内容却换了位置。
 // watch 默认 pre flush：回调执行时 DOM 还是旧宽度，量的正是变化前的值
-watch(readerWidth, () => {
-  void keepScrollAnchor(captureScrollAnchor())
-})
+watch([readerWidth, viewportWidth], preservePosition)
 
 watch(readingMode, () => void nextTick(syncHandleLeft))
 // 章节切换后图片才渲染出来，宽度这时才量得准
@@ -533,7 +468,16 @@ watch(pageUrls, () => {
   void nextTick(syncHandleLeft)
 })
 
+function mouseBack(event: MouseEvent) {
+  if (event.button !== 3) return
+  event.preventDefault()
+  if (commentDrawerShowing.value) commentDrawerShowing.value = false
+  else if (hasVisibleOverlay()) dismissOverlay()
+  else showing.value = false
+}
+
 onMounted(() => {
+  window.addEventListener('mouseup', mouseBack)
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('resize', syncHandleLeft)
   syncHandleLeft()
@@ -541,6 +485,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(scrollRaf)
+  window.removeEventListener('mouseup', mouseBack)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', syncHandleLeft)
   // 组件卸载（例如上层把 v-if 关掉）也要释放缓存
@@ -659,7 +604,7 @@ onBeforeUnmount(() => {
     <!-- 阅读区：外层只负责给把手定位，本身不滚动 -->
     <div class="relative flex-1 min-h-0 flex flex-col">
       <div
-        ref="scrollContainer"
+        ref="scrollContainer" style="overflow-anchor: none"
         class="flex-1 overflow-auto bg-white relative"
         :class="readingMode === 'paged' ? 'flex items-center justify-center' : 'flex flex-col items-center'"
         @wheel="onWheel"
@@ -671,6 +616,7 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <n-button v-else-if="chapterFailed" @click="goToChapter(chapterIndex)">{{ t('common.retry') }}</n-button>
+        <PdfFailure v-else-if="(currentChapter?.pdf || currentChapter?.cbz) && !pageCount" class="py-20" :chapter="currentChapter" @online="readOnline" />
         <div v-else-if="pageCount === 0" class="text-gray-500 py-20">{{ t('reader.noImages') }}</div>
 
         <!-- 左右翻页：只渲染当前页 -->
@@ -684,7 +630,11 @@ onBeforeUnmount(() => {
             current
             :index="pageIndex"
             :paged-width="readerWidth"
-            @ready="syncHandleLeft" />
+            @ready="syncHandleLeft">
+              <template v-if="(currentChapter?.pdf || currentChapter?.cbz)" #failure>
+                <PdfFailure :chapter="currentChapter" @online="readOnline" />
+              </template>
+            </ReaderPage>
           <!-- 左右点击区 -->
           <div class="absolute inset-y-0 left-0 w-1/4 cursor-w-resize" @click="prevPage" />
           <div class="absolute inset-y-0 right-0 w-1/4 cursor-e-resize" @click="nextPage" />
@@ -700,13 +650,19 @@ onBeforeUnmount(() => {
             :data-page-index="index"
             data-content-edge
             class="mx-auto relative w-full shrink-0"
-            :style="{ width: readerWidth + '%' }">
+            :style="{ width: viewportWidth ? viewportWidth * readerWidth / 100 + 'px' : readerWidth + '%' }">
             <ReaderPage
+              :ratio="currentChapter?.ratios?.[index]"
+              @resizing="preservePosition"
               :src="url"
               :blocks="blockNums[index] ?? 0"
               :current="index === pageIndex"
               :nearby="Math.abs(index - pageIndex) <= 2"
-              :index="index" />
+              :index="index">
+              <template v-if="(currentChapter?.pdf || currentChapter?.cbz)" #failure>
+                <PdfFailure :chapter="currentChapter" @online="readOnline" />
+              </template>
+            </ReaderPage>
           </div>
         </template>
       </div>

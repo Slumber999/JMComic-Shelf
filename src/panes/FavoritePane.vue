@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { removeTemporaryWithUndo, useUndoMessage } from '../useUndoMessage.ts'
 import { enqueuePdf } from '../pdfTasks.ts'
 import { useFavoriteGroups, type FavoriteGroupMeta } from '../mobile/useFavoriteGroups.ts'
 
@@ -29,11 +30,13 @@ import {
 import ComicCard from '../components/ComicCard.vue'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
 import { useStore } from '../store.ts'
+import { useFavoriteRequests } from '../favoriteFolders.ts'
 import { PhArrowClockwise, PhDownloadSimple, PhFileZip, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { useI18n } from '../i18n.ts'
 import { tagExpandLabel, useTagCloudPaging } from '../tagCloudPaging.ts'
 import { hideRareTags, RARE_TAG_MIN_COUNT } from '../hideRareTags.ts'
 
+const showUndo = useUndoMessage()
 const store = useStore()
 const { t } = useI18n()
 
@@ -47,6 +50,7 @@ const sortOptions = computed<SelectProps['options']>(() => [
 const sortSelected = ref<FavoriteSort>('FavoriteTime')
 const pageSelected = ref<number>(1)
 const folderIdSelected = ref<number>(0)
+const favoriteRequest = useFavoriteRequests(() => folderIdSelected.value)
 const listRef = ref<HTMLElement>()
 
 // 多选：选中集合与分页无关，跨页保留
@@ -55,6 +59,7 @@ const selectedCount = computed(() => selectedIds.value.size)
 
 const busy = ref<boolean>(false)
 const loading = ref(false)
+const loadFailed = ref(false)
 
 /// 展示层每页 40 条（卡片模式）
 const PAGE_SIZE = 40
@@ -242,26 +247,6 @@ const folderOptions = computed<SelectProps['options']>(() => [
   })),
 ])
 
-watch(
-  () => store.userProfile,
-  async () => {
-    if (store.userProfile === undefined) {
-      store.getFavoriteResult = undefined
-      selectedIds.value.clear()
-      clearIndexSearch()
-      return
-    }
-    await getFavourite(0, 1, 'FavoriteTime')
-    // 换账号就是另一份索引文件，缓存、关键词和标签都要重来
-    clearIndexSearch()
-    await loadFavoritesIndex()
-    if (favoritesIndex.value !== null) {
-      await loadFavoriteTags()
-    }
-  },
-  { immediate: true },
-)
-
 async function getFavourite(folderId: number, page: number, sort: FavoriteSort) {
   if (store.userProfile === undefined) {
     return
@@ -269,18 +254,32 @@ async function getFavourite(folderId: number, page: number, sort: FavoriteSort) 
   folderIdSelected.value = folderId
   sortSelected.value = sort
   pageSelected.value = page
+  const current = favoriteRequest('list')
   loading.value = true
+  loadFailed.value = false
   // 一页 40 条 = 服务端两页（每页约 20 条）：两页并发发出，再按页序拼起来
   const firstServerPage = (page - 1) * SERVER_PAGES_PER_PAGE + 1
-  const results = await Promise.all(
-    Array.from({ length: SERVER_PAGES_PER_PAGE }, (_, index) =>
-      commands.getFavoriteFolder(folderId, firstServerPage + index, sort),
-    ),
-  )
-  loading.value = false
+  let results
+  try {
+    results = await Promise.all(
+      Array.from({ length: SERVER_PAGES_PER_PAGE }, (_, index) =>
+        commands.getFavoriteFolder(folderId, firstServerPage + index, sort),
+      ),
+    )
+  } catch (error) {
+    if (current()) {
+      loadFailed.value = true
+      message.error(String(error))
+    }
+    return false
+  } finally {
+    if (current()) loading.value = false
+  }
+  if (!current()) return false
   const pages: GetFavoriteResult[] = []
   for (const result of results) {
     if (result.status === 'error') {
+      loadFailed.value = true
       console.error(result.error)
       showError(result.error)
       return
@@ -297,11 +296,12 @@ async function getFavourite(folderId: number, page: number, sort: FavoriteSort) 
     .filter((comic) => (seenIds.has(comic.id) ? false : (seenIds.add(comic.id), true)))
   // count 仍是服务端的每页条数（索引规模估算要用它），只有 list 是合并后的
   store.getFavoriteResult = { ...firstPage, list }
+  return true
 }
 
 /// 换页/换筛选：取完数据后把列表滚回顶部
 async function changePage(page: number) {
-  await getFavourite(folderIdSelected.value, page, sortSelected.value)
+  if (!(await getFavourite(folderIdSelected.value, page, sortSelected.value))) return
   await nextTick()
   scrollListToTop(listRef.value)
 }
@@ -309,23 +309,27 @@ async function changePage(page: number) {
 /// 换收藏夹/排序：索引缓存、关键词和标签一起作废，再读一次新收藏夹的
 async function changeFilter(folderId: number, sort: FavoriteSort) {
   endPicking()
-  await getFavourite(folderId, 1, sort)
   clearIndexSearch()
+  if (!(await getFavourite(folderId, 1, sort))) return false
+  const current = favoriteRequest()
   await loadFavoritesIndex()
+  if (!current()) return false
   if (favoritesIndex.value !== null) {
     await loadFavoriteTags()
   }
   await nextTick()
+  if (!current()) return false
   scrollListToTop(listRef.value)
+  return true
 }
 
 /// 收藏状态变化后刷新：保持当前收藏夹、排序与页码，别把用户踢回第一页
 async function refreshFavourite() {
-  await getFavourite(folderIdSelected.value, pageSelected.value, sortSelected.value)
+  if (!(await getFavourite(folderIdSelected.value, pageSelected.value, sortSelected.value))) return
 
   // 本页最后一条被取消收藏时页码会越界，退回最后一页
   if (favoritePageCount.value > 0 && pageSelected.value > favoritePageCount.value) {
-    await getFavourite(folderIdSelected.value, favoritePageCount.value, sortSelected.value)
+    if (!(await getFavourite(folderIdSelected.value, favoritePageCount.value, sortSelected.value))) return
   }
 
   // 在本应用里取消收藏会立刻从索引移除，缓存跟着读一次本地文件
@@ -342,19 +346,16 @@ async function syncFavoriteFolder() {
 
   syncing.value = true
   try {
-    const syncResult = await commands.syncFavoriteFolder()
-    if (syncResult.status === 'error') {
-      console.error(syncResult.error)
-      showError(syncResult.error)
-      return
-    }
-    await changeFilter(0, 'FavoriteTime')
+    // 直接重新读取服务端列表，刷新不应改变账号的收藏状态。
+    if (!(await changeFilter(0, 'FavoriteTime'))) return
+    const syncedFolder = favoriteRequest()
     message.success(t('favorite.synced'))
 
     if (!indexExisted) {
       return
     }
     const indexResult = await commands.updateFavoritesIndex(folderId)
+    if (!syncedFolder()) return
     if (indexResult.status === 'error') {
       console.error(indexResult.error)
       showError(indexResult.error)
@@ -372,12 +373,22 @@ async function loadFavoritesIndex() {
   if (store.userProfile === undefined) {
     return
   }
-  favoritesIndex.value = await commands.getFavoritesIndex(folderIdSelected.value)
+  const current = favoriteRequest('index')
+  const index = await commands.getFavoritesIndex(folderIdSelected.value)
+  if (current()) favoritesIndex.value = index
+}
+
+async function retryFavoritePage() {
+  if (!(await getFavourite(folderIdSelected.value, pageSelected.value, sortSelected.value))) return
+  await loadFavoritesIndex()
+  if (favoritesIndex.value) await loadFavoriteTags()
 }
 
 /// 读标签快照：纯本地读缓存文件，不发请求
 async function loadFavoriteTags() {
+  const current = favoriteRequest('tags')
   const snapshot = await commands.getFavoritesTags(folderIdSelected.value)
+  if (!current()) return
   favoriteTags.value = snapshot.tags
   comicTags.value = new Map(snapshot.comics.map((comic) => [comic.id, comic.tags]))
   tagTotal.value = snapshot.total
@@ -533,6 +544,7 @@ async function runTagCheck() {
   if (tagChecking.value) {
     return
   }
+  const current = favoriteRequest()
   tagChecking.value = true
   try {
     let budget = TAG_CHECK_BUDGET
@@ -542,6 +554,7 @@ async function runTagCheck() {
         break
       }
       const result = await commands.fetchComicTags(ids, ids.length)
+      if (!current()) return
       budget -= ids.length
       if (result.status === 'error') {
         console.error(result.error)
@@ -575,12 +588,14 @@ const indexEstimate = computed(() => {
 const indexPromptDismissed = new Set<number>()
 
 async function onSearchFocus() {
+  const current = favoriteRequest()
   if (indexBuilding.value) {
     return
   }
   if (favoritesIndex.value === null) {
     // 配置页可能刚建过，先读一次本地文件再决定要不要提示
     await loadFavoritesIndex()
+    if (!current()) return
   }
   if (favoritesIndex.value !== null) {
     return
@@ -601,16 +616,20 @@ async function onSearchFocus() {
       ]),
     positiveText: t('favorite.index.buildConfirm'),
     negativeText: t('common.cancel'),
-    onPositiveClick: () => void buildFavoritesIndex(),
+    onPositiveClick: () => {
+      if (current()) void buildFavoritesIndex()
+    },
     onNegativeClick: () => indexPromptDismissed.add(folderIdSelected.value),
   })
 }
 
 /// 全量建立索引：过程里搜索框转圈，结果用 message 报
 async function buildFavoritesIndex() {
+  const current = favoriteRequest()
   indexBuilding.value = true
   try {
     const result = await commands.buildFavoritesIndex(folderIdSelected.value)
+    if (!current()) return
     if (result.status === 'error') {
       showError(result.error)
       return
@@ -659,9 +678,10 @@ async function handleAction(key: string) {
     message.info(t('exportProgress.pdfQueued'))
     selectedIds.value.clear()
     const results = await Promise.all(jobs)
-    const failed = results.filter(result => result.status === 'error').length
+    const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
+    const completed = results.filter(result => result.status === 'ok').length
     if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
-    else message.success(t('mobile.pdfExported', { count: jobs.length }))
+    else if (completed) message.success(t('mobile.pdfExported', { count: completed }))
   } else if (key === 'export-cbz') {
     await exportCbz()
   }
@@ -727,9 +747,9 @@ const {
   findFavoriteGroup,
   createFavoriteGroup,
   addComicsToGroup,
-  removeComicsFromGroup,
+  removeMembersWithUndo,
   renameFavoriteGroup,
-  deleteFavoriteGroup,
+  removeGroupWithUndo,
 } = useFavoriteGroups()
 const localFolder = ref<string>()
 const localGroup = computed(() => (localFolder.value ? findFavoriteGroup(localFolder.value) : undefined))
@@ -816,7 +836,8 @@ function deleteGroup() {
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      deleteFavoriteGroup(group.id)
+      const undo = removeGroupWithUndo(group.id)
+      if (undo) showUndo(t('favorite.groups.deleted', { name: group.name }), undo)
       switchLocal(undefined)
     },
   })
@@ -844,8 +865,16 @@ watch([() => store.currentTabName, () => store.tempFavoritesRevision], ([tab]) =
   if (tab === 'favorite' && localFolder.value === 'temp') void refreshTemporary()
 })
 watch(
-  () => store.userProfile,
-  () => switchLocal(undefined),
+  () => store.userProfile?.uid,
+  (uid) => {
+    store.getFavoriteResult = undefined
+    switchLocal(undefined)
+    tagsExpanded.value = loading.value = loadFailed.value = false
+    indexPromptDismissed.clear()
+    if (uid) void changeFilter(0, 'FavoriteTime')
+    else clearIndexSearch()
+  },
+  { immediate: true, flush: 'sync' },
 )
 function selectVisible() {
   picking.value = true
@@ -862,15 +891,39 @@ function choose(comic: Pick<ComicInFavorite, 'id' | 'author' | 'name'>, multi: b
   if (!selectedIds.value.size) return endPicking()
   savedMeta.set(comic.id, { name: comic.name, author: comic.author })
 }
+async function removeFromTemporary() {
+  if (busy.value || !selectedIds.value.size) return
+  busy.value = true
+  try {
+    const {count,undo} = await removeTemporaryWithUndo([...selectedIds.value])
+    if (localFolder.value === 'temp') endPicking()
+    if (count) showUndo(t('favorite.unfavorited', {count}), undo)
+  } catch (error) {
+    console.error(error)
+    message.error(t('favorite.failedCount', { count: selectedIds.value.size }))
+  } finally {
+    busy.value = false
+  }
+}
 function removeFromGroup() {
   if (!localGroup.value) return
-  removeComicsFromGroup(localGroup.value.id, [...selectedIds.value])
+  const count = selectedIds.value.size
+  const undo = removeMembersWithUndo(localGroup.value.id, [...selectedIds.value])
+  if (undo) showUndo(t('favorite.groups.removeDone', { count }), undo)
   endPicking()
 }
+defineExpose({
+  back() {
+    if (picking.value) endPicking()
+    else if (localFolder.value) switchLocal()
+    else return false
+    return true
+  },
+})
 </script>
 
 <template>
-  <div class="h-full flex flex-col gap-2" @keydown.esc="endPicking" @click.self="endPicking">
+  <div class="h-full flex flex-col gap-2" @click.self="endPicking">
     <div class="fav-tools">
       <template v-if="picking">
         <b>{{ t('favorite.selected', { count: selectedCount }) }}</b>
@@ -884,6 +937,9 @@ function removeFromGroup() {
         <n-dropdown trigger="click" :options="addMenu" @select="addToGroup">
           <n-button size="small" :disabled="!selectedCount">{{ t('favorite.groups.addTo') }}</n-button>
         </n-dropdown>
+        <n-button v-if="localFolder === 'temp'" size="small" :disabled="!selectedCount || busy" @click="removeFromTemporary">
+          {{ t('favorite.unfavorite') }}
+        </n-button>
         <n-button v-if="localGroup" size="small" :disabled="!selectedCount" @click="removeFromGroup">
           {{ t('favorite.groups.removeSelected') }}
         </n-button>
@@ -1089,10 +1145,13 @@ function removeFromGroup() {
         <loading-spinner :size="14" />
         <span class="text-sm text-gray-500">{{ t('favorite.loadingFolder') }}</span>
       </div>
+      <div v-else-if="loadFailed" class="text-center py-10">
+        <n-button size="small" @click="retryFavoritePage">{{ t('common.retry') }}</n-button>
+      </div>
 
       <div
         ref="listRef"
-        v-if="!loading && store.getFavoriteResult !== undefined"
+        v-if="!loading && !loadFailed && store.getFavoriteResult !== undefined"
         class="overflow-auto box-border px-2 comic-grid"
         @click.self="endPicking">
         <ComicCard

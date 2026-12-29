@@ -15,8 +15,7 @@ use crate::{
     config::ExportSkipMode,
     events::ExportCbzEvent,
     export::{
-        chapter_export_path, get_downloaded_chapters, get_downloaded_chapters_by_ids,
-        get_image_paths,
+        chapter_export_path, get_image_paths,
         manager::{ExportTask, ExportTaskState},
         CbzErrorEventGuard, ComicExportLockGuard, ExportFormat,
     },
@@ -46,35 +45,12 @@ pub fn cbz(
         comic_id,
     };
 
-    let downloaded_chapters = get_downloaded_chapters(&comic.chapter_infos);
-
-    cbz_internal(app, comic, downloaded_chapters, task, skip_mode)
-}
-
-#[allow(clippy::cast_possible_wrap)]
-#[allow(clippy::cast_possible_truncation)]
-#[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
-pub fn cbz_chapters(
-    app: &AppHandle,
-    comic: &Comic,
-    chapter_ids: Vec<i64>,
-    task: &Arc<ExportTask>,
-    skip_mode: ExportSkipMode,
-) -> eyre::Result<()> {
-    let comic_id = comic.id;
-    let comic_title = &comic.name;
-    let export_lock = app.get_export_lock().inner().clone();
-
-    if !export_lock.try_acquire(comic_id) {
-        return Err(eyre!("漫画`{comic_title}`正在导出，请稍后再试"));
-    }
-
-    let _guard = ComicExportLockGuard {
-        lock: export_lock.clone(),
-        comic_id,
-    };
-
-    let downloaded_chapters = get_downloaded_chapters_by_ids(&comic.chapter_infos, &chapter_ids);
+    let downloaded_chapters = comic
+        .chapter_infos
+        .iter()
+        .filter(|chapter| chapter.is_downloaded == Some(true) && task.includes(chapter.chapter_id))
+        .cloned()
+        .collect();
     cbz_internal(app, comic, downloaded_chapters, task, skip_mode)
 }
 
@@ -89,6 +65,7 @@ fn cbz_internal(
     task: &Arc<ExportTask>,
     skip_mode: ExportSkipMode,
 ) -> eyre::Result<()> {
+    eyre::ensure!(!downloaded_chapters.is_empty(), "没有可导出的已下载章节");
     let total_chapters = u32::try_from(downloaded_chapters.len()).unwrap_or(u32::MAX);
     // 生成格式化的xml
     let cfg = yaserde::ser::Config {
@@ -128,7 +105,7 @@ fn cbz_internal(
         tracing::error!(err_title, message);
     }
     // 导出目录内容变了，本地库索引（本地标签云等）要重建
-    crate::local_index::invalidate();
+    crate::local_index::changed(&comic_export_dir);
     // 先把封面拷贝到导出目录(如果有)；根目录也放一份，本地库存封面和下载目录保持一致
     if let Err(err) = copy_cover(comic, &cbz_export_dir) {
         let err_title = "将封面拷贝到导出目录失败";
@@ -195,8 +172,7 @@ fn cbz_internal(
             zip_writer
                 .start_file(
                     "ComicInfo.xml",
-                    SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Stored),
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
                 )
                 .wrap_err(format!("在`{}`创建`ComicInfo.xml`失败", tmp_path.display()))?;
             zip_writer
@@ -213,6 +189,7 @@ fn cbz_internal(
                 chapter_download_dir.display()
             ))?;
 
+            eyre::ensure!(!image_paths.is_empty(), "章节中没有可导出的图片");
             for image_path in image_paths {
                 let filename = image_path
                     .file_name()
@@ -239,19 +216,7 @@ fn cbz_internal(
                 .finish()
                 .wrap_err(format!("关闭`{}`失败", tmp_path.display()))?;
 
-            // Windows 上 rename 不覆盖已存在的目标
-            if zip_path.exists() {
-                std::fs::remove_file(&zip_path).wrap_err(format!(
-                    "删除旧的cbz`{}`失败",
-                    zip_path.display()
-                ))?;
-            }
-            std::fs::rename(&tmp_path, &zip_path).wrap_err(format!(
-                "将`{}`重命名为`{}`失败",
-                tmp_path.display(),
-                zip_path.display()
-            ))?;
-            Ok(())
+            super::publish_export(&tmp_path, &zip_path)
         })();
         // 失败时清掉临时文件，别把垃圾留在导出目录里
         if write_result.is_err() {
@@ -299,10 +264,7 @@ fn cbz_internal(
 }
 
 /// 把漫画的封面写进 cbz：命名 0000_ 保证排在第一张，比例与原图一致
-fn write_cover_entry(
-    zip_writer: &mut ZipWriter<std::fs::File>,
-    comic: &Comic,
-) -> eyre::Result<()> {
+fn write_cover_entry(zip_writer: &mut ZipWriter<std::fs::File>, comic: &Comic) -> eyre::Result<()> {
     let cover = comic.get_cover_path().wrap_err("获取封面路径失败")?;
     if !cover.is_file() {
         return Ok(());

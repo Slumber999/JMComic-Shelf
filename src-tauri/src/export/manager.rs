@@ -8,7 +8,7 @@
 //! - 退出软件时全部暂停并存盘，下次启动恢复成暂停状态，由用户手动继续
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -18,7 +18,7 @@ use std::{
 };
 
 use eyre::eyre;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
@@ -53,6 +53,9 @@ pub struct ExportTaskRecord {
     pub comic_id: i64,
     pub comic_title: String,
     pub kind: ExportTaskKind,
+    /// 旧版本的任务无选章记录，按整本恢复。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_ids: Option<HashSet<i64>>,
     pub state: ExportTaskState,
     pub done: u32,
     pub total: u32,
@@ -68,6 +71,7 @@ pub struct ExportTask {
     pub comic_id: i64,
     pub comic_title: String,
     pub kind: ExportTaskKind,
+    pub chapter_ids: Option<HashSet<i64>>,
     pub comic_export_dir: PathBuf,
     state_sender: watch::Sender<ExportTaskState>,
     delete_sender: watch::Sender<bool>,
@@ -76,6 +80,12 @@ pub struct ExportTask {
 }
 
 impl ExportTask {
+    pub fn includes(&self, chapter_id: i64) -> bool {
+        self.chapter_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&chapter_id))
+    }
+
     pub fn state(&self) -> ExportTaskState {
         *self.state_sender.borrow()
     }
@@ -117,6 +127,7 @@ impl ExportTask {
             comic_id: self.comic_id,
             comic_title: self.comic_title.clone(),
             kind: self.kind,
+            chapter_ids: self.chapter_ids.clone(),
             state: self.state(),
             done: self.done(),
             total: self.total(),
@@ -147,6 +158,7 @@ impl ExportTask {
 pub struct ExportManager {
     pub app: AppHandle,
     pub tasks: RwLock<HashMap<String, Arc<ExportTask>>>,
+    save_lock: Mutex<()>,
 }
 
 impl ExportManager {
@@ -154,6 +166,7 @@ impl ExportManager {
         Self {
             app: app.clone(),
             tasks: RwLock::new(HashMap::new()),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -164,13 +177,14 @@ impl ExportManager {
     /// 创建一个导出任务（状态为 Exporting）
     pub fn create_task(
         &self,
-        uuid: String,
         comic_id: i64,
         comic_title: String,
         kind: ExportTaskKind,
         total: u32,
         comic_export_dir: PathBuf,
+        chapter_ids: Option<HashSet<i64>>,
     ) -> Arc<ExportTask> {
+        let uuid = uuid::Uuid::new_v4().to_string();
         let (state_sender, _) = watch::channel(ExportTaskState::Exporting);
         let (delete_sender, _) = watch::channel(false);
 
@@ -181,6 +195,7 @@ impl ExportManager {
             comic_title,
             kind,
             comic_export_dir,
+            chapter_ids,
             state_sender,
             delete_sender,
             done: AtomicU32::new(0),
@@ -203,7 +218,8 @@ impl ExportManager {
             task
         };
 
-        task.delete_sender.send_replace(delete_files);
+        // 仅移除任务也应停止后台写入，删除文件由独立选项决定。
+        task.delete_sender.send_replace(true);
 
         if delete_files {
             delete_dir(&task.comic_export_dir);
@@ -215,7 +231,7 @@ impl ExportManager {
         .emit(&self.app);
 
         self.save_tasks();
-        crate::local_index::invalidate();
+        crate::local_index::changed(&task.comic_export_dir);
 
         Ok(())
     }
@@ -226,7 +242,8 @@ impl ExportManager {
 
         for task in tasks {
             if task.state() == ExportTaskState::Exporting {
-                task.set_state(ExportTaskState::Paused);
+                task.state_sender.send_replace(ExportTaskState::Paused);
+                task.emit_state_event();
             }
         }
 
@@ -244,6 +261,7 @@ impl ExportManager {
     }
 
     fn save_tasks_inner(&self) -> eyre::Result<()> {
+        let _guard = self.save_lock.lock();
         let records: Vec<ExportTaskRecord> = {
             let tasks = self.tasks.read();
             tasks
@@ -255,7 +273,7 @@ impl ExportManager {
 
         let tasks_file = self.tasks_file_path()?;
         let json = serde_json::to_string_pretty(&records)?;
-        std::fs::write(&tasks_file, json).map_err(eyre::Report::from)?;
+        crate::utils::write_file_atomic(&tasks_file, &json)?;
 
         Ok(())
     }
@@ -301,6 +319,7 @@ impl ExportManager {
                 comic_title: record.comic_title,
                 kind: record.kind,
                 comic_export_dir: record.comic_export_dir,
+                chapter_ids: record.chapter_ids,
                 state_sender,
                 delete_sender,
                 done: AtomicU32::new(record.done),
@@ -349,4 +368,18 @@ fn delete_dir(dir: &std::path::Path) {
     } else {
         tracing::info!(path = %dir.display(), "已删除导出文件");
     }
+}
+
+#[test]
+fn selection_roundtrips_and_legacy_tasks_still_load() -> eyre::Result<()> {
+    let legacy = serde_json::json!({
+        "uuid": "test", "comicId": 1, "comicTitle": "title", "kind": "CbzDirect",
+        "state": "Paused", "done": 1, "total": 2, "comicExportDir": "book", "updatedAt": 1
+    });
+    let mut task: ExportTaskRecord = serde_json::from_value(legacy)?;
+    assert!(task.chapter_ids.is_none());
+    task.chapter_ids = Some(HashSet::from([10, 12]));
+    let restored: ExportTaskRecord = serde_json::from_slice(&serde_json::to_vec(&task)?)?;
+    assert_eq!(restored.chapter_ids, task.chapter_ids);
+    Ok(())
 }

@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import type { SearchSort } from '../../../bindings.ts'
 import { useI18n } from '../../../i18n.ts'
+import { usePageLayer } from '../../useNavStack.ts'
 
 /// 结果态的筛选行：排序对所有列表生效，年月只对关键词搜索生效（timeEnabled 由外壳给）
 const props = defineProps<{
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const timeOpen = ref(false)
+usePageLayer(timeOpen)
 const currentYear = new Date().getFullYear()
 
 const sortOptions = computed<{ value: SearchSort; label: string }[]>(() => [

@@ -123,7 +123,7 @@ function openTagMenu(tag: string, event: MouseEvent) {
   cancelTagPress()
   if (held || tagLibrary.panel) return
   held = true
-  tagLibrary.panel = { kind: 'quick', tag, x: event.clientX, y: event.clientY }
+  tagLibrary.openQuick(tag, event)
 }
 function startTagPress(tag: string, event: PointerEvent) {
   cancelTagPress()
@@ -135,6 +135,27 @@ function startTagPress(tag: string, event: PointerEvent) {
 }
 function moveTagPress(event: PointerEvent) {
   if (pressTimer !== undefined && Math.hypot(event.clientX - originX, event.clientY - originY) > 10) cancelTagPress()
+}
+function tagEvents(name: string) {
+  return {
+    pointerdown: (event: PointerEvent) => startTagPress(name, event),
+    pointermove: moveTagPress,
+    pointerup: cancelTagPress,
+    touchend: (event: TouchEvent) => {
+      // 长按松手后 WebView 会合成鼠标点击，导致刚弹出的菜单被当作外部点击关闭。
+      if (held && event.cancelable) event.preventDefault()
+    },
+    pointercancel: cancelTagPress,
+    pointerleave: cancelTagPress,
+    contextmenu: (event: MouseEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      openTagMenu(name, event)
+    },
+    click: (event: MouseEvent) => {
+      if (!held || event.detail === 0) emit('search', name)
+    },
+  }
 }
 onBeforeUnmount(cancelTagPress)
 watch(() => props.detail, cancelTagPress)
@@ -462,7 +483,7 @@ async function changePage(next: number) {
                 class="author-link"
                 type="button"
                 :title="t('author.searchTitle', { name })"
-                @click="emit('search', name)">
+                v-on="tagEvents(name)">
                 {{ name }}
               </button>
               <span v-if="index < authorNames.length - 1"> / </span>
@@ -493,13 +514,7 @@ async function changePage(next: number) {
           class="tag"
           type="button"
           :title="t('tag.searchTitle', { name: tag })"
-          @pointerdown="startTagPress(tag, $event)"
-          @pointermove="moveTagPress"
-          @pointerup="cancelTagPress"
-          @pointercancel="cancelTagPress"
-          @pointerleave="cancelTagPress"
-          @contextmenu.prevent.stop="openTagMenu(tag, $event)"
-          @click="(!held || $event.detail === 0) && emit('search', tag)">
+          v-on="tagEvents(tag)">
           {{ tag }}
         </button>
         <button v-if="hiddenTagCount > 0" class="tag-toggle" type="button" @click="tagsExpanded = !tagsExpanded">
@@ -741,9 +756,12 @@ async function changePage(next: number) {
   font-size: 12px;
 }
 
+.author-link,
 .tag {
   user-select: none;
   -webkit-touch-callout: none;
+}
+.tag {
   padding: 3px 10px;
   border: 1px solid #ffe0c7;
   border-radius: 999px;

@@ -125,7 +125,7 @@ async function showComicDownloadDirInFileManager() {
     <template v-else>
       <div class="flex p-2 shrink-0">
         <img
-          class="w-24 h-34 rounded-md mr-3 object-cover shrink-0"
+          class="w-32 h-45 rounded-md mr-3 object-cover shrink-0"
           :src="localCoverUrl(store.pickedComic.id, store.pickedComic.comicDownloadDir)"
           alt=""
           referrerpolicy="no-referrer" />

@@ -1,4 +1,4 @@
-import { updatePdf } from './pdfTasks.ts'
+import { updatePdf, restorePdfTasks } from './pdfTasks.ts'
 import type { eventListeners } from './eventListeners.ts'
 import { commands, events } from './bindings.ts'
 import { useStore } from './store.ts'
@@ -10,6 +10,7 @@ import { t } from './i18n.ts'
 /// 各自挂载会重复注册，进度事件被处理两遍。
 export function startExportProgressListeners(listeners: ReturnType<typeof eventListeners>) {
   const store = useStore()
+  restorePdfTasks()
   const progresses = store.exportProgresses
 
   /// 导出完成后，把漫画在「章节详情 / 本地库存」里的已导出标记同步一下

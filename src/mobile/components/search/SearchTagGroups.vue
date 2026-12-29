@@ -7,19 +7,22 @@ import { useI18n } from '../../../i18n.ts'
 const { t } = useI18n()
 const { editingTags, removeFavoriteTag, library } = useTagManagement()
 
-defineProps<{
+withDefaults(defineProps<{
+  sections?: string[]
   blocks: TagBlock[]
   favoriteTags: string[]
   localTags: LocalTag[]
   selected: string[]
   emptyText: string
   clearText?: string
-}>()
+}>(), { sections: () => ['officialTags', 'savedTags', 'localTags'] })
 const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
 </script>
 
 <template>
   <div class="tag-groups">
+    <template v-for="section in sections" :key="section">
+    <template v-if="section === 'officialTags'">
     <div v-for="block in blocks" :key="block.title" class="tag-group">
       <span class="tag-group-title">{{ block.title }}</span>
       <div class="tag-list">
@@ -35,7 +38,8 @@ const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
       </div>
     </div>
     <p v-if="blocks.every((block) => block.content.length === 0)" class="tag-empty">{{ emptyText }}</p>
-    <div v-if="favoriteTags.length > 0" class="tag-group">
+    </template>
+    <div v-else-if="section === 'savedTags' && favoriteTags.length > 0" class="tag-group">
       <FavoriteTagLabel v-model="editingTags" class="tag-group-title" />
       <div class="tag-list">
         <button
@@ -50,7 +54,7 @@ const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
         </button>
       </div>
     </div>
-    <div v-if="localTags.length > 0" class="tag-group">
+    <div v-else-if="section === 'localTags' && localTags.length > 0" class="tag-group">
       <span class="tag-group-title">{{ t('downloaded.localTags') }}</span>
       <div class="tag-list">
         <button
@@ -64,6 +68,8 @@ const emit = defineEmits<{ select: [tag: string]; clear: [] }>()
         </button>
       </div>
     </div>
+    <slot v-else :name="section" />
+    </template>
     <div v-if="clearText !== undefined && selected.length > 0" class="tag-actions">
       <button class="tag-clear" type="button" @click="emit('clear')">{{ clearText }}</button>
     </div>

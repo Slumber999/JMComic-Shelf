@@ -1,11 +1,11 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { Ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { InjectionKey, Ref } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { Comic, NovelMeta } from '../bindings.ts'
 import { resetSearchMode, searchIsActive } from './searchMode.ts'
 import { exitSelection, selectionActive } from './selectionMode.ts'
 
-/// 菜单只列根屏；评论 / 详情 / 设置都是 push 进来的层级页
+/// 菜单只列根屏，历史、任务和详情等由根屏压入。
 /// 详情用一个屏：目标是漫画还是小说由 ScreenTarget 决定，外壳据此选渲染哪个详情
 export type MobileScreen =
   | 'search'
@@ -51,59 +51,48 @@ export interface NavEntry {
 
 const EXIT_HINT_MS = 2000
 
-// ---------- 浮层层栈（纯内存） ----------
-interface OverlayLayer {
-  close: () => void
-}
-
-const overlayLayers: OverlayLayer[] = []
-
-function openOverlayLayer(close: () => void) {
-  overlayLayers.push({ close })
-}
-
-function closeTopOverlay(after?: () => void) {
-  const layer = overlayLayers.pop()
-  if (layer === undefined) {
-    after?.()
-    return
-  }
-  layer.close()
-  after?.()
-}
-
-export function useOverlayLayer(showing: Ref<boolean>) {
-  let attached = false
-
+// 每层只注销自己。下层先卸载、关闭后再打开另一层时，不会误关栈顶。
+const overlays: Array<() => void> = []
+const inlinePanels: Array<() => void> = []
+export const screenActiveKey: InjectionKey<Ref<boolean>> = Symbol('screen-active')
+function registerLayer(stack: Array<() => void>, showing: Ref<boolean>, close: () => void) {
   watch(
     showing,
-    (value) => {
-      if (value) {
-        if (!attached) {
-          attached = true
-          openOverlayLayer(() => {
-            attached = false
-            showing.value = false
-          })
-        }
-        return
-      }
-      if (!attached) {
-        return
-      }
-      attached = false
-      closeTopOverlay()
+    (visible, _, cleanup) => {
+      if (!visible) return
+      const layer = () => close()
+      stack.push(layer)
+      cleanup(() => {
+        const index = stack.indexOf(layer)
+        if (index >= 0) stack.splice(index, 1)
+      })
     },
-    { flush: 'sync' },
+    { flush: 'sync', immediate: true },
   )
+}
 
-  onBeforeUnmount(() => {
-    if (!attached) {
-      return
-    }
-    attached = false
-    closeTopOverlay()
-  })
+export function useOverlayLayer(
+  showing: Ref<boolean>,
+  close = () => {
+    showing.value = false
+  },
+) {
+  registerLayer(overlays, showing, close)
+}
+
+// 分组和筛选等随页面停留在后台。仅当前层级的页面能消费返回键。
+export function usePageLayer(
+  showing: Ref<boolean>,
+  close = () => {
+    showing.value = false
+  },
+) {
+  const active = inject(screenActiveKey, ref(true))
+  registerLayer(
+    inlinePanels,
+    computed(() => active.value && showing.value),
+    close,
+  )
 }
 
 export function useNavStack(root: MobileScreen = 'search') {
@@ -154,15 +143,8 @@ export function useNavStack(root: MobileScreen = 'search') {
   }
 
   function pop() {
-    handleBack()
-  }
-
-  function pushOverlay(close: () => void) {
-    openOverlayLayer(close)
-  }
-
-  function closeOverlay(after?: () => void) {
-    closeTopOverlay(after)
+    clearExitHint()
+    if (stack.value.length > 1) stack.value = stack.value.slice(0, -1)
   }
 
   async function exitApp() {
@@ -177,9 +159,9 @@ export function useNavStack(root: MobileScreen = 'search') {
 
   /// 唯一的返回入口：Android 原生通过 window.__jmBack() 调进来
   function handleBack() {
-    if (overlayLayers.length > 0) {
+    if (overlays.length) {
       clearExitHint()
-      closeTopOverlay()
+      overlays[overlays.length - 1]()
       return
     }
     if (selectionActive(current.value)) {
@@ -187,9 +169,13 @@ export function useNavStack(root: MobileScreen = 'search') {
       exitSelection(current.value)
       return
     }
-    if (stack.value.length > 1) {
+    if (inlinePanels.length) {
       clearExitHint()
-      stack.value = stack.value.slice(0, -1)
+      inlinePanels[inlinePanels.length - 1]()
+      return
+    }
+    if (stack.value.length > 1) {
+      pop()
       return
     }
     if (current.value !== root) {
@@ -236,7 +222,5 @@ export function useNavStack(root: MobileScreen = 'search') {
     push,
     replace,
     pop,
-    pushOverlay,
-    closeOverlay,
   }
 }

@@ -473,7 +473,10 @@ test('小说设置容忍损坏的缓存，切换主题并保存字号和行距',
   }
 })
 
-for (const [platform, size, buffered] of [['桌面', 40, true], ['移动', 15, false]]) {
+for (const [platform, size, buffered] of [
+  ['桌面', 40, true],
+  ['移动', 15, false],
+]) {
   test(platform + '全站评论跳过重复批次，连续五批无新增暂停，手动继续并重试失败页', async (t) => {
     setActivePinia(createPinia())
     const { commands } = await load('bindings')
@@ -503,7 +506,10 @@ for (const [platform, size, buffered] of [['桌面', 40, true], ['移动', 15, f
       await feed.loadMore()
       assert.deepEqual(calls.slice(-3), [9, 9, 10])
       assert.equal(feed.hasMore.value, false)
-      assert.deepEqual(feed.comments.value.map((item) => item.CID), ['1', '2', '3'])
+      assert.deepEqual(
+        feed.comments.value.map((item) => item.CID),
+        ['1', '2', '3'],
+      )
     } finally {
       scope.stop()
     }
@@ -520,9 +526,14 @@ test('桌面评论回放实测新增数，跨过第 19 到 21 页并保留末批
   let id = 0
   t.mock.method(commands, 'getComments', async (_, page) => {
     const count = fresh[page - 1]
-    const list = count === undefined ? [] : Array.from({ length: 30 }, (_, i) => ({
-      CID: String(i < count ? ++id : 1), AID: '2', content: 'test',
-    }))
+    const list =
+      count === undefined
+        ? []
+        : Array.from({ length: 30 }, (_, i) => ({
+            CID: String(i < count ? ++id : 1),
+            AID: '2',
+            content: 'test',
+          }))
     return { status: 'ok', data: { total: 5000, list } }
   })
   try {
@@ -551,7 +562,7 @@ test('收藏标签只提交变化，部分成功后按服务端结果重试，�
   t.mock.method(commands, 'updateFavoriteTags', async (tags, add) => {
     writes.push([tags, add])
     if (add) remote.push(tags[0])
-    else remote = remote.filter(tag => !tags.includes(tag))
+    else remote = remote.filter((tag) => !tags.includes(tag))
     return { status: 'ok', data: null }
   })
   await Promise.all([library.load(), library.load()])
@@ -559,7 +570,11 @@ test('收藏标签只提交变化，部分成功后按服务端结果重试，�
   assert.equal(await library.save(['校园', '音乐', '绘画'], ['旅行', '日常']), false)
   assert.deepEqual(library.tags, ['校园', '音乐'])
   assert.equal(await library.save(['音乐', '绘画'], ['旅行']), true)
-  assert.deepEqual(writes, [[['旅行', '日常'], false], [['音乐', '绘画'], true], [['绘画'], true]])
+  assert.deepEqual(writes, [
+    [['旅行', '日常'], false],
+    [['音乐', '绘画'], true],
+    [['绘画'], true],
+  ])
   assert.deepEqual(library.tags, ['校园', '音乐', '绘画'])
 })
 
@@ -572,17 +587,341 @@ test('切换账号取消旧的标签操作，延迟响应不会污染新账号',
   const store = useStore()
   store.userProfile = { uid: 'a' }
   const library = useTagLibrary()
-  t.mock.method(commands, 'getFavoriteTags', async () => ({status:'ok',data:[store.userProfile.uid]}))
+  t.mock.method(commands, 'getFavoriteTags', async () => ({ status: 'ok', data: [store.userProfile.uid] }))
   let finish
-  const write = t.mock.method(commands, 'updateFavoriteTags', () => new Promise(resolve => { finish = resolve }))
+  const write = t.mock.method(
+    commands,
+    'updateFavoriteTags',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+  )
   await library.load()
-  library.panel = {kind:'picker',comicId:42}
+  library.panel = { kind: 'picker', comicId: 42 }
   const saving = library.save(['new'], ['a'])
-  store.userProfile = {uid:'b'}
+  store.userProfile = { uid: 'b' }
   await library.load()
-  finish({status:'ok',data:null})
+  finish({ status: 'ok', data: null })
   assert.equal(await saving, false)
   assert.equal(write.mock.callCount(), 1)
   assert.deepEqual(library.tags, ['b'])
   assert.equal(library.panel, undefined)
+})
+
+test('章节响应乱序和关闭时，只有当前请求能提交页数、切图参数和加载状态', async (t) => {
+  const { commands } = await load('bindings')
+  const { useChapterLoader } = await load('reader/useChapterLoader')
+  const pending = new Map()
+  t.mock.method(commands, 'readerPageBlockNums', (token) => new Promise((resolve) => pending.set(token, resolve)))
+  const loader = useChapterLoader(assert.fail)
+  const chapter = (token) => ({ online: true, pageCount: 1, token })
+  const first = loader.loadChapter(chapter(1))
+  const second = loader.loadChapter(chapter(2))
+  pending.get(1)({ status: 'ok', data: [4] })
+  assert.equal(await first, false)
+  assert.equal(loader.preparing.value, true)
+  assert.deepEqual(loader.blockNums.value, [])
+  pending.get(2)({ status: 'ok', data: [6] })
+  assert.equal(await second, true)
+  assert.deepEqual(loader.blockNums.value, [6])
+  const third = loader.loadChapter(chapter(3))
+  loader.cancelChapter()
+  pending.get(3)({ status: 'ok', data: [8] })
+  assert.equal(await third, false)
+  assert.deepEqual(loader.blockNums.value, [])
+  assert.equal(loader.chapterFailed.value, false)
+  assert.equal(loader.preparing.value, false)
+})
+
+test('准备章节失败或切图参数不全不推进阅读，重试成功及离线章节可读', async (t) => {
+  const { commands } = await load('bindings')
+  const { useChapterLoader } = await load('reader/useChapterLoader')
+  let attempt = 0
+  const prepare = t.mock.method(commands, 'prepareReaderChapter', async () => ({
+    status: 'ok',
+    data: ++attempt === 1 ? 0 : 2,
+  }))
+  const blocks = t.mock.method(commands, 'readerPageBlockNums', async () => ({
+    status: 'ok',
+    data: attempt === 2 ? [4] : [4, 8],
+  }))
+  const loader = useChapterLoader(assert.fail, 0)
+  const chapter = { online: true, pageCount: 0, token: 1 }
+  assert.equal(await loader.loadChapter(chapter), false)
+  assert.equal(chapter.pageCount, 0)
+  assert.equal(loader.chapterFailed.value, true)
+  assert.equal(prepare.mock.callCount(), 2)
+  assert.equal(await loader.loadChapter(chapter), true)
+  assert.equal(chapter.pageCount, 2)
+  assert.deepEqual(loader.blockNums.value, [4, 8])
+  assert.equal(loader.chapterFailed.value, false)
+  assert.equal(await loader.loadChapter({ online: false, pageCount: 2, token: 2 }), true)
+  assert.deepEqual(loader.blockNums.value, [])
+  assert.equal(blocks.mock.callCount(), 2)
+})
+
+test('同一页反复进入预绘范围只绘制一次，切换图片或画布被释放后重绘', async () => {
+  const { drawPageBlocks, isPageDrawn } = await load('reader/pageBlocks')
+  let draws = 0
+  const image = { naturalWidth: 40, naturalHeight: 21, src: 'a' }
+  const canvas = { getContext: () => ({ drawImage: () => draws++ }) }
+  assert.equal(isPageDrawn(image, canvas, 2), false)
+  for (let i = 0; i < 5; i++) assert.equal(drawPageBlocks(image, canvas, 2), true)
+  assert.equal(draws, 2)
+  image.src = 'b'
+  assert.equal(isPageDrawn(image, canvas, 2), false)
+  drawPageBlocks(image, canvas, 2)
+  canvas.width = 0
+  drawPageBlocks(image, canvas, 2)
+  assert.equal(draws, 6)
+})
+
+test('小说搜索只提交最新响应，重试保留关键词，清空和离开后旧结果无效', async (t) => {
+  const { commands } = await load('bindings')
+  const { useNovelList } = await load('panes/useNovelList')
+  const pending = []
+  const ok = (name) => ({ status: 'ok', data: { list: [{ name }], total: 1 } })
+  t.mock.method(commands, 'searchNovels', (query) => new Promise((resolve) => pending.push({ query, resolve })))
+  t.mock.method(commands, 'getNovelList', async () => ok('首页'))
+  const scope = effectScope()
+  const list = scope.run(() => useNovelList())
+  list.keyword.value = '旧'
+  const first = list.search()
+  list.keyword.value = '新'
+  const second = list.search()
+  pending[0].resolve(ok('旧'))
+  assert.equal(await first, false)
+  assert.equal(list.loading.value, true)
+  pending[1].resolve(ok('新'))
+  assert.equal(await second, true)
+  list.keyword.value = '未提交'
+  const refresh = list.refresh()
+  assert.equal(pending[2].query, '新')
+  await list.clearSearch()
+  pending[2].resolve(ok('新'))
+  assert.equal(await refresh, false)
+  assert.equal(list.novels.value[0].name, '首页')
+  list.keyword.value = '退出'
+  const last = list.search()
+  scope.stop()
+  pending[3].resolve(ok('退出'))
+  assert.equal(await last, false)
+  assert.equal(list.novels.value[0].name, '首页')
+})
+
+test('立体书架仅预取焦点附近，循环边界不重复，少量藏书不绕回', async () => {
+  const { coverWindow } = await load('mobile/components/shelf/geometry')
+  const books = Array.from({ length: 10000 }, (_, id) => ({ id }))
+  const window = coverWindow(books, 0, 16, true)
+  assert.equal(window.size, 33)
+  assert.deepEqual([...window.keys()].slice(0, 5), [0, 1, 9999, 2, 9998])
+  assert.deepEqual([...coverWindow(books.slice(0, 4), 0, 2, false).keys()], [0, 1, 2])
+  assert.equal(coverWindow(books.slice(0, 12), -3, 16, true).size, 12)
+  assert.equal(coverWindow([], 0, 16, true).size, 0)
+})
+
+test('主页面保留全部入口，阅读器允许隐藏全部按钮，分类忽略无效项并追加新项', async () => {
+  const { arrange, defaults } = await load('mobile/layoutPreferences')
+  const layout = {
+    pages: { order: ['settings', 'settings', 'gone'], hidden: ['search'] },
+    readerRail: { order: [], hidden: ['catalog', 'comments', 'prev', 'next'] },
+    readerTools: { order: [], hidden: ['back', 'hand', 'favorite'] },
+    categories: { order: ['b', 'gone', 'a'], hidden: ['a', 'gone'] },
+  }
+  assert.deepEqual(arrange('pages', layout).visible, ['settings', ...defaults.pages.slice(0, 4)])
+  assert.deepEqual(arrange('readerRail', layout).visible, [])
+  assert.deepEqual(arrange('readerTools', layout).visible, [])
+  assert.deepEqual(arrange('categories', layout, ['a', 'b', 'c']).visible, ['b', 'c'])
+})
+
+test('布局草稿独立于已保存设置，保存失败不改变运行中的顺序', async () => {
+  const { saveLayout, layoutDraft, visibleItems } = await load('mobile/layoutPreferences')
+  const original = layoutDraft()
+  const setItem = localStorage.setItem
+  try {
+    saveLayout({ categories: { order: ['b', 'a'], hidden: ['a'] } })
+    const draft = layoutDraft()
+    draft.categories.hidden.push('b')
+    assert.deepEqual(visibleItems('categories', ['a', 'b']), ['b'])
+    localStorage.setItem = () => {
+      throw new Error('full')
+    }
+    assert.throws(() => saveLayout(draft), /full/)
+    assert.deepEqual(visibleItems('categories', ['a', 'b']), ['b'])
+  } finally {
+    localStorage.setItem = setItem
+    saveLayout(original)
+  }
+})
+
+test('返回和目录跨栏后仍可隐藏和恢复', async () => {
+  const { readerRows, moveReaderItem, arrange, divider } = await load('mobile/layoutPreferences')
+  const layout = { readerRail: { order: [], hidden: ['comments'] } }
+  for (const id of ['prev', 'catalog', 'next']) moveReaderItem(layout, id, readerRows(layout).visible.length - 1)
+  assert.deepEqual(arrange('readerRail', layout).visible, [])
+  assert.deepEqual(arrange('readerRail', layout).hidden, ['comments'])
+  assert.deepEqual(arrange('readerTools', layout).visible, ['back', 'favorite', 'hand', 'prev', 'catalog', 'next'])
+  layout.readerTools.hidden.push('catalog')
+  assert.deepEqual(arrange('readerTools', layout).hidden, ['catalog'])
+  for (const id of [...arrange('readerTools', layout).visible]) moveReaderItem(layout, id, 0)
+  layout.readerRail.hidden.push('back')
+  assert.deepEqual(arrange('readerTools', layout).visible, [])
+  assert.deepEqual(readerRows(layout).visible, ['next', 'prev', 'hand', 'favorite', divider])
+  assert.deepEqual(readerRows(layout).hidden, ['comments', 'back', 'catalog'])
+  layout.readerRail.hidden = ['comments']
+  layout.readerTools.hidden = []
+  assert.deepEqual(readerRows(layout).visible, ['next', 'prev', 'hand', 'favorite', 'back', divider, 'catalog'])
+})
+
+test('滚动锚点保留缩放后的页内位置，切章后旧锚点失效', async () => {
+  const { captureAnchor } = await load('reader/scrollAnchor')
+  const container = { scrollTop: 1000, clientHeight: 500 }
+  const layer = { children: [] }
+  const page = {
+    offsetTop: 500,
+    offsetHeight: 400,
+    dataset: { pageIndex: '1' },
+    parentElement: layer,
+    isConnected: true,
+  }
+  layer.children.push({ offsetTop: 0 }, page)
+  const restore = captureAnchor(container, layer, 2, -200)
+  page.offsetTop = 730
+  page.offsetHeight = 600
+  restore()
+  assert.equal(container.scrollTop, 1660)
+  page.isConnected = false
+  container.scrollTop = 0
+  restore()
+  assert.equal(container.scrollTop, 0)
+})
+
+test('搜索首页默认隐藏个人记录，允许排序、隐藏和恢复', async () => {
+  const { arrange } = await load('mobile/layoutPreferences')
+  assert.deepEqual(arrange('home', {}).visible, ['officialTags', 'savedTags', 'localTags'])
+  const layout = { home: { order: ['recent', 'history', 'savedTags'], hidden: ['officialTags', 'history'] } }
+  assert.deepEqual(arrange('home', layout).visible, ['recent', 'savedTags', 'localTags'])
+  layout.home.hidden = []
+  assert.deepEqual(arrange('home', layout).visible, ['recent', 'history', 'savedTags', 'officialTags', 'localTags'])
+})
+
+test('PDF 分章中断后只继续剩余章节，排队任务允许直接取消', async (t) => {
+  setActivePinia(createPinia())
+  const { commands } = await load('bindings')
+  const { useStore } = await load('store')
+  const { enqueuePdf, updatePdf, resumePdf, pausePdf, deletePdf } = await load('pdfTasks')
+  const rows = useStore().exportProgresses
+  const calls = []
+  let interrupt, started
+  const ready = new Promise((resolve) => {
+    started = resolve
+  })
+  t.mock.method(commands, 'interruptPdf', async () => {
+    interrupt({ status: 'error', error: { message: 'stopped' } })
+    return true
+  })
+  t.mock.method(commands, 'exportComicPdf', async (id, source, ids, split, uuid) => {
+    calls.push([...ids])
+    if (calls.length > 1) return { status: 'ok', data: ['chapter.pdf'] }
+    updatePdf(rows, { event: 'CreateStart', data: { uuid, total: 2, comicTitle: 'book' } })
+    updatePdf(rows, { event: 'SplitPlan', data: { uuid, chapterIds: [40, 30] } })
+    updatePdf(rows, { event: 'CreateProgress', data: { uuid, current: 1 } })
+    started(uuid)
+    return new Promise((resolve) => {
+      interrupt = resolve
+    })
+  })
+  const opts = { ids: [30, 40], source: 'ExportDir', split: true }
+  const first = enqueuePdf({ id: 20, name: 'book' }, opts)
+  const second = enqueuePdf({ id: 21, name: 'other' }, opts)
+  const uuid = await ready
+  pausePdf(uuid)
+  assert.equal(rows.get(uuid).state, 'Paused')
+  const other = Array.from(rows.keys()).find((id) => id !== uuid)
+  deletePdf(other)
+  assert.equal((await second).error.code, 'pdf_cancelled')
+  assert.deepEqual(JSON.parse(data.get('pdf:queue:v1')).find((plan) => plan.uuid === uuid).remaining, [30])
+  resumePdf(uuid)
+  assert.equal((await first).status, 'ok')
+  assert.deepEqual(calls, [[30, 40], [30]])
+  assert.equal(rows.get(uuid).state, 'End')
+})
+
+test('重启后 PDF 任务保持暂停，恢复时沿用来源、分章方式和已发布进度', async (t) => {
+  setActivePinia(createPinia())
+  const { commands } = await load('bindings')
+  const { useStore } = await load('store')
+  const { restorePdfTasks, resumePdf } = await server.ssrLoadModule('/src/pdfTasks.ts?restart')
+  const plan = {
+    id: 31,
+    uuid: 'pdf-300-2',
+    name: '恢复测试',
+    source: 'ExportDir',
+    split: true,
+    ids: [1, 5],
+    remaining: [5],
+    total: 2,
+    current: 1,
+  }
+  data.set('pdf:queue:v1', JSON.stringify([null, plan]))
+  const publish = t.mock.method(commands, 'exportComicPdf', async () => ({ status: 'ok', data: ['done.pdf'] }))
+  restorePdfTasks()
+  const row = useStore().exportProgresses.get(plan.uuid)
+  assert.equal(row.state, 'Paused')
+  assert.equal(row.percentage, 50)
+  assert.equal(publish.mock.callCount(), 0)
+  resumePdf(plan.uuid)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(publish.mock.calls[0].arguments, [31, 'ExportDir', [5], true, plan.uuid])
+  assert.equal(row.state, 'End')
+  assert.deepEqual(JSON.parse(data.get('pdf:queue:v1')), [])
+})
+
+test('分组撤销恢复顺序和元数据，保留之后加入的漫画', async () => {
+  const { useFavoriteGroups } = await load('mobile/useFavoriteGroups')
+  const api = useFavoriteGroups()
+  const group = api.createFavoriteGroup('撤销测试', [4, 8, 9], { 8: { name: '八', author: '甲' } })
+  const undo = api.removeMembersWithUndo(group.id, [8])
+  api.addComicsToGroup(group.id, [12])
+  assert.equal(undo(), true)
+  assert.deepEqual(api.findFavoriteGroup(group.id).comicIds, [4, 8, 9, 12])
+  assert.equal(api.findFavoriteGroup(group.id).meta[8].name, '八')
+  const restore = api.removeGroupWithUndo(group.id)
+  assert.equal(restore(), true)
+  assert.equal(restore(), false)
+  api.deleteFavoriteGroup(group.id)
+})
+
+test('收藏标签按单个作者显示，去重并保留只有作者的漫画', async () => {
+  const { tagPickerGroups } = await load('search/useFavoriteTags')
+  assert.deepEqual(tagPickerGroups(['甲／乙', '甲，丙'], ['乙', ' 日常 ', '日常']).map(group => group.items), [
+    ['甲', '乙', '丙'],
+    ['日常'],
+  ])
+  assert.deepEqual(tagPickerGroups('甲 / 乙', []).map(group => group.items), [['甲', '乙']])
+  assert.deepEqual(tagPickerGroups([], ['校园']).map(group => group.items), [['校园']])
+  assert.deepEqual(tagPickerGroups([], []), [])
+})
+
+test('阅读器允许多个独立空白块，跨栏后可保存、删除，默认布局保持不变', async () => {
+  const { addReaderSpacer, removeReaderSpacer, moveReaderItem, readerRows, saveLayout, layoutDraft, visibleItems } =
+    await load('mobile/layoutPreferences')
+  const original = layoutDraft()
+  const layout = {}
+  try {
+    const first = addReaderSpacer(layout)
+    const second = addReaderSpacer(layout)
+    assert.notEqual(first, second)
+    moveReaderItem(layout, first, readerRows(layout).visible.length - 1)
+    saveLayout(layout)
+    assert.deepEqual(visibleItems('readerTools'), ['back', 'favorite', 'hand', first])
+    assert.deepEqual(visibleItems('readerRail'), ['prev', 'catalog', 'comments', 'next', second])
+    const edited = layoutDraft()
+    removeReaderSpacer(edited, first)
+    removeReaderSpacer(edited, second)
+    assert.deepEqual(readerRows(edited), readerRows({}))
+  } finally {
+    saveLayout(original)
+  }
 })

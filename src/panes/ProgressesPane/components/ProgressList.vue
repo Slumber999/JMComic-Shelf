@@ -1,4 +1,5 @@
 <script setup lang="tsx">
+import { pausePdf, resumePdf, deletePdf } from '../../../pdfTasks.ts'
 import { computed, defineComponent, nextTick, PropType, ref, watchEffect } from 'vue'
 import { showError } from '../../../errors.ts'
 import { SelectionArea } from '@viselect/vue'
@@ -163,7 +164,10 @@ async function resumeSelected() {
     }
   }
   for (const uuid of selectedUuids()) {
-    if (store.exportProgresses.get(uuid)?.exportType === 'pdf') continue
+    if (store.exportProgresses.get(uuid)?.exportType === 'pdf') {
+      resumePdf(uuid)
+      continue
+    }
     const state = store.exportProgresses.get(uuid)?.state
     if (state !== 'Paused' && state !== 'Error') continue
     const result = await commands.resumeExportTask(uuid)
@@ -191,7 +195,10 @@ async function pauseSelected() {
     }
   }
   for (const uuid of selectedUuids()) {
-    if (store.exportProgresses.get(uuid)?.exportType === 'pdf') continue
+    if (store.exportProgresses.get(uuid)?.exportType === 'pdf') {
+      pausePdf(uuid)
+      continue
+    }
     if (store.exportProgresses.get(uuid)?.state !== 'Processing') continue
     const result = await commands.pauseExportTask(uuid)
     if (result.status === 'error') {
@@ -217,7 +224,7 @@ async function deleteSelected(deleteFiles: boolean, chapterIds = selectedChapter
   for (const uuid of uuids) {
     const row = store.exportProgresses.get(uuid)
     if (row?.exportType === 'pdf') {
-      if (row.state !== 'Processing' && !deleteFiles) store.exportProgresses.delete(uuid)
+      if (!deleteFiles) deletePdf(uuid)
       continue
     }
     const result = await commands.deleteExportTask(uuid, deleteFiles)
@@ -280,7 +287,12 @@ async function changeState(key: string) {
 
   const uuid = key.slice(2)
   const exportProgress = store.exportProgresses.get(uuid)
-  if (exportProgress === undefined || exportProgress.exportType === 'pdf' || exportProgress.state === 'End') {
+  if (exportProgress === undefined || exportProgress.state === 'End') {
+    return
+  }
+  if (exportProgress.exportType === 'pdf') {
+    if (exportProgress.state === 'Processing') pausePdf(uuid)
+    else resumePdf(uuid)
     return
   }
   const result =
@@ -540,7 +552,7 @@ const ExportProgressCard = defineComponent({
             {props.p.comicTitle}
           </div>
           <span class="shrink-0 rounded bg-blue-1 px-1 text-xs text-blue-6">{props.p.exportType === 'pdf' ? 'PDF' : t('progressList.badgeExport')}</span>
-          {props.p.exportType !== 'pdf' && (props.p.state === 'Error' || props.p.state === 'Paused') && (
+          {(props.p.state === 'Error' || props.p.state === 'Paused') && (
             <NButton
               size="tiny"
               secondary

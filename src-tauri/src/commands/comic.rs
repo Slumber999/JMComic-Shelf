@@ -209,11 +209,7 @@ pub async fn search_novels(app: AppHandle, query: String) -> CommandResult<Novel
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(aid = aid))]
 pub async fn get_comic(app: AppHandle, aid: i64) -> CommandResult<Comic> {
-    // 点「去详情」的入口：进入/完成时间 + 线程名，卡顿时对着封面时间线看谁在等谁
-    let entered = crate::measure::enter("get_comic", &format!("aid={aid}"));
-    let result = get_comic_inner(app, aid).await;
-    crate::measure::finish("get_comic", entered, &format!("aid={aid}"));
-    result
+    get_comic_inner(app, aid).await
 }
 
 async fn get_comic_inner(app: AppHandle, aid: i64) -> CommandResult<Comic> {
@@ -221,13 +217,7 @@ async fn get_comic_inner(app: AppHandle, aid: i64) -> CommandResult<Comic> {
         .await
         .map_err(|err| CommandError::from("获取漫画信息失败", err))?;
 
-    // 详情页要显示「已导出」标记：按导出目录里真实的 cbz 文件补一次章节状态
-    if let Ok(export_dir) = comic.get_comic_export_dir(&app) {
-        if export_dir.is_dir() {
-            crate::commands::download::mark_exported_chapters(&mut comic, &export_dir, true);
-        }
-    }
-
+    crate::commands::download::refresh_export_status(&app, &mut comic);
     Ok(comic)
 }
 
@@ -296,7 +286,7 @@ pub async fn get_serialization(
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(comic_id = comic.id, comic_title = comic.name))]
 pub fn open_comic_reader(app: AppHandle, comic: Comic) -> CommandResult<ReaderComic> {
@@ -306,12 +296,24 @@ pub fn open_comic_reader(app: AppHandle, comic: Comic) -> CommandResult<ReaderCo
         .ok_or_eyre("`comic_download_dir`字段为`None`")
         .map_err(|err| CommandError::from("打开阅读器失败", err))?;
 
+    // 导出卡片也用 comic_download_dir 保存路径，不能把 pdf/ 误当成下载章节。
     let export_dir = local_index::export_comic_dir_and_name(&app, comic.id).map(|(dir, _)| dir);
+    let from_export = export_dir.as_ref() == Some(&comic_dir)
+        || comic_dir.join("pdf").is_dir()
+        || comic_dir.join("cbz").is_dir();
+    let (download_dir, export_dir) = if from_export {
+        (
+            local_index::comic_dir_and_name(&app, comic.id).map(|(dir, _)| dir),
+            Some(comic_dir),
+        )
+    } else {
+        (Some(comic_dir), export_dir)
+    };
     let state = app.state::<ReaderState>();
     let reader_comic = crate::reader::open_reader_mixed(
         &state,
         &comic,
-        Some(&comic_dir),
+        download_dir.as_deref(),
         export_dir.as_deref(),
     )
     .map_err(|err| CommandError::from("打开阅读器失败", err))?;
@@ -360,22 +362,17 @@ fn open_local_reader(app: &AppHandle, comic_id: i64) -> Option<ReaderComic> {
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(comic_id = comic_id))]
 pub async fn open_reader_by_id(app: AppHandle, comic_id: i64) -> CommandResult<ReaderComic> {
-    // 点「阅读」的入口：进入/完成时间 + 线程名，卡顿时对着封面时间线看谁在等谁
-    let entered = crate::measure::enter("open_reader_by_id", &format!("comic_id={comic_id}"));
-    let result = open_reader_by_id_inner(app, comic_id).await;
-    crate::measure::finish(
-        "open_reader_by_id",
-        entered,
-        &format!("comic_id={comic_id}"),
-    );
-    result
+    open_reader_by_id_inner(app, comic_id).await
 }
 
 async fn open_reader_by_id_inner(app: AppHandle, comic_id: i64) -> CommandResult<ReaderComic> {
     // 先查本地索引：已经下载 / 导出过的漫画直接开，不用先请求一次接口
     // （以前只查下载目录，只导出过 cbz 的漫画会白跑一次接口，离线时直接打不开）
     if let Some(reader_comic) = open_local_reader(&app, comic_id) {
-        tracing::debug!("阅读器打开成功(本地)，章节数={}", reader_comic.chapters.len());
+        tracing::debug!(
+            "阅读器打开成功(本地)，章节数={}",
+            reader_comic.chapters.len()
+        );
         return Ok(reader_comic);
     }
 
@@ -393,7 +390,10 @@ async fn open_reader_by_id_inner(app: AppHandle, comic_id: i64) -> CommandResult
             Some(&comic_dir),
             export_dir.as_deref(),
         ) {
-            tracing::debug!("阅读器打开成功(本地)，章节数={}", reader_comic.chapters.len());
+            tracing::debug!(
+                "阅读器打开成功(本地)，章节数={}",
+                reader_comic.chapters.len()
+            );
             return Ok(reader_comic);
         }
     }
@@ -413,7 +413,8 @@ async fn open_reader_by_id_inner(app: AppHandle, comic_id: i64) -> CommandResult
     }
 
     let state = app.state::<ReaderState>();
-    let reader_comic = crate::reader::open_reader_remote(&state, &comic.name, chapters);
+    let reader_comic =
+        crate::reader::open_reader_remote(&state, &comic.name, comic.author, chapters);
     tracing::debug!(
         "阅读器打开成功(在线)，章节数={}",
         reader_comic.chapters.len()
@@ -429,22 +430,29 @@ pub fn reader_page_block_nums(app: AppHandle, token: u32) -> CommandResult<Vec<u
     let state = app.state::<ReaderState>();
     Ok(crate::reader::page_block_nums(&state, token))
 }
+/// 仅在用户主动选择在线阅读时为损坏的章节分配新令牌，避免复用本地页缓存。
+#[tauri::command]
+#[specta::specta]
+pub fn reader_online_token(app: AppHandle, chapter_id: i64) -> CommandResult<u32> {
+    let state = app.state::<ReaderState>();
+    let reader = crate::reader::open_reader_remote(
+        &state,
+        "",
+        Vec::new(),
+        vec![(chapter_id, String::new())],
+    );
+    Ok(reader.chapters[0].token)
+}
+
 /// 准备在线章节（请求图片地址），返回页数
 #[tauri::command(async)]
 #[specta::specta]
 #[instrument(level = "error", skip_all, fields(token = token))]
 pub async fn prepare_reader_chapter(app: AppHandle, token: u32) -> CommandResult<usize> {
-    let entered = crate::measure::enter("prepare_reader_chapter", &format!("token={token}"));
     let state = app.state::<ReaderState>();
-    let result = crate::reader::prepare_chapter(&app, &state, token)
+    crate::reader::prepare_chapter(&app, &state, token)
         .await
-        .map_err(|err| CommandError::from("加载章节失败", err));
-    crate::measure::finish(
-        "prepare_reader_chapter",
-        entered,
-        &format!("token={token}"),
-    );
-    result
+        .map_err(|err| CommandError::from("加载章节失败", err))
 }
 
 #[allow(clippy::needless_pass_by_value)]

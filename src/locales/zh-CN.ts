@@ -1,4 +1,24 @@
 export default {
+  layout: {
+    spacer: '空白块', addSpace: '添加空白块', removeSpace: '删除空白块',
+    home: '搜索首页', officialTags: '官方标签', savedTags: '收藏标签', recent: '最近阅读',
+    homeHint: '拖动调整首页各区域的顺序。最近阅读取自本机记录，没有内容的区域自动收起。',
+    emptyHome: '所有区域已隐藏', drop: '拖到此处恢复', hiddenHint: '点按恢复，也可以拖回上方列表',
+    discardTitle: '放弃未保存的布局？', keepEditing: '继续编辑', discard: '放弃修改',
+    hiddenItem: '已隐藏「{name}」', movedTo: '已移至{area}',
+    title: '自定义布局', pages: '主页面', categories: '搜索分类', reader: '阅读器',
+    readerRail: '侧边栏', readerTools: '底部栏', preview: '实时预览', save: '完成',
+    reset: '恢复默认', hide: '隐藏', restore: '恢复', hidden: '已隐藏', drag: '拖动排序',
+    order: '显示顺序', empty: '分类栏已隐藏', error: '保存失败，请检查设备空间',
+    pagesHint: '拖动右侧手柄调整滑动顺序，快捷菜单会同步调整。',
+    categoriesPending: '同人、韩漫等分类会在搜索页加载后出现。若未出现，请在搜索页下拉刷新。',
+    categoriesHint: '拖动调整顺序，点减号隐藏。隐藏的分类可在下方恢复。',
+    readerHint: '拖动右侧手柄，跨过底部栏标题即可换栏。隐藏返回后，可用系统返回退出阅读器。左手模式下底栏顺序反转。',
+  },
+  undo: {
+    action: '撤销', done: '已撤销', failed: '未能还原，请检查当前内容',
+    history: '已删除搜索记录', historyAll: '已清空搜索历史',
+  },
   common: {
     loading: '加载中…',
     add: '添加',
@@ -700,6 +720,7 @@ export default {
     tabCompleted: '已完成',
   },
   tagPicker: {
+    authors: '作者',
     title: '收藏标签',
     remove: '取消收藏标签',
     copy: '复制标签',
@@ -784,6 +805,9 @@ export default {
     exporting: '导出中 {count}',
   },
   reader: {
+    pdfFailed: '本地 PDF 无法读取，文件可能已损坏或格式不受支持',
+    cbzFailed: '本地 CBZ 无法读取，文件可能已损坏',
+    pdfOnline: '在线阅读本章',
     chapterOption: '{index}. {title}({pages}页)',
     firstChapter: '已经是第一章',
     prevChapter: '上一章：{title}',

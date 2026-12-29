@@ -196,6 +196,42 @@ export function useFavoriteGroups() {
     return true
   }
 
+  function removeGroupWithUndo(id: string) {
+    const index = groups.value.findIndex((group) => group.id === id)
+    const removed = groups.value[index]
+    if (!removed || !deleteFavoriteGroup(id)) return
+    return () => {
+      if (findFavoriteGroup(id)) return false
+      groups.value.splice(index, 0, removed)
+      persist()
+      return true
+    }
+  }
+
+  function removeMembersWithUndo(id: string, comicIds: number[]) {
+    const before = findFavoriteGroup(id)
+    if (!before || !removeComicsFromGroup(id, comicIds)) return
+    const selected = new Set(comicIds)
+    return () => {
+      const current = findFavoriteGroup(id)
+      if (!current) return false
+      // 只恢复这次移除的条目，不覆盖之后的增删和标题修改。
+      const known = new Set(current.comicIds)
+      const restored = before.comicIds.filter((key) => selected.has(key) && !known.has(key))
+      if (!restored.length) return false
+      const meta = { ...current.meta }
+      const positions = new Map(before.comicIds.map((key, index) => [key, index]))
+      const ids = [...current.comicIds, ...restored]
+      ids.sort((a, b) => (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity))
+      for (const key of restored) {
+        if (before.meta[key]) meta[key] = before.meta[key]
+      }
+      groups.value = groups.value.map((group) => group.id === id ? { ...group, comicIds: ids, meta } : group)
+      persist()
+      return true
+    }
+  }
+
   /// 把漫画追加进分组：已在组内的跳过，返回实际加入和跳过的本数
   function addComicsToGroup(
     id: string,
@@ -260,6 +296,8 @@ export function useFavoriteGroups() {
     createFavoriteGroup,
     renameFavoriteGroup,
     deleteFavoriteGroup,
+    removeGroupWithUndo,
+    removeMembersWithUndo,
     addComicsToGroup,
     removeComicsFromGroup,
     setGroupMeta,

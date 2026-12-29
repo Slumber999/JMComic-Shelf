@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useStore } from '../store.ts'
 import { useI18n } from '../i18n.ts'
+import { useTagLibrary } from '../search/useFavoriteTags.ts'
 import { splitAuthorNames } from '../authorNames.ts'
 
 const { t } = useI18n()
@@ -18,6 +19,7 @@ const props = withDefaults(
 )
 
 const store = useStore()
+const tagLibrary = useTagLibrary()
 
 /// 作者字段可能是字符串（多个作者用 / 或 , 隔开）也可能是数组，统一拆成单个作者名
 const authors = computed(() => splitAuthorNames(props.author))
@@ -42,6 +44,7 @@ function searchAuthor(name: string, event: MouseEvent) {
       <span
         class="cursor-pointer transition-colors duration-200 hover:text-blue-5"
         :title="t('author.searchTitle', { name })"
+        @contextmenu="target === 'comic' && tagLibrary.openQuick(name, $event)"
         @click="(event) => searchAuthor(name, event)">
         {{ name }}
       </span>

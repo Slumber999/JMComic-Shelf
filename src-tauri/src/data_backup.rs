@@ -90,24 +90,27 @@ fn account_backups(app: &AppHandle) -> eyre::Result<(u64, Vec<AccountBackup>)> {
 }
 
 fn publish(app: &AppHandle, name: &str, bytes: &[u8]) -> eyre::Result<String> {
-    let path = std::env::temp_dir().join(name);
-    fs::write(&path, bytes).wrap_err("写入临时备份文件失败")?;
-    let path_text = path.to_string_lossy().to_string();
     #[cfg(target_os = "android")]
-    let published = crate::commands::zip_export::downloads::publish_to_downloads(&path, name, "禁漫书架");
+    let dir = app.path().app_data_dir()?.join("backups");
     #[cfg(not(target_os = "android"))]
-    let published = {
-        let dir = app.path().download_dir().wrap_err("获取系统下载目录失败")?;
-        fs::create_dir_all(&dir)?;
-        let target = dir.join(name);
-        fs::copy(&path, &target)?;
-        Some(target.to_string_lossy().to_string())
-    };
-    let result = published.unwrap_or_else(|| path_text.clone());
-    if result != path_text {
-        let _ = fs::remove_file(&path);
+    let dir = app.path().download_dir().wrap_err("获取系统下载目录失败")?;
+    fs::create_dir_all(&dir)?;
+    // 在目标目录内提交，写入失败时保留上一次导出的备份。
+    #[cfg(target_os = "android")]
+    let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4()));
+    #[cfg(not(target_os = "android"))]
+    let path = dir.join(name);
+    crate::utils::write_bytes_atomic(&path, bytes).wrap_err("写入备份文件失败")?;
+    #[cfg(target_os = "android")]
+    if let Some(published) = crate::commands::zip_export::downloads::publish_to_downloads(
+        &path, name, "禁漫书架",
+    ) {
+        if published != path.to_string_lossy() {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(published);
     }
-    Ok(result)
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]

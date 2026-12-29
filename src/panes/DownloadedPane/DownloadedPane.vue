@@ -153,7 +153,7 @@ function clearFilters() {
 }
 
 /// resetPage：换来源/切页签要回第一页；只是删掉一本时保持当前页码，免得跳回开头
-async function reloadComics(resetPage: boolean = true) {
+async function reloadComics(resetPage: boolean = true, force = false) {
   const seq = ++reloadSeq
   const source = store.localLibrarySource
   loading.value = true
@@ -161,7 +161,7 @@ async function reloadComics(resetPage: boolean = true) {
   const top = views[source].scroll
   clearChecked()
   try {
-    const comics = await commands.getLocalComics(source)
+    const comics = await commands.getLocalComics(source, force)
     if (seq !== reloadSeq || source !== store.localLibrarySource) return
     store.downloadedComics = comics
     if (resetPage) {
@@ -276,9 +276,11 @@ async function exportChecked(format: 'pdf' | 'cbz') {
     const jobs = comics.map(comic => enqueuePdf(comic, { source }))
     checkedIds.value.clear()
     message.info(t('exportProgress.pdfQueued'))
-    const failed = (await Promise.all(jobs)).filter(result => result.status === 'error').length
+    const results = await Promise.all(jobs)
+    const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
+    const completed = results.filter(result => result.status === 'ok').length
     if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
-    else message.success(t('desktop.finished'))
+    else if (completed) message.success(t('mobile.pdfExported', { count: completed }))
     return
   }
   exporting.value = true
@@ -320,7 +322,7 @@ async function checkUpdates() {
   const plans: { comic: Comic; ids: number[] }[] = []
   let failures = 0
   try {
-    const books = await commands.getLocalComics(source)
+    const books = await commands.getLocalComics(source, false)
     for (const book of books) {
       if (disposed || source !== store.localLibrarySource) return
       try {
@@ -386,10 +388,17 @@ async function checkUpdates() {
     checking.value = false
   }
 }
+defineExpose({
+  back() {
+    if (!picking.value) return false
+    clearChecked()
+    return true
+  },
+})
 </script>
 
 <template>
-  <div v-if="store.config !== undefined" class="h-full flex flex-col relative" @keydown.esc="clearChecked">
+  <div v-if="store.config !== undefined" class="h-full flex flex-col relative">
     <div class="library-tools">
       <div class="source-switch">
         <button type="button" :aria-pressed="!fromExportDir" @click="localLibrarySource = 'DownloadDir'">
@@ -408,7 +417,7 @@ async function checkUpdates() {
           @click="showCurrentDirInFileManager">
           <PhFolderOpen :size="18" />
         </n-button>
-        <n-button size="small" :disabled="loading" @click="reloadComics(false)">{{ t('common.refresh') }}</n-button>
+        <n-button size="small" :disabled="loading" @click="reloadComics(false, true)">{{ t('common.refresh') }}</n-button>
         <n-button size="small" :loading="checking" :disabled="loading" @click="checkUpdates">
           {{ t('desktop.check') }}{{ checking ? ' ' + checkedCount : '' }}
         </n-button>
@@ -501,14 +510,14 @@ async function checkUpdates() {
 
     <div v-else-if="scanFailed" class="flex flex-col gap-3 items-center py-12 text-sm text-gray-500">
       {{ t('desktop.scanFailed') }}
-      <n-button size="small" @click="reloadComics()">{{ t('common.retry') }}</n-button>
+      <n-button size="small" @click="reloadComics(true, true)">{{ t('common.retry') }}</n-button>
     </div>
     <div v-else-if="!filteredComics.length" class="flex flex-col gap-3 items-center py-12 text-sm text-gray-500">
       {{ store.downloadedComics.length ? t('desktop.noMatches') : t('downloaded.empty') }}
       <n-button v-if="query || selectedFilters.length" size="small" @click="clearFilters">
         {{ t('search.resetFilters') }}
       </n-button>
-      <n-button v-else size="small" @click="reloadComics()">{{ t('common.refresh') }}</n-button>
+      <n-button v-else size="small" @click="reloadComics(true, true)">{{ t('common.refresh') }}</n-button>
     </div>
     <div
       ref="listRef"

@@ -10,20 +10,20 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
 use crate::extensions::{AppHandleExt, WalkDirEntryExt};
 
-/// 快照最长有效期：即使某个改动点漏了 invalidate，最多 10 秒后也会自愈
-const SNAPSHOT_TTL: Duration = Duration::from_secs(10);
+/// 快照最长有效期：即使某个改动点漏了 invalidate，最多 60 秒后也会自愈
+const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
 
 /// 元数据里真正需要的字段；其它字段（章节表、相关推荐）反序列化时会被跳过，
 /// 比"先解析成 serde_json::Value 再取字段"快很多
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone)]
 struct MetadataLite {
     #[serde(default)]
     id: i64,
@@ -37,7 +37,6 @@ struct MetadataLite {
 struct Snapshot {
     download_dir: PathBuf,
     export_dir: PathBuf,
-    built_at: Instant,
     /// 下载目录里的元数据文件 + 修改时间（按修改时间倒序）
     download_metadata: Vec<(PathBuf, SystemTime)>,
     /// 漫画ID -> (漫画目录, 漫画名)
@@ -50,7 +49,23 @@ struct Snapshot {
     tags_by_id: HashMap<i64, Vec<String>>,
 }
 
-static SNAPSHOT: LazyLock<RwLock<Option<Arc<Snapshot>>>> = LazyLock::new(|| RwLock::new(None));
+#[derive(Serialize, Deserialize)]
+struct Record {
+    modified: SystemTime,
+    size: u64,
+    lite: MetadataLite,
+}
+
+#[derive(Default)]
+struct Index {
+    snapshot: Option<Arc<Snapshot>>,
+    records: HashMap<PathBuf, Record>,
+    dirty: HashSet<PathBuf>,
+    checked: Option<Instant>,
+    force: bool,
+}
+
+static INDEX: LazyLock<Mutex<Index>> = LazyLock::new(Default::default);
 
 /// 标签 + 出现次数（"我的口味"标签云用）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -60,43 +75,143 @@ pub struct LocalTag {
     pub count: u32,
 }
 
-/// 下载完成 / 删除 / 更新库存后调用，下一次访问会重建快照
 pub fn invalidate() {
-    *SNAPSHOT.write() = None;
+    INDEX.lock().force = true;
+}
+
+pub fn changed(dir: &Path) {
+    INDEX.lock().dirty.insert(dir.join("元数据.json"));
 }
 
 fn snapshot(app: &AppHandle) -> Arc<Snapshot> {
-    let (download_dir, export_dir) = {
+    let (download, export) = {
         let config = app.get_config();
         let config = config.read();
         (config.download_dir.clone(), config.export_dir.clone())
     };
-
-    if let Some(snapshot) = SNAPSHOT.read().as_ref() {
-        if snapshot.download_dir == download_dir
-            && snapshot.export_dir == export_dir
-            && snapshot.built_at.elapsed() < SNAPSHOT_TTL
+    let mut index = INDEX.lock();
+    let same = index
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| s.download_dir == download && s.export_dir == export);
+    let scan = !same || index.force || index.checked.is_none_or(|t| t.elapsed() >= SNAPSHOT_TTL);
+    if !scan && index.dirty.is_empty() {
+        return index.snapshot.as_ref().unwrap().clone();
+    }
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| dir.join("local-index-v1.json"));
+    if index.snapshot.is_none() && !index.force {
+        // 缓存只提供解析结果。可访问路径始终来自当前目录扫描。
+        if let Some(records) = cache
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         {
-            return Arc::clone(snapshot);
+            index.records = records;
         }
     }
-
-    let snapshot = Arc::new(build_snapshot(&download_dir, &export_dir));
-    *SNAPSHOT.write() = Some(Arc::clone(&snapshot));
-    snapshot
+    let mut updated = false;
+    if scan {
+        let mut previous = std::mem::take(&mut index.records);
+        for root in [&download, &export] {
+            for (path, modified) in collect_metadata_files(root) {
+                let Ok(meta) = path.metadata() else { continue };
+                let old = previous.remove(&path).filter(|item| {
+                    !index.force
+                        && !index.dirty.contains(&path)
+                        && item.modified == modified
+                        && item.size == meta.len()
+                });
+                if let Some(record) = old {
+                    index.records.insert(path, record);
+                } else if let Some(lite) = parse_metadata_lite(&path) {
+                    index.records.insert(
+                        path,
+                        Record {
+                            modified,
+                            size: meta.len(),
+                            lite,
+                        },
+                    );
+                    updated = true;
+                } else {
+                    updated = true;
+                }
+            }
+        }
+        updated |= !previous.is_empty() || index.force;
+        index.force = false;
+        index.checked = Some(Instant::now());
+        index.dirty.clear();
+    } else {
+        for path in std::mem::take(&mut index.dirty) {
+            if !path.starts_with(&download) && !path.starts_with(&export) {
+                continue;
+            }
+            if let Some(old) = index.records.get(&path) {
+                if path
+                    .metadata()
+                    .is_ok_and(|m| m.len() == old.size && m.modified().ok() == Some(old.modified))
+                {
+                    continue;
+                }
+            }
+            index.records.remove(&path);
+            updated = true;
+            if let Ok(meta) = path.metadata() {
+                if let Some(lite) = parse_metadata_lite(&path) {
+                    index.records.insert(
+                        path,
+                        Record {
+                            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                            size: meta.len(),
+                            lite,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if updated {
+        if let Some(path) = cache {
+            if let Ok(data) = serde_json::to_string(&index.records) {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(err) = crate::utils::write_file_atomic(&path, &data) {
+                    tracing::warn!("本地索引缓存写入失败: {err}");
+                }
+            }
+        }
+    }
+    if !same || updated {
+        index.snapshot = Some(Arc::new(build_snapshot(&download, &export, &index.records)));
+    }
+    index.snapshot.as_ref().unwrap().clone()
 }
 
-fn build_snapshot(download_dir: &Path, export_dir: &Path) -> Snapshot {
-    let mut download_metadata = collect_metadata_files(download_dir);
-    // 和 get_downloaded_comics 一样：修改时间最新的排在最前面
-    download_metadata.sort_by(|(_, a), (_, b)| b.cmp(a));
-
+fn build_snapshot(
+    download_dir: &Path,
+    export_dir: &Path,
+    records: &HashMap<PathBuf, Record>,
+) -> Snapshot {
+    let files = |root: &Path| {
+        let mut files: Vec<_> = records
+            .iter()
+            .filter(|(p, _)| p.starts_with(root))
+            .map(|(p, r)| (p.clone(), r.modified))
+            .collect();
+        files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        files
+    };
+    let download_metadata = files(download_dir);
     let mut dir_by_id: HashMap<i64, (PathBuf, String)> = HashMap::new();
     let mut download_tags: HashMap<i64, Vec<String>> = HashMap::new();
     for (path, _) in &download_metadata {
-        let Some(lite) = parse_metadata_lite(path) else {
-            continue;
-        };
+        let lite = &records[path].lite;
         let Some(dir) = path.parent() else {
             continue;
         };
@@ -104,23 +219,25 @@ fn build_snapshot(download_dir: &Path, export_dir: &Path) -> Snapshot {
         dir_by_id
             .entry(lite.id)
             .or_insert_with(|| (dir.to_path_buf(), lite.name.clone()));
-        download_tags.entry(lite.id).or_insert(lite.tags);
+        download_tags
+            .entry(lite.id)
+            .or_insert_with(|| lite.tags.clone());
     }
 
     // 导出目录：统计标签，同时记住每本漫画的目录（按漫画ID去重）
     let mut export_tags: HashMap<i64, Vec<String>> = HashMap::new();
     let mut export_dir_by_id: HashMap<i64, (PathBuf, String)> = HashMap::new();
-    for (path, _) in collect_metadata_files(export_dir) {
-        let Some(lite) = parse_metadata_lite(&path) else {
-            continue;
-        };
+    for (path, _) in files(export_dir) {
+        let lite = &records[&path].lite;
         let Some(dir) = path.parent() else {
             continue;
         };
         export_dir_by_id
             .entry(lite.id)
             .or_insert_with(|| (dir.to_path_buf(), lite.name.clone()));
-        export_tags.entry(lite.id).or_insert(lite.tags);
+        export_tags
+            .entry(lite.id)
+            .or_insert_with(|| lite.tags.clone());
     }
 
     // 标签云两个目录共用：按漫画ID合并，同一本两个目录都有也只算一次
@@ -132,7 +249,6 @@ fn build_snapshot(download_dir: &Path, export_dir: &Path) -> Snapshot {
     Snapshot {
         download_dir: download_dir.to_path_buf(),
         export_dir: export_dir.to_path_buf(),
-        built_at: Instant::now(),
         download_metadata,
         dir_by_id,
         export_dir_by_id,
@@ -279,9 +395,18 @@ mod tests {
         assert_eq!(
             tags,
             vec![
-                LocalTag { name: "A".to_string(), count: 3 },
-                LocalTag { name: "B".to_string(), count: 1 },
-                LocalTag { name: "C".to_string(), count: 1 },
+                LocalTag {
+                    name: "A".to_string(),
+                    count: 3
+                },
+                LocalTag {
+                    name: "B".to_string(),
+                    count: 1
+                },
+                LocalTag {
+                    name: "C".to_string(),
+                    count: 1
+                },
             ]
         );
     }

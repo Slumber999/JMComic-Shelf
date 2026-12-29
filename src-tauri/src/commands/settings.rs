@@ -38,30 +38,23 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
     let config_state = app.get_config();
     let jm_client = app.get_jm_client();
 
-    let proxy_changed = {
-        let config_state = config_state.read();
-        config_state.proxy_mode != config.proxy_mode
-            || config_state.proxy_host != config.proxy_host
-            || config_state.proxy_port != config.proxy_port
-    };
-
-    let api_domain_changed = {
-        let config_state = config_state.read();
-        config_state.api_domain_mode != config.api_domain_mode
-            || config_state.custom_api_domain != config.custom_api_domain
-    };
-
-    let enable_file_logger = config.enable_file_logger;
-    let file_logger_changed = config_state.read().enable_file_logger != enable_file_logger;
-
-    {
-        let mut config_state = config_state.write();
-        *config_state = config;
-        config_state
+    let (proxy_changed, api_domain_changed, file_logger_changed) = {
+        let mut current = config_state.write();
+        let changes = (
+            current.proxy_mode != config.proxy_mode
+                || current.proxy_host != config.proxy_host
+                || current.proxy_port != config.proxy_port,
+            current.api_domain_mode != config.api_domain_mode
+                || current.custom_api_domain != config.custom_api_domain,
+            current.enable_file_logger != config.enable_file_logger,
+        );
+        // 写盘失败时不切换运行时配置，否则重试同一设置会漏掉代理、线路等变更。
+        config
             .save(&app)
             .map_err(|err| CommandError::from("保存配置失败", err))?;
-        tracing::debug!("保存配置成功");
-    }
+        *current = config;
+        changes
+    };
 
     // 设置里换了线路：清掉运行时换线结果，下一次请求从用户选的那条开始
     if api_domain_changed {
@@ -75,13 +68,8 @@ pub fn save_config(app: AppHandle, config: Config) -> CommandResult<()> {
     }
 
     if file_logger_changed {
-        if enable_file_logger {
-            logger::reload_file_logger()
-                .map_err(|err| CommandError::from("重新加载文件日志失败", err))?;
-        } else {
-            logger::disable_file_logger()
-                .map_err(|err| CommandError::from("禁用文件日志失败", err))?;
-        }
+        logger::reload_file_logger()
+            .map_err(|err| CommandError::from("重新加载文件日志失败", err))?;
     }
 
     Ok(())

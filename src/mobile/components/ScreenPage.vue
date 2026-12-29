@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, provide, ref } from 'vue'
 import type { Component } from 'vue'
 import { provideScrollHost } from '../useScrollHost.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
+import { screenActiveKey } from '../useNavStack.ts'
 
 /// 一屏一个滚动容器：滑动切页后各屏滚动位置独立，返回时也是原位置
-const props = defineProps<{ view: Component; viewProps?: Record<string, unknown> }>()
+const props = defineProps<{ view: Component; viewProps?: Record<string, unknown>; active: boolean }>()
+provide(screenActiveKey, computed(() => props.active))
 const emit = defineEmits<{
   navigate: [screen: MobileScreen, detail?: DetailTarget]
   login: []

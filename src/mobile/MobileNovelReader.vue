@@ -3,7 +3,7 @@ import NovelLayout from '../reader/NovelLayout.vue'
 import { useNovelAppearance } from '../reader/novelAppearance.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
-import { PhArrowClockwise, PhX } from '@phosphor-icons/vue'
+import { PhX } from '@phosphor-icons/vue'
 import type { NovelReaderTarget } from '../types.ts'
 import { showError } from '../errors.ts'
 import { useI18n } from '../i18n.ts'
@@ -115,7 +115,7 @@ function close() {
     return
   }
   closed = true
-  saveCurrentProgress()
+  // 成功加载时已保存，退出时不要把失败或仍在请求的章节写入进度。
   content.value = ''
 }
 
@@ -355,39 +355,23 @@ onBeforeUnmount(() => {
       :prev-disabled="chapterIndex === 0"
       :next-disabled="chapterIndex >= chapters.length - 1"
       :comments-disabled="false"
+      :show-progress="pageCount > 1"
+      novel
+      @layout="layoutOpen = true"
+      @retry="retryChapter"
+      @back="showing = false"
       @prev="prevChapter"
       @catalog="chapterSheetShowing = true"
       @comments="commentDrawerShowing = true"
-      @next="nextChapter" />
-
-    <!-- 底部固定栏：进度条紧贴在一排按钮上方，点正文一起收起/唤出 -->
-    <div class="reader-dock" :class="{ hidden: !barVisible || layoutOpen }">
-      <!-- 单页章节没有可拖动的页进度，直接不显示 -->
-      <div v-if="pageCount > 1" class="reader-progress">
-        <reader-progress-bar
-          :value="pageProgress"
-          :chapter-count="0"
-          :chapter-title="progressChapterTitle"
-          :page-label="progressPageLabel"
-          @preview="onSeekPreview"
-          @seek="onSeek" />
-      </div>
-
-      <div class="reader-tools" :class="readerHand === 'left' ? 'hand-left' : 'hand-right'">
-        <button class="tool" type="button" @click="showing = false">
-          <ph-x :size="22" />
-          <span>{{ t('mobile.back') }}</span>
-        </button>
-        <button class="tool" type="button" @click="layoutOpen = true">
-          <strong style="font-size: 18px; line-height: 22px">Aa</strong>
-          <span>{{ t('novel.layout') }}</span>
-        </button>
-        <button class="tool" type="button" @click="retryChapter">
-          <ph-arrow-clockwise :size="22" />
-          <span>{{ t('mobile.retry') }}</span>
-        </button>
-      </div>
-    </div>
+      @next="nextChapter">
+      <reader-progress-bar
+        :value="pageProgress"
+        :chapter-count="0"
+        :chapter-title="progressChapterTitle"
+        :page-label="progressPageLabel"
+        @preview="onSeekPreview"
+        @seek="onSeek" />
+    </reader-rail>
 
     <div v-if="chapterSheetShowing" class="sheet-mask" @pointerdown.self="chapterSheetShowing = false">
       <section class="sheet">
@@ -534,70 +518,6 @@ onBeforeUnmount(() => {
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* 底部固定栏：整条贴底，进度条在它上面；显隐时一起淡出，不改变滚动区高度 */
-.reader-dock {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 8;
-  padding-bottom: env(safe-area-inset-bottom);
-  border-top: 1px solid rgb(255 255 255 / 8%);
-  background: #141414;
-  opacity: 1;
-  transform: translateY(0);
-  transition:
-    opacity 0.2s ease,
-    transform 0.2s ease;
-}
-
-.reader-dock.hidden {
-  pointer-events: none;
-  opacity: 0;
-  transform: translateY(10px);
-}
-
-.reader-progress {
-  padding: 6px 12px 2px;
-}
-
-.reader-tools {
-  display: flex;
-  align-items: stretch;
-  gap: 4px;
-  padding: 2px 8px 6px;
-}
-
-/* 左右手只换这一排按钮贴在左边还是右边 */
-.reader-tools.hand-right {
-  justify-content: flex-end;
-}
-
-.reader-tools.hand-left {
-  justify-content: flex-start;
-}
-
-.tool {
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  min-width: 56px;
-  min-height: 46px;
-  padding: 2px 0;
-  border: none;
-  border-radius: 10px;
-  background: none;
-  color: #fff;
-  font-size: 10px;
-}
-
-.tool:active {
-  background: rgb(255 255 255 / 14%);
 }
 
 .sheet-mask {
