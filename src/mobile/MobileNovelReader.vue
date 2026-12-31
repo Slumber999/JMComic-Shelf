@@ -337,7 +337,7 @@ onBeforeUnmount(() => {
         <button class="retry-btn" type="button" @click="retryChapter">{{ t('mobile.retry') }}</button>
       </div>
 
-      <article v-else ref="contentEl" class="novel-body">
+      <article data-search-text="novel" v-else ref="contentEl" class="novel-body">
         <h2 class="novel-title">{{ chapterTitle }}</h2>
         <p v-if="paragraphs.length === 0" class="novel-empty">{{ t('novel.emptyChapter') }}</p>
         <p v-for="(paragraph, index) in paragraphs" :key="index" class="novel-paragraph">{{ paragraph }}</p>

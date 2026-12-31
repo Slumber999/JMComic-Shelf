@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { NButton, NIcon } from 'naive-ui'
+import { NButton, NIcon, NPagination } from 'naive-ui'
 import { PhArrowClockwise, PhCalendarDots, PhX } from '@phosphor-icons/vue'
 import { useStore } from '../store.ts'
 import { getProgress, progressLabel } from '../reader/progress.ts'
@@ -16,6 +16,7 @@ import {
   localHistoryChapterLabel,
   type LocalHistoryEntry,
 } from '../reader/history.ts'
+import { LIST_PAGE_SIZE, pageCountOf, slicePage } from '../mobile/paging.ts'
 import { historySource } from '../historySource.ts'
 
 const emit = defineEmits<{ close: [] }>()
@@ -105,12 +106,10 @@ const calendarTitle = computed(() => `${calendarYear.value}年${calendarMonth.va
 
 function pickDate(key: string) {
   selectedDate.value = key
-  visibleCount.value = PAGE_STEP
 }
 
 function clearDate() {
   selectedDate.value = undefined
-  visibleCount.value = PAGE_STEP
   calendarOpen.value = false
 }
 
@@ -124,11 +123,20 @@ const filteredLocalItems = computed(() =>
   }),
 )
 const displayCount = computed(() => (isLocal.value ? filteredLocalItems.value.length : items.value.length))
-const PAGE_STEP = 20
-const visibleCount = ref<number>(PAGE_STEP)
+const page = ref(1)
+const pageCount = computed(() => pageCountOf(displayCount.value, LIST_PAGE_SIZE))
+const list = ref<HTMLElement>()
+
+function changePage(next: number) {
+  page.value = next
+  list.value?.scrollTo(0, 0)
+}
+
+watch([onlyOngoing, selectedDate], () => changePage(1))
+
 const shownItems = computed(() =>
   isLocal.value
-    ? filteredLocalItems.value.slice(0, visibleCount.value).map((entry) => ({
+    ? slicePage(filteredLocalItems.value, page.value, LIST_PAGE_SIZE).map((entry) => ({
         id: entry.comicId,
         title: entry.comicTitle,
         subtitle: [entry.totalChapters > 1 ? localHistoryChapterLabel(entry) : '', formatHistoryTime(entry.lastAt)]
@@ -136,21 +144,13 @@ const shownItems = computed(() =>
           .join(' · '),
         image: undefined,
       }))
-    : items.value.slice(0, visibleCount.value).map((item) => ({
+    : slicePage(items.value, page.value, LIST_PAGE_SIZE).map((item) => ({
         id: item.id,
         title: item.name,
         subtitle: item.author,
         image: item.image,
       })),
 )
-const hasMore = computed(() => displayCount.value > visibleCount.value)
-function toggleOngoing() {
-  onlyOngoing.value = !onlyOngoing.value
-  visibleCount.value = PAGE_STEP
-}
-function showMore() {
-  visibleCount.value += PAGE_STEP
-}
 const loading = ref(false)
 const failed = ref(false)
 
@@ -160,6 +160,7 @@ onBeforeUnmount(() => {
 })
 
 async function load() {
+  changePage(1)
   const id = ++requestId
   loading.value = true
   failed.value = false
@@ -204,7 +205,7 @@ function open(id: number) {
   <div class="flex flex-col h-full min-h-0 overflow-hidden">
     <div class="flex items-center gap-2 px-4 h-12 border-b border-gray-2 shrink-0">
       <span class="font-semibold text-gray-800">{{ t('history.title') }}</span>
-      <n-button v-if="isLocal" size="small" :type="onlyOngoing ? 'primary' : 'default'" @click="toggleOngoing">
+      <n-button v-if="isLocal" size="small" :type="onlyOngoing ? 'primary' : 'default'" @click="onlyOngoing = !onlyOngoing">
         {{ t('history.onlyOngoing') }}
       </n-button>
       <span v-if="displayCount > 0" class="text-xs text-gray-400">
@@ -279,7 +280,7 @@ function open(id: number) {
       {{ t('history.empty') }}
     </div>
 
-    <div v-else class="flex-1 min-h-0 flex flex-col gap-1 overflow-auto p-2">
+    <div v-else ref="list" class="flex-1 min-h-0 flex flex-col gap-1 overflow-auto p-2">
       <div v-for="item in shownItems" :key="item.id" class="flex items-center gap-1 shrink-0">
         <button
           type="button"
@@ -308,7 +309,9 @@ function open(id: number) {
           {{ t(resumeLabel(item.id) ? 'comic.continue' : 'comic.read') }}
         </n-button>
       </div>
-      <n-button v-if="hasMore" size="small" quaternary @click="showMore">{{ t('common.loadMore') }}</n-button>
+    </div>
+    <div v-if="!failed && pageCount > 1" class="flex justify-center shrink-0 p-2">
+      <n-pagination :page="page" :page-count="pageCount" :page-slot="5" :disabled="loading" @update:page="changePage" />
     </div>
   </div>
 </template>

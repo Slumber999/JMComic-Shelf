@@ -13,7 +13,8 @@ import type { CommentTarget } from '../../comments/useComments.ts'
 import ChapterDownloadPanel from './components/ChapterDownloadPanel.vue'
 import ChapterExportPanel from './components/ChapterExportPanel.vue'
 import FavoriteButton from '../../components/FavoriteButton.vue'
-import { NButton, NEmpty, NIcon, useMessage } from 'naive-ui'
+import { useComicContextMenu } from '../../components/useComicContextMenu.ts'
+import { NButton, NDropdown, NEmpty, NIcon, useMessage, type DropdownOption } from 'naive-ui'
 import { localCoverUrl } from '../../reader/protocol.ts'
 import { getProgress, progressLabel } from '../../reader/progress.ts'
 import { useI18n } from '../../i18n.ts'
@@ -29,12 +30,12 @@ const message = useMessage()
 const single = computed(() => store.pickedComic?.chapterInfos.length === 1)
 const chapterPaneMode = ref<ChapterPaneMode>('download')
 
-/// 详情页的评论抽屉（这本漫画）；浏览历史在顶部页签里
+/// 详情下半区在章节操作和评论之间切换，保留勾选状态。
 const commentsShowing = ref<boolean>(false)
 const commentTarget = computed<CommentTarget | undefined>(() =>
   store.pickedComic === undefined ? undefined : { kind: 'comic', id: store.pickedComic.id },
 )
-/// 评论抽屉的章节表：详情页有完整章节列表（带 chapterId），可直接切到任意一话
+/// 评论区的章节表：详情页有完整章节列表（带 chapterId），可直接切到任意一话
 const commentChapters = computed(() =>
   (store.pickedComic?.chapterInfos ?? []).map((info) => ({ title: info.chapterTitle, id: info.chapterId })),
 )
@@ -61,6 +62,8 @@ async function copyComicId() {
 watch(
   () => store.pickedComic,
   () => {
+    closeMenu()
+    commentsShowing.value = false
     chapterPaneMode.value = 'download'
   },
 )
@@ -115,6 +118,64 @@ async function showComicDownloadDirInFileManager() {
     showError(result.error)
   }
 }
+
+const downloadPanel = ref<InstanceType<typeof ChapterDownloadPanel>>()
+const exportPanel = ref<InstanceType<typeof ChapterExportPanel>>()
+const { pos, openMenu, closeMenu, favoriteOptions, copyOptions, handleSharedAction } = useComicContextMenu()
+
+function openContextMenu(event: MouseEvent) {
+  if (!store.pickedComic || store.pickedNovel || event.defaultPrevented) return
+  if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return
+  const selection = window.getSelection()
+  if (selection && !selection.isCollapsed && selection.containsNode(event.target as Node, true)) return
+  openMenu(event)
+}
+defineExpose({ openContextMenu })
+
+function menuOptions(favorites: DropdownOption[]): DropdownOption[] {
+  const options: DropdownOption[] = [
+    { key: 'read', label: t(progressText.value ? 'comic.continue' : 'comic.read'), disabled: openingReader.value },
+    { key: 'comments', label: t(commentsShowing.value ? 'desktop.backToChapters' : 'common.comments') },
+    { type: 'divider', key: 'library' },
+    ...favoriteOptions(favorites),
+    { type: 'divider', key: 'tasks' },
+  ]
+  const download = downloadPanel.value
+  const exporting = exportPanel.value
+  if (download) {
+    options.push({ key: 'download', label: download.actionLabel, disabled: !download.canDownload })
+  }
+  if (exporting) {
+    options.push(
+      { key: 'cbz', label: t('downloaded.exportCbz'), disabled: !exporting.canExport },
+      { key: 'pdf', label: t('downloaded.exportPdf'), disabled: !exporting.canExport },
+    )
+  }
+  options.push({ type: 'divider', key: 'info' }, ...copyOptions())
+  if (store.pickedComic?.comicDownloadDir) options.push({ key: 'open', label: t('desktop.openFolder') })
+  return options
+}
+
+async function selectAction(key: string, favorite: (key: string) => Promise<void>) {
+  closeMenu()
+  const comic = store.pickedComic
+  if (!comic) return
+  try {
+    switch (key) {
+      case 'read': return await readComic()
+      case 'comments':
+        commentsShowing.value = !commentsShowing.value
+        return
+      case 'open': return await showComicDownloadDirInFileManager()
+      case 'download': return await downloadPanel.value?.downloadCheckedChapters()
+      case 'cbz': return await exportPanel.value?.exportCbz()
+      case 'pdf': return await exportPanel.value?.exportPdf()
+    }
+    await handleSharedAction(key, { id: comic.id, name: comic.name, author: comic.author.join(' / ') }, favorite)
+  } catch (error) {
+    message.error(String(error))
+  }
+}
 </script>
 
 <template>
@@ -130,7 +191,7 @@ async function showComicDownloadDirInFileManager() {
           alt=""
           referrerpolicy="no-referrer" />
         <div class="flex flex-col w-full min-w-0">
-          <span class="font-bold text-lg line-clamp-2" :title="store.pickedComic.name">
+          <span data-search-text="comic" class="font-bold text-lg line-clamp-2" :title="store.pickedComic.name">
             {{ store.pickedComic.name }}
           </span>
           <div class="flex items-center gap-2">
@@ -172,7 +233,13 @@ async function showComicDownloadDirInFileManager() {
           variant="button"
           @favorite-changed="reloadPickedComic" />
         <!-- 评论入口：就在收藏按钮右边 -->
-        <n-button size="small" @click="commentsShowing = true">
+        <n-button
+          size="small"
+          :type="commentsShowing ? 'primary' : 'default'"
+          :secondary="commentsShowing"
+          :aria-pressed="commentsShowing"
+          :title="commentsShowing ? t('desktop.backToChapters') : undefined"
+          @click="commentsShowing = !commentsShowing">
           <template #icon>
             <n-icon>
               <PhChatCircleDots />
@@ -188,20 +255,42 @@ async function showComicDownloadDirInFileManager() {
           <PhFolderOpen :size="24" />
         </IconButton>
       </div>
-      <div :class="single ? 'flex items-center justify-end py-3' : 'flex flex-col flex-1 min-h-0'">
+      <div v-show="!commentsShowing" :class="single ? 'flex items-center justify-end py-3' : 'flex flex-col flex-1 min-h-0'">
         <ChapterDownloadPanel
+          ref="downloadPanel"
           v-if="single || chapterPaneMode === 'download'"
           :class="single ? '' : 'min-h-0 flex-1'"
           v-model:chapter-pane-mode="chapterPaneMode"
           :reload="reloadPickedComic" />
         <ChapterExportPanel
+          ref="exportPanel"
           v-if="single || chapterPaneMode === 'export'"
           :class="single ? '' : 'min-h-0 flex-1'"
           v-model:chapter-pane-mode="chapterPaneMode"
           :reload="reloadPickedComic" />
       </div>
+      <FavoriteButton
+        :comic-id="store.pickedComic.id"
+        :comic="store.pickedComic"
+        :is-favorite="store.pickedComic.is_favorite"
+        show-temp
+        @favorite-changed="reloadPickedComic"
+        v-slot="{ options, select }">
+        <n-dropdown
+          v-if="pos"
+          trigger="manual"
+          :x="pos.x"
+          :y="pos.y"
+          show
+          size="small"
+          :options="menuOptions(options)"
+          :on-clickoutside="closeMenu"
+          @select="(key: string) => selectAction(key, select)" />
+      </FavoriteButton>
       <CommentDrawer
         v-if="commentTarget !== undefined"
+        inline
+        :key="commentTarget.id"
         v-model:showing="commentsShowing"
         :target="commentTarget"
         :chapters="commentChapters"

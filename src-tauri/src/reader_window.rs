@@ -7,7 +7,10 @@ use tauri::{AppHandle, Manager};
 #[cfg(desktop)]
 use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
 
-use crate::{errors::{CommandError, CommandResult}, types::Comic};
+use crate::{
+    errors::{CommandError, CommandResult},
+    types::Comic,
+};
 
 /// 阅读窗口的标签：标签唯一，所以最多只会存在一个阅读窗口
 pub const READER_WINDOW_LABEL: &str = "reader";
@@ -31,44 +34,90 @@ pub struct ReaderWindowTargetState(RwLock<Option<ReaderWindowTarget>>);
 #[cfg(desktop)]
 pub struct ReaderInitialHeight(pub f64);
 
-// 独立保存逻辑像素，不让主窗口的配置快照覆盖阅读器尺寸。
+// 宽度沿用逻辑像素，位置使用桌面物理坐标，支持副屏负坐标与不同缩放比例。
 #[cfg(desktop)]
-#[derive(Default)]
-pub struct ReaderWidth(std::sync::atomic::AtomicU32);
-
-#[cfg(desktop)]
-fn width_path(app: &AppHandle) -> tauri::Result<std::path::PathBuf> {
-    Ok(app.path().app_data_dir()?.join("reader-width.json"))
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct Geometry {
+    width: Option<u32>,
+    position: Option<(i32, i32)>,
 }
 
 #[cfg(desktop)]
-pub fn remember_resize(window: &tauri::Window, physical_width: u32) {
-    if physical_width == 0
+pub struct ReaderGeometry(RwLock<Geometry>);
+
+#[cfg(desktop)]
+impl ReaderGeometry {
+    pub fn load(dir: &std::path::Path) -> Self {
+        let saved = std::fs::read(dir.join("reader-window.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| Geometry {
+                width: std::fs::read(dir.join("reader-width.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+                position: None,
+            });
+        Self(RwLock::new(saved))
+    }
+}
+
+#[cfg(desktop)]
+pub fn remember_geometry(window: &tauri::Window, event: &tauri::WindowEvent) {
+    use tauri::WindowEvent::{Moved, Resized};
+    if !matches!(event, Moved(_) | Resized(_))
         || window.is_maximized().unwrap_or(true)
         || window.is_minimized().unwrap_or(true)
         || window.is_fullscreen().unwrap_or(true)
     {
         return;
     }
-    let Ok(scale) = window.scale_factor() else { return };
-    let width = (f64::from(physical_width) / scale).round() as u32;
-    if width >= 420 {
-        window.state::<ReaderWidth>().0.store(width, std::sync::atomic::Ordering::Relaxed);
+    let state = window.state::<ReaderGeometry>();
+    match event {
+        Moved(pos) => state.0.write().position = Some((pos.x, pos.y)),
+        Resized(size) => {
+            let Ok(scale) = window.scale_factor() else {
+                return;
+            };
+            let width = (f64::from(size.width) / scale).round() as u32;
+            if width >= 420 {
+                state.0.write().width = Some(width);
+            }
+        }
+        _ => {}
     }
 }
 
 #[cfg(desktop)]
-pub fn save_width(app: &AppHandle) {
-    let width = app.state::<ReaderWidth>().0.load(std::sync::atomic::Ordering::Relaxed);
-    if width == 0 {
-        return;
-    }
-    let result = width_path(app).map_err(eyre::Report::from).and_then(|path| {
-        crate::utils::write_file_atomic(&path, &width.to_string())
-    });
+pub fn save_geometry(app: &AppHandle) {
+    let saved = *app.state::<ReaderGeometry>().0.read();
+    let result = (|| -> eyre::Result<()> {
+        let path = app.path().app_data_dir()?.join("reader-window.json");
+        crate::utils::write_file_atomic(&path, &serde_json::to_string(&saved)?)?;
+        Ok(())
+    })();
     if let Err(err) = result {
-        tracing::warn!("保存阅读器宽度失败：{err}");
+        tracing::warn!("保存阅读器窗口位置和宽度失败：{err}");
     }
+}
+
+#[cfg(desktop)]
+fn title_visible((x, y): (i32, i32), origin: (i32, i32), size: (u32, u32)) -> bool {
+    // 允许系统的隐形边框略微超出屏幕，但要能抓住标题栏拖回窗口。
+    let dx = i64::from(x) - i64::from(origin.0);
+    let dy = i64::from(y) - i64::from(origin.1);
+    (-32..=i64::from(size.0) - 120).contains(&dx) && (-16..=i64::from(size.1) - 80).contains(&dy)
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn restore_only_reachable_reader_positions() {
+    let screen = (1920, 1080);
+    assert!(title_visible((-1750, 40), (-1920, 0), screen));
+    assert!(title_visible((-8, -8), (0, 0), screen));
+    assert!(!title_visible((-1750, 40), (0, 0), screen));
+    assert!(!title_visible((1910, 260), (0, 0), screen));
+    assert!(!title_visible((200, 1070), (0, 0), screen));
+    assert!(!title_visible((i32::MIN, i32::MIN), (1920, 0), screen));
 }
 
 #[cfg(desktop)]
@@ -100,19 +149,41 @@ fn open_reader_window_platform(app: &AppHandle, target: &ReaderWindowTarget) -> 
     // 已经开着阅读窗口就复用：聚焦 + 通知它换漫画
     if let Some(window) = app.get_webview_window(READER_WINDOW_LABEL) {
         let _ = window.set_focus();
-        let _ = app.emit_to(READER_WINDOW_LABEL, READER_WINDOW_TARGET_EVENT, target.clone());
+        let _ = app.emit_to(
+            READER_WINDOW_LABEL,
+            READER_WINDOW_TARGET_EVENT,
+            target.clone(),
+        );
         return Ok(());
     }
 
-    let (width, height) = initial_reader_window_size(app);
+    let (width, height, position) = initial_reader_geometry(app);
 
-    WebviewWindowBuilder::new(app, READER_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
-        .title("禁漫书架 · 阅读")
-        .inner_size(width, height)
-        .min_inner_size(420.0, 500.0)
-        .build()
-        .map_err(|err| CommandError::from("打开阅读窗口失败", err))?;
+    let window = WebviewWindowBuilder::new(
+        app,
+        READER_WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("禁漫书架 · 阅读")
+    .visible(position.is_none())
+    .inner_size(width, height)
+    .min_inner_size(420.0, 500.0)
+    .build()
+    .map_err(|err| CommandError::from("打开阅读窗口失败", err))?;
 
+    if let Some((x, y)) = position {
+        // position() 接收逻辑坐标，改用物理坐标定位，避免跨屏缩放时偏移。
+        if let Err(err) = window.set_position(tauri::PhysicalPosition::new(x, y)) {
+            tracing::warn!("恢复阅读器窗口位置失败：{err}");
+        }
+        window
+            .show()
+            .map_err(|err| CommandError::from("打开阅读窗口失败", err))?;
+        let _ = window.set_focus();
+    }
+    if let Ok(pos) = window.outer_position() {
+        app.state::<ReaderGeometry>().0.write().position = Some((pos.x, pos.y));
+    }
     Ok(())
 }
 
@@ -128,19 +199,33 @@ fn open_reader_window_platform(
 }
 
 #[cfg(desktop)]
-fn initial_reader_window_size(app: &AppHandle) -> (f64, f64) {
-    let height = app.try_state::<ReaderInitialHeight>().map_or(720.0, |h| h.0);
-    let screen_width = app
-        .get_webview_window("main")
-        .and_then(|window| window.current_monitor().ok().flatten())
-        .map(|monitor| f64::from(monitor.size().width) / monitor.scale_factor());
-    let last = app.state::<ReaderWidth>().0.load(std::sync::atomic::Ordering::Relaxed);
-    let saved = (last > 0).then_some(last).or_else(|| {
-        let path = width_path(app).ok()?;
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+fn initial_reader_geometry(app: &AppHandle) -> (f64, f64, Option<(i32, i32)>) {
+    let height = app
+        .try_state::<ReaderInitialHeight>()
+        .map_or(720.0, |h| h.0);
+    let saved = *app.state::<ReaderGeometry>().0.read();
+    let restored = saved.position.and_then(|pos| {
+        let monitor = app.available_monitors().ok()?.into_iter().find(|screen| {
+            let origin = screen.position();
+            let size = screen.size();
+            title_visible(pos, (origin.x, origin.y), (size.width, size.height))
+        })?;
+        Some((pos, monitor))
     });
-    let width = reader_width(saved, screen_width);
-    (width, height.max(500.0))
+    let (position, monitor) = match restored {
+        Some((pos, monitor)) => (Some(pos), Some(monitor)),
+        None => (
+            None,
+            app.get_webview_window("main")
+                .and_then(|w| w.current_monitor().ok().flatten()),
+        ),
+    };
+    let screen_width = monitor.map(|m| f64::from(m.size().width) / m.scale_factor());
+    (
+        reader_width(saved.width, screen_width),
+        height.max(500.0),
+        position,
+    )
 }
 
 /// 阅读窗口启动时取初始目标（主窗口发事件时它可能还没注册监听）

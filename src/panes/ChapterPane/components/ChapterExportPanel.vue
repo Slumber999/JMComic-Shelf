@@ -131,6 +131,8 @@ async function exportCbz() {
   clearCheckedAndSelected()
   exportingChapterIds.value.clear()
 }
+const canExport = computed(() => checkedSelectableChapters().length > 0)
+defineExpose({ canExport, exportCbz, exportPdf })
 </script>
 
 <template>
@@ -165,7 +167,7 @@ async function exportCbz() {
         </n-popover>
         <n-button class="ml-auto" size="small" @click="props.reload">{{ t('common.refresh') }}</n-button>
       </template>
-      <ExportActions :disabled="!checkedSelectableChapters().length" @cbz="exportCbz" @pdf="exportPdf" />
+      <ExportActions :disabled="!canExport" @cbz="exportCbz" @pdf="exportPdf" />
     </div>
 
     <template v-if="!single">

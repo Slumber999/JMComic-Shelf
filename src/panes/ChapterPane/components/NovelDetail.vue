@@ -101,7 +101,7 @@ function openReader(index: number) {
           referrerpolicy="no-referrer"
           :draggable="false" />
         <div class="flex flex-col gap-1 min-w-0">
-          <span class="font-medium text-base">{{ detail.name }}</span>
+          <span data-search-text="novel" class="font-medium text-base">{{ detail.name }}</span>
           <div v-if="(detail.author ?? '') !== ''" class="flex items-center gap-2">
             <author-links class="text-sm text-gray-500" :author="detail.author ?? ''" target="novel" />
           </div>

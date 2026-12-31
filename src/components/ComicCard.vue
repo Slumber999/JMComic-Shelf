@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { enqueuePdf } from '../pdfTasks.ts'
-import { computed, h, ref } from 'vue'
-import { NDropdown, NInput, useDialog, useMessage, type DropdownOption } from 'naive-ui'
+import { computed } from 'vue'
+import { NDropdown, useMessage, type DropdownOption } from 'naive-ui'
 import { showError } from '../errors.ts'
 import { commands } from '../bindings.ts'
 import { openComicDetail } from '../openComicDetail.ts'
 import { useStore } from '../store.ts'
 import { getProgress } from '../reader/progress.ts'
-import { useFavoriteGroups } from '../mobile/useFavoriteGroups.ts'
-import { refreshFavoriteFolders } from '../favoriteFolders.ts'
+import { useComicContextMenu } from './useComicContextMenu.ts'
 import FavoriteButton from './FavoriteButton.vue'
 import GridCover from './GridCover.vue'
 import BookmarkIcon from './BookmarkIcon.vue'
@@ -46,20 +45,12 @@ const emit = defineEmits<{
   delete: []
   page: []
 }>()
-const dialog = useDialog()
 const message = useMessage()
-const { groups, createFavoriteGroup, addComicsToGroup } = useFavoriteGroups()
-const pos = ref<{ x: number; y: number }>()
+const { pos, openMenu, favoriteOptions, copyOptions, handleSharedAction } = useComicContextMenu()
 const progress = computed(() => getProgress(props.comicId))
-function dismissMenu(event: KeyboardEvent) {
-  if (!pos.value) return
-  event.stopPropagation()
-  pos.value = undefined
-}
 function context(event: MouseEvent) {
   ;(event.currentTarget as HTMLElement).focus({ preventScroll: true })
-  pos.value = { x: event.clientX, y: event.clientY }
-  void refreshFavoriteFolders()
+  openMenu(event)
 }
 function detail() {
   if (props.local) emit('detail')
@@ -75,15 +66,7 @@ function options(favorites: DropdownOption[]): DropdownOption[] {
     { key: 'read', label: t(progress.value ? 'comic.continue' : 'comic.read'), disabled: openingReader.value },
     { key: 'detail', label: t('desktop.details') },
     line('a'),
-    { key: 'favorite', label: t('favoriteButton.titleFavorite'), children: favorites },
-    {
-      key: 'groups',
-      label: t('favorite.groups.addTo'),
-      children: [
-        ...groups.value.map((g) => ({ key: 'group:' + g.id, label: g.name })),
-        { key: 'new', label: t('favorite.groups.create') },
-      ],
-    },
+    ...favoriteOptions(favorites),
   ]
   if (props.selectable)
     list.push(
@@ -96,8 +79,7 @@ function options(favorites: DropdownOption[]): DropdownOption[] {
     { key: 'cbz', label: t('downloaded.exportCbz') },
     { key: 'pdf', label: t('downloaded.exportPdf') },
     line('c'),
-    { key: 'title', label: t('desktop.copyTitle') },
-    { key: 'id', label: t('desktop.copyId') },
+    ...copyOptions(),
   )
   if (props.comicDownloadDir) list.push({ key: 'open', label: t('desktop.openFolder') })
   if (props.local) list.push(line('d'), { key: 'delete', label: t('downloaded.delete') })
@@ -106,7 +88,6 @@ function options(favorites: DropdownOption[]): DropdownOption[] {
 async function act(key: string, favorite: (key: string) => Promise<void>) {
   pos.value = undefined
   const id = props.comicId
-  const meta = { [id]: { name: props.comicTitle, author: props.comicAuthor } }
   try {
     switch (key) {
       case 'detail':
@@ -133,35 +114,8 @@ async function act(key: string, favorite: (key: string) => Promise<void>) {
         message.success(t('mobile.pdfExported', { count: 1 }))
         return
       }
-      case 'title':
-      case 'id':
-        await navigator.clipboard.writeText(key === 'title' ? props.comicTitle : String(id))
-        message.success(t('common.copied'))
-        return
-      case 'new': {
-        let name = ''
-        dialog.create({
-          title: t('favorite.groups.create'),
-          content: () =>
-            h(NInput, {
-              placeholder: t('favorite.groups.namePlaceholder'),
-              'onUpdate:value': (v: string) => (name = v),
-            }),
-          positiveText: t('common.confirm'),
-          negativeText: t('common.cancel'),
-          onPositiveClick: () => {
-            if (!name.trim()) return false
-            createFavoriteGroup(name, [id], meta)
-          },
-        })
-        return
-      }
     }
-    if (key.startsWith('group:')) {
-      const group = groups.value.find((g) => g.id === key.slice(6))
-      if (group)
-        message.info(t('favorite.groups.addPartial', { name: group.name, ...addComicsToGroup(group.id, [id], meta) }))
-    } else await favorite(key)
+    await handleSharedAction(key, { id, name: props.comicTitle, author: props.comicAuthor }, favorite)
   } catch (error) {
     message.error(String(error))
   }
@@ -224,8 +178,7 @@ async function showComicDownloadDirInFileManager() {
     @keydown.enter.self.stop.prevent="!pos && click($event)"
     @keydown.space.self.stop.prevent="!pos && click($event)"
     @contextmenu.stop.prevent="context"
-    @click.stop="click"
-    @keydown.esc="dismissMenu">
+    @click.stop="click">
     <div class="relative">
       <GridCover :id="comicId" :dir="comicDownloadDir" :title="comicTitle" />
       <PhCheck v-if="selected" class="mark left-1" :size="16" weight="bold" />
@@ -235,7 +188,7 @@ async function showComicDownloadDirInFileManager() {
         class="progress"
         :style="{ width: Math.min(100, (100 * (progress.chapter + 1)) / Math.max(1, progress.totalChapters)) + '%' }" />
     </div>
-    <strong :title="comicTitle">{{ comicTitle }}</strong>
+    <strong data-search-text="comic" :title="comicTitle">{{ comicTitle }}</strong>
     <small :title="comicAuthor">{{ comicAuthor }}</small>
     <FavoriteButton
       :comic="localComic"

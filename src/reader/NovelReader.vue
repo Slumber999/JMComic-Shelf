@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReaderScrollbar from './ReaderScrollbar.vue'
 import NovelLayout from './NovelLayout.vue'
 import { useNovelAppearance } from './novelAppearance.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -274,7 +275,7 @@ onBeforeUnmount(() => {
           </template>
         </n-button>
 
-        <span class="truncate flex-1 font-medium" :title="props.target.novelTitle">
+        <span data-search-text="novel" class="truncate flex-1 font-medium" :title="props.target.novelTitle">
           {{ props.target.novelTitle }}
         </span>
 
@@ -341,23 +342,27 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 正文：按段落渲染，不用 v-html -->
-    <div ref="scrollContainer" class="flex-1 min-h-0 overflow-auto flex flex-col items-center">
-      <div v-if="opening" class="flex flex-col items-center gap-5 py-20 text-white">
-        <loading-spinner :size="14" />
-        <span class="text-gray-400">{{ t('novel.loadingChapter') }}</span>
-      </div>
+    <div class="relative flex-1 min-h-0 flex flex-col">
+      <div ref="scrollContainer" class="flex-1 min-h-0 overflow-auto flex flex-col items-center">
+        <div v-if="opening" class="flex flex-col items-center gap-5 py-20 text-white">
+          <loading-spinner :size="14" />
+          <span class="text-gray-400">{{ t('novel.loadingChapter') }}</span>
+        </div>
 
-      <div v-else-if="failed" class="py-20 text-gray-500">{{ t('novel.chapterFailed') }}</div>
+        <div v-else-if="failed" class="py-20 text-gray-500">{{ t('novel.chapterFailed') }}</div>
 
-      <div
-        v-else
-        data-content-edge
-        class="shrink-0 py-4 pb-16"
-        :style="{ width: readerWidth + '%' }">
-        <h2 class="novel-heading">{{ chapterTitle }}</h2>
-        <p v-if="paragraphs.length === 0" class="text-gray-500">{{ t('novel.emptyChapter') }}</p>
-        <p v-for="(paragraph, index) in paragraphs" :key="index" class="novel-paragraph">{{ paragraph }}</p>
+        <div
+          v-else
+          data-search-text="novel"
+          data-content-edge
+          class="shrink-0 py-4 pb-16"
+          :style="{ width: readerWidth + '%' }">
+          <h2 class="novel-heading">{{ chapterTitle }}</h2>
+          <p v-if="paragraphs.length === 0" class="text-gray-500">{{ t('novel.emptyChapter') }}</p>
+          <p v-for="(paragraph, index) in paragraphs" :key="index" class="novel-paragraph">{{ paragraph }}</p>
+        </div>
       </div>
+      <ReaderScrollbar v-if="scrollContainer" :container="scrollContainer" />
     </div>
     <NovelLayout v-if="layoutOpen" :value="appearance" @change="updateAppearance" @close="layoutOpen = false" />
   </div>

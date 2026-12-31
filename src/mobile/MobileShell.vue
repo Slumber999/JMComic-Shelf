@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SelectionMenu, { type TextQuery } from '../components/SelectionMenu.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'
 import { NAvatar, useDialogReactiveList, useMessage, useNotification } from 'naive-ui'
@@ -94,6 +95,9 @@ function layerFromEntry(entry: NavEntry, index: number): PushedLayer | undefined
       return { key: index, view: DetailScreen, props: { detail: undefined } }
     }
     return { key: index, view: DetailScreen, props: { detail: entry.target } }
+  }
+  if (entry.screen === 'novel' && isSearchTarget(entry.target)) {
+    return { key: index, view: NovelScreen, props: { initialKeyword: entry.target.keyword } }
   }
   if (entry.screen === 'search') {
     const keyword = isSearchTarget(entry.target) ? entry.target.keyword : undefined
@@ -368,15 +372,35 @@ watch(readerShowing, (value) => {
 
 /// 小说阅读器浮层：详情页点章节后由 store.novelReaderTarget 触发
 const novelReaderShowing = ref(false)
+const pausedNovel = ref<NavEntry>()
 watch(
   () => store.novelReaderTarget,
   (target) => {
-    if (target !== undefined) novelReaderShowing.value = true
+    if (target !== undefined) {
+      pausedNovel.value = undefined
+      novelReaderShowing.value = true
+    }
   },
 )
-useOverlayLayer(novelReaderShowing)
+// 从正文搜索时保留阅读器实例，退出搜索层后回到原来的段落。
+const novelPaused = computed(() => !!pausedNovel.value && stack.value.includes(pausedNovel.value))
+watch(novelPaused, (paused) => {
+  if (!paused) pausedNovel.value = undefined
+})
+useOverlayLayer(computed(() => novelReaderShowing.value && !novelPaused.value), () => {
+  novelReaderShowing.value = false
+})
+function searchSelection({ kind, keyword }: TextQuery) {
+  if (readerShowing.value) readerShowing.value = false
+  push(kind === 'novel' ? 'novel' : 'search', { keyword })
+  if (novelReaderShowing.value && !novelPaused.value) pausedNovel.value = stack.value[stack.value.length - 1]
+}
+
 watch(novelReaderShowing, (value) => {
-  if (!value) store.novelReaderTarget = undefined
+  if (!value) {
+    pausedNovel.value = undefined
+    store.novelReaderTarget = undefined
+  }
 })
 
 /// 浏览器预览没有 Tauri 后端：给一份能渲染外壳的默认配置，真实运行永远走后端
@@ -520,6 +544,7 @@ function onFanNavigate(screen: MobileScreen) {
   </div>
 
   <div v-else class="shell">
+    <SelectionMenu @search="searchSelection" />
     <!-- 线路面板的遮罩：压在内容上、顶栏之下，点空白处关面板但顶栏按钮照常可点 -->
     <div v-if="linePanelOpen" class="panel-scrim" @click="closeBarPanel()" />
 
@@ -674,6 +699,7 @@ function onFanNavigate(screen: MobileScreen) {
       :start-chapter="store.readerTarget?.chapterIndex" />
     <mobile-novel-reader
       v-if="store.novelReaderTarget !== undefined"
+      v-show="!novelPaused"
       v-model:showing="novelReaderShowing"
       :target="store.novelReaderTarget" />
   </div>

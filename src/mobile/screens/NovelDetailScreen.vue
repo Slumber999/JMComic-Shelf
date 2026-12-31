@@ -135,7 +135,7 @@ async function changePage(next: number) {
           <ph-book-open-text v-else :size="26" />
         </span>
         <div class="hero-meta">
-          <h2>{{ novelName }}</h2>
+          <h2 data-search-text="novel">{{ novelName }}</h2>
           <p v-if="author !== ''" class="author">{{ t('author.prefix') }}{{ author }}</p>
           <span class="status" :class="ended ? 'ended' : 'ongoing'">
             {{ ended ? t('novel.ended') : t('novel.ongoing') }}

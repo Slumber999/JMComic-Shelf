@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { removeTemporaryWithUndo, useUndoMessage } from '../useUndoMessage.ts'
-import { enqueuePdf } from '../pdfTasks.ts'
+import { useOfficialTagSets } from './favorite/useOfficialTagSets.ts'
+import { useFavoriteTransfers } from './favorite/useFavoriteTransfers.ts'
 import { useFavoriteGroups, type FavoriteGroupMeta } from '../mobile/useFavoriteGroups.ts'
 
 import { computed, h, nextTick, ref, shallowRef, watch } from 'vue'
@@ -16,7 +17,6 @@ import {
 } from '../bindings.ts'
 import { scrollListToTop } from '../listScroll.ts'
 import {
-  DropdownOption,
   NButton,
   NDropdown,
   NIcon,
@@ -27,11 +27,12 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui'
+import ComicBatchBar from '../components/ComicBatchBar.vue'
 import ComicCard from '../components/ComicCard.vue'
 import LoadingSpinner from '../components/LoadingSpinner.vue'
 import { useStore } from '../store.ts'
 import { useFavoriteRequests } from '../favoriteFolders.ts'
-import { PhArrowClockwise, PhDownloadSimple, PhFileZip, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
+import { PhArrowClockwise, PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { useI18n } from '../i18n.ts'
 import { tagExpandLabel, useTagCloudPaging } from '../tagCloudPaging.ts'
 import { hideRareTags, RARE_TAG_MIN_COUNT } from '../hideRareTags.ts'
@@ -50,6 +51,9 @@ const sortOptions = computed<SelectProps['options']>(() => [
 const sortSelected = ref<FavoriteSort>('FavoriteTime')
 const pageSelected = ref<number>(1)
 const folderIdSelected = ref<number>(0)
+// 临时收藏夹只读本地数据，保留上次的官方文件夹编号供返回时使用。
+const TEMP_FOLDER = 'temp'
+const inTemporary = ref(false)
 const favoriteRequest = useFavoriteRequests(() => folderIdSelected.value)
 const listRef = ref<HTMLElement>()
 
@@ -80,10 +84,6 @@ const keyword = ref<string>('')
 const TAG_CHECK_BUDGET = 240
 /// 分小批回报进度：一小批核对完就刷新结果和进度，不用干等整轮
 const TAG_CHECK_CHUNK = 60
-/// 官方标签结果集最多翻多少页；翻不到结尾就说明不完整，不能拿来排除漫画
-const OFFICIAL_TAG_MAX_PAGES = 12
-/// 官方搜索每页条数
-const OFFICIAL_PAGE_SIZE = 80
 
 /// 常用标签抽屉：默认收起，触发筛选后自动收起
 const tagsExpanded = ref<boolean>(false)
@@ -103,9 +103,8 @@ const tagCached = ref<number>(0)
 const tagChecking = ref<boolean>(false)
 const tagCheckCancelled = ref<boolean>(false)
 const tagCheckFailed = ref<number>(0)
-/// 本会话里已经确认过「首次核对」代价的收藏夹
-/// 官方标签结果集：tag -> { ids, complete }；complete=翻到了结尾，可以零请求排除漫画
-const officialTagSets = shallowRef<Map<string, { ids: Set<number>; complete: boolean }>>(new Map())
+const { clearOfficialTagSets, isExcludedByOfficial, resolveOfficialTagSets } =
+  useOfficialTagSets(tagCheckCancelled)
 
 /// 关键词过滤后的索引条目
 const keywordComics = computed<FavoritesIndexComic[]>(() => {
@@ -119,17 +118,6 @@ const keywordComics = computed<FavoritesIndexComic[]>(() => {
       comic.name.toLowerCase().includes(kw) || comic.author.toLowerCase().includes(kw) || String(comic.id).includes(kw),
   )
 })
-
-/// 官方标签结果集完整翻过、这本却不在里面：它一定没有这个标签，零请求排除
-function isExcludedByOfficial(comicId: number, tags: string[]): boolean {
-  for (const tag of tags) {
-    const official = officialTagSets.value.get(tag)
-    if (official !== undefined && official.complete && !official.ids.has(comicId)) {
-      return true
-    }
-  }
-  return false
-}
 
 /// 标签筛选的候选：关键词过滤后，再用官方标签结果集排掉肯定没有该标签的本
 const tagCandidates = computed<FavoritesIndexComic[]>(() => {
@@ -245,7 +233,14 @@ const folderOptions = computed<SelectProps['options']>(() => [
     label: folder.name,
     value: parseInt(folder.FID),
   })),
+  { label: t('favoriteButton.tempFolder'), value: TEMP_FOLDER },
 ])
+
+function selectFolder(value: number | typeof TEMP_FOLDER) {
+  switchGroup()
+  inTemporary.value = value === TEMP_FOLDER
+  if (value !== TEMP_FOLDER && store.userProfile) void changeFilter(value, sortSelected.value)
+}
 
 async function getFavourite(folderId: number, page: number, sort: FavoriteSort) {
   if (store.userProfile === undefined) {
@@ -409,7 +404,7 @@ function clearIndexSearch() {
   tagCheckFailed.value = 0
   // 换收藏夹/账号了：还在跑的核对立刻停，别让它继续拉旧索引里的漫画
   tagCheckCancelled.value = true
-  officialTagSets.value = new Map()
+  clearOfficialTagSets()
 }
 
 /// 展开/收起抽屉：展开时读一次本地缓存，并把已经生效的筛选带进勾选里
@@ -457,53 +452,6 @@ function clearTagFilter() {
 watch(tagChecking, (busy) => {
   if (!busy && pendingTags) void startTagCheck()
 })
-function setOfficialTagSet(tag: string, ids: Set<number>, complete: boolean) {
-  const next = new Map(officialTagSets.value)
-  next.set(tag, { ids, complete })
-  officialTagSets.value = next
-}
-
-/// 官方标签通道：按标签名搜官方，结果集能完整翻完时就能零请求排除「肯定没有这个标签」的漫画
-/// - 官方搜索按关键词命中（标题 / 作者 / 标签），结果集是「有这个标签」的超集，不在里面的可以排除
-/// - 只有翻到结尾（某页不满）才算完整；到页数上限、或一条结果都没有，都不用排除（宁可不加速也不错杀）
-async function resolveOfficialTagSets(tags: string[]) {
-  for (const tag of tags) {
-    if (tagCheckCancelled.value) return
-    if (officialTagSets.value.has(tag)) {
-      continue
-    }
-    setOfficialTagSet(tag, new Set<number>(), false)
-
-    const probe = await commands.search(tag, 1, 'Latest', null, null)
-    if (probe.status === 'error' || !('SearchResult' in probe.data)) {
-      continue
-    }
-    const first = probe.data.SearchResult
-    if (first.content.length === 0 || first.total > OFFICIAL_TAG_MAX_PAGES * OFFICIAL_PAGE_SIZE) {
-      continue
-    }
-
-    const ids = new Set(first.content.map((comic) => comic.id))
-    let complete = first.content.length < OFFICIAL_PAGE_SIZE
-    let page = 1
-    while (!complete && page < OFFICIAL_TAG_MAX_PAGES && !tagCheckCancelled.value) {
-      page += 1
-      const more = await commands.search(tag, page, 'Latest', null, null)
-      if (more.status === 'error' || !('SearchResult' in more.data)) {
-        break
-      }
-      const content = more.data.SearchResult.content
-      content.forEach((comic) => ids.add(comic.id))
-      complete = content.length < OFFICIAL_PAGE_SIZE
-    }
-    if (tagCheckCancelled.value) {
-      officialTagSets.value.delete(tag)
-      return
-    }
-    setOfficialTagSet(tag, ids, complete)
-  }
-}
-
 /// 开始筛选核对：先走官方标签通道收窄，再看还剩多少本要逐本取详情
 async function startTagCheck() {
   pendingTags = false
@@ -650,98 +598,8 @@ function toggleSelect(comicId: number) {
   }
 }
 
-function clearSelection() {
-  selectedIds.value.clear()
-}
+const { handleAction } = useFavoriteTransfers(selectedIds, busy, metadata)
 
-const actionOptions: DropdownOption[] = [
-  { key: 'export-pdf', label: t('downloaded.exportPdf') },
-  {
-    label: t('favorite.download'),
-    key: 'download',
-    icon: () => h(NIcon, { size: 18 }, () => h(PhDownloadSimple)),
-  },
-  {
-    label: t('favorite.exportCbz'),
-    key: 'export-cbz',
-    icon: () => h(NIcon, { size: 18 }, () => h(PhFileZip)),
-  },
-]
-
-async function handleAction(key: string) {
-  if (key === 'download') {
-    await downloadSelected()
-  } else if (key === 'export-pdf' && !busy.value) {
-    const names = metadata()
-    const jobs = [...selectedIds.value].map(id => enqueuePdf({ id, name: names[id]?.name || 'JM' + id }))
-    if (!jobs.length) return
-    message.info(t('exportProgress.pdfQueued'))
-    selectedIds.value.clear()
-    const results = await Promise.all(jobs)
-    const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
-    const completed = results.filter(result => result.status === 'ok').length
-    if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
-    else if (completed) message.success(t('mobile.pdfExported', { count: completed }))
-  } else if (key === 'export-cbz') {
-    await exportCbz()
-  }
-}
-
-/// 下载选中的漫画：逐本调用原来的「一键下载漫画」命令，行为与源码一致
-async function downloadSelected() {
-  if (selectedIds.value.size === 0 || busy.value) {
-    return
-  }
-
-  const comicIds = [...selectedIds.value]
-  busy.value = true
-
-  let created = 0
-  let alreadyDownloaded = 0
-  let failed = 0
-
-  for (const comicId of comicIds) {
-    const result = await commands.downloadComic(comicId)
-    if (result.status === 'ok') {
-      created += 1
-    } else if (result.error.code === 'already-downloaded') {
-      alreadyDownloaded += 1
-    } else {
-      failed += 1
-      console.error(result.error)
-    }
-  }
-
-  busy.value = false
-
-  const parts = [t('favorite.createdTasks', { created })]
-  if (alreadyDownloaded > 0) {
-    parts.push(t('favorite.allDownloaded', { count: alreadyDownloaded }))
-  }
-  if (failed > 0) {
-    parts.push(t('favorite.failedCount', { count: failed }))
-  }
-  message.success(parts.join('，'), { duration: 8000 })
-}
-
-async function exportCbz() {
-  if (selectedIds.value.size === 0 || busy.value) {
-    return
-  }
-
-  const comicIds = [...selectedIds.value]
-  busy.value = true
-  const result = await commands.exportCbzWithoutDownload(comicIds)
-  busy.value = false
-
-  if (result.status === 'error') {
-    console.error(result.error)
-    showError(result.error)
-    return
-  }
-
-  message.success(t('favorite.exportedMsg', { count: comicIds.length }), { duration: 8000 })
-}
 const {
   groups,
   findFavoriteGroup,
@@ -751,8 +609,9 @@ const {
   renameFavoriteGroup,
   removeGroupWithUndo,
 } = useFavoriteGroups()
-const localFolder = ref<string>()
-const localGroup = computed(() => (localFolder.value ? findFavoriteGroup(localFolder.value) : undefined))
+const groupId = ref<string>()
+const localGroup = computed(() => groupId.value ? findFavoriteGroup(groupId.value) : undefined)
+const localFolder = computed(() => !!localGroup.value || inTemporary.value)
 const temporary = ref<ComicInFavorite[]>([])
 const localQuery = ref('')
 const localItems = computed(() => {
@@ -771,13 +630,12 @@ const localItems = computed(() => {
       )
     : items
 })
-const picking = ref(false)
+const picking = computed(() => selectedCount.value > 0)
 const groupMenu = computed(() => [
-  { key: 'temp', label: t('favoriteButton.tempFolder') },
   ...groups.value.map((g) => ({ key: g.id, label: g.name + ' · ' + g.comicIds.length })),
   { key: 'new', label: '＋ ' + t('favorite.groups.create') },
 ])
-const addMenu = computed(() => groupMenu.value.filter((item) => item.key !== 'temp' && item.key !== localFolder.value))
+const addMenu = computed(() => groupMenu.value.filter((item) => item.key !== groupId.value))
 const savedMeta = new Map<number, FavoriteGroupMeta>()
 function metadata() {
   const known = new Map(savedMeta)
@@ -815,7 +673,7 @@ function editGroup(rename = false, useSelection = false) {
       )
       message.success(t('favorite.groups.createSuccess', { name: created.name, count: created.comicIds.length }))
       if (useSelection) endPicking()
-      else switchLocal(created.id)
+      else switchGroup(created.id)
     },
   })
 }
@@ -838,7 +696,7 @@ function deleteGroup() {
     onPositiveClick: () => {
       const undo = removeGroupWithUndo(group.id)
       if (undo) showUndo(t('favorite.groups.deleted', { name: group.name }), undo)
-      switchLocal(undefined)
+      switchGroup()
     },
   })
 }
@@ -850,25 +708,33 @@ async function refreshTemporary() {
   }
 }
 function endPicking() {
-  picking.value = false
-  clearSelection()
+  selectedIds.value.clear()
   savedMeta.clear()
 }
-function switchLocal(key?: string) {
+watch([keyword, localQuery, appliedTags], endPicking)
+watch(picking, active => {
+  if (!active) savedMeta.clear()
+})
+function switchGroup(key?: string) {
   if (key === 'new') return editGroup()
   endPicking()
   localQuery.value = ''
-  localFolder.value = key
-  if (key === 'temp') void refreshTemporary()
+  groupId.value = key
 }
-watch([() => store.currentTabName, () => store.tempFavoritesRevision], ([tab]) => {
-  if (tab === 'favorite' && localFolder.value === 'temp') void refreshTemporary()
-})
+watch(
+  [() => store.currentTabName, () => store.tempFavoritesRevision, inTemporary, groupId],
+  ([tab]) => {
+    if (tab === 'favorite' && inTemporary.value && !groupId.value) void refreshTemporary()
+  },
+  { immediate: true },
+)
 watch(
   () => store.userProfile?.uid,
   (uid) => {
     store.getFavoriteResult = undefined
-    switchLocal(undefined)
+    switchGroup()
+    inTemporary.value = !uid
+    folderIdSelected.value = 0
     tagsExpanded.value = loading.value = loadFailed.value = false
     indexPromptDismissed.clear()
     if (uid) void changeFilter(0, 'FavoriteTime')
@@ -877,7 +743,6 @@ watch(
   { immediate: true, flush: 'sync' },
 )
 function selectVisible() {
-  picking.value = true
   const items = localFolder.value ? localItems.value : displayedComics.value
   for (const item of items) {
     selectedIds.value.add(item.id)
@@ -886,7 +751,6 @@ function selectVisible() {
 }
 function choose(comic: Pick<ComicInFavorite, 'id' | 'author' | 'name'>, multi: boolean) {
   if (!multi) endPicking()
-  picking.value = true
   toggleSelect(comic.id)
   if (!selectedIds.value.size) return endPicking()
   savedMeta.set(comic.id, { name: comic.name, author: comic.author })
@@ -896,7 +760,7 @@ async function removeFromTemporary() {
   busy.value = true
   try {
     const {count,undo} = await removeTemporaryWithUndo([...selectedIds.value])
-    if (localFolder.value === 'temp') endPicking()
+    if (inTemporary.value && !localGroup.value) endPicking()
     if (count) showUndo(t('favorite.unfavorited', {count}), undo)
   } catch (error) {
     console.error(error)
@@ -915,7 +779,8 @@ function removeFromGroup() {
 defineExpose({
   back() {
     if (picking.value) endPicking()
-    else if (localFolder.value) switchLocal()
+    else if (localGroup.value) switchGroup()
+    else if (inTemporary.value && store.userProfile) inTemporary.value = false
     else return false
     return true
   },
@@ -923,81 +788,75 @@ defineExpose({
 </script>
 
 <template>
-  <div class="h-full flex flex-col gap-2" @click.self="endPicking">
+  <div class="relative h-full flex flex-col gap-2" @click.self="endPicking">
     <div class="fav-tools">
-      <template v-if="picking">
-        <b>{{ t('favorite.selected', { count: selectedCount }) }}</b>
-        <n-button size="small" @click="selectVisible">
-          {{
-            t('mobile.selectPage', {
-              count: localFolder ? localItems.length : displayedComics.length,
-            })
-          }}
-        </n-button>
-        <n-dropdown trigger="click" :options="addMenu" @select="addToGroup">
-          <n-button size="small" :disabled="!selectedCount">{{ t('favorite.groups.addTo') }}</n-button>
-        </n-dropdown>
-        <n-button v-if="localFolder === 'temp'" size="small" :disabled="!selectedCount || busy" @click="removeFromTemporary">
-          {{ t('favorite.unfavorite') }}
-        </n-button>
-        <n-button v-if="localGroup" size="small" :disabled="!selectedCount" @click="removeFromGroup">
-          {{ t('favorite.groups.removeSelected') }}
-        </n-button>
-        <n-dropdown trigger="click" :options="actionOptions" @select="handleAction">
-          <n-button size="small" type="primary" :disabled="!selectedCount" :loading="busy">
-            {{ t('favorite.downloadExport', { count: selectedCount }) }}
-          </n-button>
-        </n-dropdown>
-        <n-button class="ml-auto" size="small" quaternary @click="endPicking">{{ t('common.cancel') }}</n-button>
-      </template>
-      <template v-else>
-        <template v-if="!localFolder && store.getFavoriteResult">
-          <n-select
-            v-model:value="folderIdSelected"
-            class="w-28 shrink-0"
-            :options="folderOptions"
-            :show-checkmark="false"
-            size="small"
-            @update-value="changeFilter($event, sortSelected)" />
-          <n-select
-            v-model:value="sortSelected"
-            class="w-24 shrink-0"
-            :options="sortOptions"
-            :show-checkmark="false"
-            size="small"
-            @update-value="changeFilter(folderIdSelected, $event)" />
-        </template>
-        <n-button v-if="localFolder" size="small" quaternary @click="switchLocal()">
-          ← {{ t('favorite.groups.back') }}
-        </n-button>
-        <n-dropdown trigger="click" :options="groupMenu" @select="switchLocal">
-          <button class="group-menu">
-            {{
-              localGroup?.name ??
-              (localFolder ? t('favoriteButton.tempFolder') : t('favorite.groups.toggle', { count: groups.length }))
-            }}
-            ▾
-          </button>
-        </n-dropdown>
-        <n-dropdown
-          v-if="localGroup"
-          trigger="click"
-          :options="[
-            { key: 'edit', label: t('favorite.groups.rename') },
-            { key: 'delete', label: t('favorite.groups.delete') },
-          ]"
-          @select="(key: string) => (key === 'edit' ? editGroup(true) : deleteGroup())">
-          <n-button size="small" quaternary>•••</n-button>
-        </n-dropdown>
-        <n-input
-          v-if="localFolder"
-          v-model:value="localQuery"
-          clearable
+      <template v-if="!localGroup">
+        <n-select
+          :value="inTemporary ? TEMP_FOLDER : folderIdSelected"
+          class="w-32 shrink-0"
+          :options="folderOptions"
+          :show-checkmark="false"
           size="small"
-          class="flex-1"
-          :placeholder="t('search.keywordLabel')" />
+          @update-value="selectFolder" />
+        <n-select
+          v-if="!inTemporary && store.getFavoriteResult"
+          v-model:value="sortSelected"
+          class="w-24 shrink-0"
+          :options="sortOptions"
+          :show-checkmark="false"
+          size="small"
+          @update-value="changeFilter(folderIdSelected, $event)" />
       </template>
+      <n-button v-if="localGroup" size="small" quaternary @click="switchGroup()">
+        ← {{ t('mobile.back') }}
+      </n-button>
+      <n-dropdown trigger="click" :options="groupMenu" @select="switchGroup">
+        <button class="group-menu">
+          {{ localGroup?.name ?? t('favorite.groups.toggle', { count: groups.length }) }}
+          ▾
+        </button>
+      </n-dropdown>
+      <n-dropdown
+        v-if="localGroup"
+        trigger="click"
+        :options="[
+          { key: 'edit', label: t('favorite.groups.rename') },
+          { key: 'delete', label: t('favorite.groups.delete') },
+        ]"
+        @select="(key: string) => (key === 'edit' ? editGroup(true) : deleteGroup())">
+        <n-button size="small" quaternary>•••</n-button>
+      </n-dropdown>
+      <n-input
+        v-if="localFolder"
+        v-model:value="localQuery"
+        clearable
+        size="small"
+        class="flex-1"
+        :placeholder="t('search.keywordLabel')" />
     </div>
+    <ComicBatchBar
+      v-if="picking"
+      :count="selectedCount"
+      :disabled="busy"
+      @clear="endPicking"
+      @page="selectVisible"
+      @cbz="handleAction('export-cbz')"
+      @pdf="handleAction('export-pdf')">
+      <template #before>
+        <n-dropdown trigger="click" :options="addMenu" @select="addToGroup">
+          <n-button size="small" :disabled="busy">{{ t('favorite.groups.addTo') }}</n-button>
+        </n-dropdown>
+        <n-button size="small" type="primary" :disabled="busy" @click="handleAction('download')">
+          {{ t('common.download') }}
+        </n-button>
+      </template>
+      <n-button v-if="localGroup" size="small" type="error" secondary :disabled="busy" @click="removeFromGroup">
+        {{ t('favorite.groups.removeSelected') }}
+      </n-button>
+      <n-button v-else-if="inTemporary" size="small" type="error" secondary :disabled="busy" @click="removeFromTemporary">
+        {{ t('favorite.unfavorite') }}
+      </n-button>
+    </ComicBatchBar>
     <div v-if="localFolder" class="overflow-auto px-2 comic-grid" @click.self="endPicking">
       <div v-if="!localItems.length" class="py-10 text-center text-gray-5 col-span-full">
         {{ t(localGroup ? 'favorite.groups.empty' : 'favorite.emptyFolder') }}
@@ -1021,7 +880,6 @@ defineExpose({
     <div v-else-if="!store.userProfile" class="text-center py-10 text-gray-5">{{ t('favoriteButton.needLogin') }}</div>
     <template v-else>
       <div
-        v-show="!picking"
         v-if="store.getFavoriteResult !== undefined"
         class="flex items-center gap-2 box-border px-2 pt-2">
         <n-input
@@ -1191,6 +1049,9 @@ defineExpose({
   </div>
 </template>
 <style scoped>
+.comic-grid {
+  padding-bottom: var(--batch-space, 0px);
+}
 .fav-tools {
   display: flex;
   align-items: center;

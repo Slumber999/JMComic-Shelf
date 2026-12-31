@@ -96,7 +96,7 @@ consumeQuery(store.pendingNovelSearch ?? '')
               referrerpolicy="no-referrer"
               :draggable="false" />
           </div>
-          <span class="line-clamp-2 text-sm" :title="novel.name ?? ''">{{ novel.name }}</span>
+          <span data-search-text="novel" class="line-clamp-2 text-sm" :title="novel.name ?? ''">{{ novel.name }}</span>
           <span class="line-clamp-1 text-xs text-gray-500">{{ novel.author }}</span>
           <span class="line-clamp-1 text-xs text-gray-500">
             {{

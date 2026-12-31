@@ -1,19 +1,14 @@
 <script setup lang="ts">
+import SearchCategoryRow from '../components/search/SearchCategoryRow.vue'
 import { useFavoriteTags } from '../../search/useFavoriteTags.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhMagnifyingGlass, PhTag } from '@phosphor-icons/vue'
 import { commands } from '../../bindings.ts'
 import type {
   CategoryNode,
-  CategoryResp,
-  Comic,
-  ComicInSearch,
-  CommandError,
   LocalTag,
   NovelMeta,
-  SearchResult,
   SearchSort,
-  TagBlock,
 } from '../../bindings.ts'
 import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
@@ -30,11 +25,12 @@ import SearchHistory from '../components/search/SearchHistory.vue'
 import SearchTagGroups from '../components/search/SearchTagGroups.vue'
 import MobileSheet from '../components/MobileSheet.vue'
 import { clearListCache, readListCache, writeListCache } from '../listCache.ts'
-import { useUndoMessage } from '../../useUndoMessage.ts'
+import { useOfficialCategories } from '../search/useOfficialCategories.ts'
+import { useSearchHistory } from '../search/useSearchHistory.ts'
 import { listLocalHistory } from '../../reader/history.ts'
 import { usePageLayer } from '../useNavStack.ts'
 import { clearListMemory, readListMemory, useListMemory } from '../listMemory.ts'
-import { retryResult } from '../netRetry.ts'
+import { useSearchResults, LATEST_CATEGORY_SLUG, type SearchCard, type ListMode } from '../search/useSearchResults.ts'
 import { LIST_PAGE_SIZE, SEARCH_PAGE_SIZE, pageCountOf, slicePage } from '../paging.ts'
 import { usePullRefresh } from '../usePullRefresh.ts'
 import {
@@ -48,42 +44,19 @@ import { WEEKLY_DAYS, WEEKLY_TYPES, todayWeekday } from '../../weeklySerial.ts'
 import type { DetailTarget, MobileScreen, NovelTarget } from '../useNavStack.ts'
 import { visibleItems } from '../layoutPreferences.ts'
 import { ENGLISH_MANGA_TAG, TAG_BEFORE_ENGLISH, useSearchCategories, useTopCategories } from '../searchCategories.ts'
-import type { SearchCategory } from '../searchCategories.ts'
 
-/// 默认列表就是桌面分类树里的「最新A漫」：全部漫画按最近更新排序（c=0）
-const LATEST_CATEGORY_SLUG = '0'
 const MEMORY_KEY = 'search'
 /// 禁漫去碼是官方标签（本地标签缓存里能看到「禁漫去碼/禁漫去码」），不是分类、也不在排序枚举里：
 /// 分类接口只吃 c+o，search 的排序只有 Latest/View/Picture/Like，所以按标签关键词搜，与分类互斥
 const UNRATED_TAG = '禁漫去碼'
-/// 小说列表接口的排序（mr = 最近更新）与默认排行榜（周榜，与排行榜页一致）
-const NOVEL_ORDER = 'mr'
 const DEFAULT_RANKING_ORDER = 'mv_w'
-/// 搜索历史与桌面同一个 key：点击复用、可清空
-const HISTORY_KEY = 'search:history'
-const MAX_HISTORY = 20
-/// 官方标签/分类本地缓存：进页面先用缓存渲染（0 延迟），后台再刷新
-const TAGS_CACHE_KEY = 'search:tagsCache'
-const CATEGORIES_CACHE_KEY = 'search:categoriesCache'
-/// 超过 24 小时算陈旧：仍然先显示缓存，只是会顺带后台刷新（不清空）
-const OFFICIAL_CACHE_TTL_MS = 24 * 60 * 60 * 1000
-/// 缓存只存渲染需要的字段，并设上限：标签分组/每组标签/单个标签名，超预算再从后往前丢
-const MAX_CACHED_TAG_BLOCKS = 40
-const MAX_CACHED_TAGS_PER_BLOCK = 200
-const MAX_CACHED_TAG_NAME_LENGTH = 60
-const MAX_CACHED_TAG_TITLE_LENGTH = 40
-const MAX_CACHED_CATEGORIES = 200
-const TAGS_CACHE_CHARS_BUDGET = 192 * 1024
 /// 首屏前 6 张不吃懒加载（两行），其余一律 lazy
 const EAGER_COVERS = 6
-
-/// idle = 空闲态（不预取任何列表）；其余都是结果态，结果区排在标签区下方
-type ListMode = 'idle' | 'latest' | 'category' | 'search' | 'novel' | 'ranking' | 'weekly'
 
 interface SearchCache {
   context: string
   page: number
-  results: ComicInSearch[]
+  results: SearchCard[]
   total: number
 }
 
@@ -100,197 +73,15 @@ function sortTags(tags: string[]): string[] {
   })
 }
 
-/// localStorage 里的一条缓存：savedAt 用来判断是否超过 24 小时
-interface OfficialCacheEntry<T> {
-  savedAt: number
-  data: T
-}
-
-/// 读缓存：JSON 坏了、结构不对、字段缺失都当作没有缓存（返回 undefined），不影响页面
-function readOfficialCache<T>(
-  key: string,
-  normalize: (raw: unknown) => T | undefined,
-): OfficialCacheEntry<T> | undefined {
-  try {
-    const raw = localStorage.getItem(key)
-    if (raw === null || raw === '') {
-      return undefined
-    }
-    const parsed: unknown = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return undefined
-    }
-    const data = normalize((parsed as { data?: unknown }).data)
-    if (data === undefined) {
-      return undefined
-    }
-    const savedAtRaw = (parsed as { savedAt?: unknown }).savedAt
-    const savedAt =
-      typeof savedAtRaw === 'number' && Number.isFinite(savedAtRaw) ? savedAtRaw : 0
-    return { savedAt, data }
-  } catch {
-    return undefined
-  }
-}
-
-/// 标签缓存只认「分组标题 + 标签名」：坏字段跳过，去重并按上限截断
-function normalizeCachedTagBlocks(raw: unknown): TagBlock[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined
-  }
-  const blocks: TagBlock[] = []
-  for (const item of raw) {
-    if (blocks.length >= MAX_CACHED_TAG_BLOCKS) {
-      break
-    }
-    if (item === null || typeof item !== 'object') {
-      continue
-    }
-    const content = (item as { content?: unknown }).content
-    if (!Array.isArray(content)) {
-      continue
-    }
-    const names: string[] = []
-    for (const value of content) {
-      if (typeof value !== 'string') {
-        continue
-      }
-      const name = value.trim()
-      const truncated =
-        name.length > MAX_CACHED_TAG_NAME_LENGTH ? name.slice(0, MAX_CACHED_TAG_NAME_LENGTH) : name
-      if (truncated === '' || names.includes(truncated)) {
-        continue
-      }
-      names.push(truncated)
-      if (names.length >= MAX_CACHED_TAGS_PER_BLOCK) {
-        break
-      }
-    }
-    if (names.length === 0) {
-      continue
-    }
-    const titleRaw = (item as { title?: unknown }).title
-    const title =
-      typeof titleRaw === 'string' ? titleRaw.trim().slice(0, MAX_CACHED_TAG_TITLE_LENGTH) : ''
-    blocks.push({ title, content: names })
-  }
-  return blocks.length > 0 ? blocks : undefined
-}
-
-/// 分类缓存只留按钮需要的 id/name/slug：子分类树和作品数体积大且搜索页不用
-function normalizeCachedCategories(raw: unknown): CategoryNode[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined
-  }
-  const categories: CategoryNode[] = []
-  for (const item of raw) {
-    if (categories.length >= MAX_CACHED_CATEGORIES) {
-      break
-    }
-    if (item === null || typeof item !== 'object') {
-      continue
-    }
-    const node = item as { id?: unknown; name?: unknown; slug?: unknown }
-    if (typeof node.id !== 'number' || !Number.isFinite(node.id)) {
-      continue
-    }
-    if (typeof node.name !== 'string' || typeof node.slug !== 'string') {
-      continue
-    }
-    categories.push({
-      id: node.id,
-      name: node.name,
-      slug: node.slug,
-      totalAlbums: 0,
-      subCategories: [],
-    })
-  }
-  return categories.length > 0 ? categories : undefined
-}
-
-/// 按字符预算裁剪标签缓存：超了从后往前丢分组，保证 localStorage 写得进去
-function fitCachedTagBlocks(blocks: TagBlock[]): TagBlock[] {
-  const fitted: TagBlock[] = []
-  let chars = 0
-  for (const block of blocks) {
-    const entry: TagBlock = {
-      title: block.title,
-      content: block.content.slice(0, MAX_CACHED_TAGS_PER_BLOCK),
-    }
-    const size = JSON.stringify(entry).length + 1
-    if (chars + size > TAGS_CACHE_CHARS_BUDGET) {
-      break
-    }
-    fitted.push(entry)
-    chars += size
-  }
-  return fitted
-}
-
-function writeOfficialCache<T>(key: string, savedAt: number, data: T): void {
-  try {
-    localStorage.setItem(key, JSON.stringify({ savedAt, data }))
-  } catch {
-    // 配额满 / 隐私模式：旧缓存不动，界面继续用内存里的最新数据
-  }
-}
-
 const { t } = useI18n()
 const store = useStore()
 const message = useMessage()
-const showUndo = useUndoMessage()
 const { host, scrollToTop } = useScreenScroll()
 const { save, restore } = useListMemory(MEMORY_KEY)
 const props = defineProps<{ initialKeyword?: string }>()
 const emit = defineEmits<{ navigate: [screen: MobileScreen, detail?: DetailTarget | NovelTarget] }>()
 
-/// 同步读缓存并在首次渲染前塞进 store：标签第一次画出来就有内容，不用等接口
-const cachedTags = readOfficialCache(TAGS_CACHE_KEY, normalizeCachedTagBlocks)
-const cachedCategories = readOfficialCache(CATEGORIES_CACHE_KEY, normalizeCachedCategories)
-/// 两个缓存里更早的时间戳决定整份官方数据是否陈旧（缺失也按陈旧处理）
-let officialCacheSavedAt: number | undefined
-if (cachedTags !== undefined) {
-  officialCacheSavedAt = cachedTags.savedAt
-}
-if (cachedCategories !== undefined) {
-  officialCacheSavedAt =
-    officialCacheSavedAt === undefined
-      ? cachedCategories.savedAt
-      : Math.min(officialCacheSavedAt, cachedCategories.savedAt)
-}
-if (
-  store.categoryResp === undefined &&
-  (cachedTags !== undefined || cachedCategories !== undefined)
-) {
-  store.categoryResp = {
-    categories: cachedCategories?.data ?? [],
-    blocks: cachedTags?.data ?? [],
-  }
-}
-
-/// 缓存缺失或超过 24 小时：仍然先显示旧缓存，只是会在后台刷一次
-function isOfficialCacheStale(): boolean {
-  return (
-    officialCacheSavedAt === undefined ||
-    Date.now() - officialCacheSavedAt > OFFICIAL_CACHE_TTL_MS
-  )
-}
-
-/// 请求成功才写缓存
-function cacheOfficialTags(resp: CategoryResp): void {
-  const tags = fitCachedTagBlocks(normalizeCachedTagBlocks(resp.blocks) ?? [])
-  const categories = normalizeCachedCategories(resp.categories) ?? []
-  const savedAt = Date.now()
-  if (tags.length > 0) {
-    writeOfficialCache(TAGS_CACHE_KEY, savedAt, tags)
-  }
-  if (categories.length > 0) {
-    writeOfficialCache(CATEGORIES_CACHE_KEY, savedAt, categories)
-  }
-  if (tags.length > 0 || categories.length > 0) {
-    officialCacheSavedAt = savedAt
-  }
-}
+const { isOfficialCacheStale, loadOfficialTags } = useOfficialCategories()
 
 const keyword = ref('')
 const mode = ref<ListMode>('idle')
@@ -300,13 +91,6 @@ const weeklyDate = ref(todayWeekday())
 const activeQuery = ref('')
 const activeCategory = ref<CategoryNode>()
 const activeTag = ref<string>()
-const results = ref<ComicInSearch[]>([])
-const novels = ref<NovelMeta[]>([])
-const total = ref(0)
-const page = ref(1)
-const loading = ref(false)
-const failed = ref(false)
-const loaded = ref(false)
 /// 用户本次手动切换标签区（undefined = 跟随默认）；回到 idle 或重新搜索时重置
 const tagManualOpen = ref<boolean>()
 /// 标签区由状态推导：未搜索态默认展开，结果态默认收起；手动切换只影响当次，不持久化
@@ -318,8 +102,26 @@ const monthSelected = ref(0)
 /// 排行榜自己的子选项：类型（与首页分类同源，'0' = 全部）+ 周期（总/月/周/日）
 const rankingCategory = ref(LATEST_CATEGORY_SLUG)
 const rankingOrder = ref(DEFAULT_RANKING_ORDER)
-const history = ref<string[]>([])
-loadHistory()
+const { results, novels, total, page, loading, failed, loaded, load, clearResults, invalidate } =
+  useSearchResults({
+    criteria: () => ({
+      mode: mode.value, query: activeQuery.value, sort: sortSelected.value,
+      year: yearSelected.value, month: monthSelected.value, category: activeCategory.value?.slug,
+      rankingCategory: rankingCategory.value, rankingOrder: rankingOrder.value,
+      weeklyType: weeklyType.value, weeklyDate: weeklyDate.value,
+    }),
+    onComic(comic) {
+      resetToInitial()
+      openComic(comic)
+    },
+    onFailure(hadData, error) {
+      if (hadData) message.warning(t('mobile.refreshFailedApi', { api: apiLabel.value }))
+      else if (error) showError(error)
+    },
+    onCardsReady: measureCardHeight,
+  })
+
+const { history, loadHistory, pushHistory, removeHistory } = useSearchHistory()
 /// 焦点在搜索框（或历史面板）里时，历史面板展开在搜索框正下方
 const historyOpen = ref(false)
 usePageLayer(historyOpen, () => {
@@ -357,8 +159,6 @@ const favoriteTags = useFavoriteTags(() => showSection('savedTags'))
 watch(() => showSection('localTags'), (shown) => {
   if (shown) void loadLocalTags()
 }, { immediate: true })
-/// 连点分类/标签/翻页时只认最后一次请求
-let requestId = 0
 let handledPendingSearch = false
 
 /// 分类请求会缓存到 store，整个会话只拉一次
@@ -367,14 +167,18 @@ const topCategories = useTopCategories()
 const categoryItems = useSearchCategories(topCategories)
 const categoryButtons = computed(() => {
   const byId = new Map(categoryItems.value.map((item) => [item.id, item]))
-  return visibleItems('categories', [...byId.keys()]).map((id) => byId.get(id)!)
+  return visibleItems('categories', [...byId.keys()]).map((id) => ({
+    id, label: byId.get(id)!.label, title: id === 'unrated' ? t('mobile.unratedHint') : undefined,
+  }))
 })
 const activeCategoryButton = computed(() => {
   if (mode.value === 'search' && activeQuery.value === UNRATED_TAG) return 'unrated'
   return activeCategory.value ? 'category:' + activeCategory.value.id : mode.value
 })
 
-function selectCategoryButton(item: SearchCategory) {
+function selectCategoryButton(id: string) {
+  const item = categoryItems.value.find(category => category.id === id)
+  if (!item) return
   if (item.category) selectCategory(item.category)
   else if (item.id === 'latest') showLatest()
   else if (item.id === 'novel') selectNovel()
@@ -420,11 +224,17 @@ const operatorSelectedTags = computed(() => {
 
 const listLength = computed(() => (isNovelMode.value ? novels.value.length : results.value.length))
 
+const rankingCategories = computed(() => [
+  { id: LATEST_CATEGORY_SLUG, label: t('ranking.all') },
+  ...topCategories.value.map(category => ({ id: category.slug, label: category.name })),
+])
+const weeklyTypes = computed(() => WEEKLY_TYPES.map(item => ({ id: item.value, label: t(item.labelKey) })))
+const weeklyDays = computed(() => WEEKLY_DAYS.map(day => ({ id: day.date, label: t(day.labelKey) })))
 const rankingOrders = computed(() => [
-  { value: 'mv', label: t('ranking.total') },
-  { value: 'mv_m', label: t('ranking.month') },
-  { value: 'mv_w', label: t('ranking.week') },
-  { value: 'mv_t', label: t('ranking.day') },
+  { id: 'mv', label: t('ranking.total') },
+  { id: 'mv_m', label: t('ranking.month') },
+  { id: 'mv_w', label: t('ranking.week') },
+  { id: 'mv_t', label: t('ranking.day') },
 ])
 
 const apiLabel = computed(() => {
@@ -476,164 +286,6 @@ const drawerLabel = computed(() =>
   drawerOpen.value ? t('common.collapse') : t('common.expand'),
 )
 
-/// 官方分类/榜单纯排序：与桌面 sortToOrder 同一套映射
-function sortToOrder(sort: SearchSort): string {
-  switch (sort) {
-    case 'View':
-      return 'mv'
-    case 'Picture':
-      return 'mp'
-    case 'Like':
-      return 'tf'
-    default:
-      return 'mr'
-  }
-}
-
-/// 搜索结果里纯数字关键词会直接返回一本漫画，交给详情页
-function isComicVariant(data: unknown): data is { Comic: Comic } {
-  return data !== null && typeof data === 'object' && 'Comic' in data
-}
-
-/// 列表请求失败：已经有内容就保留旧列表 + 轻提示，第一次就没取到才进失败态
-function handleLoadFailure(error: CommandError, hadData: boolean) {
-  if (hadData) {
-    loaded.value = true
-    message.warning(t('mobile.refreshFailedApi', { api: apiLabel.value }))
-    return
-  }
-  showError(error)
-  failed.value = true
-}
-
-async function load(nextPage: number) {
-  if (mode.value === 'idle') {
-    return
-  }
-  if (mode.value === 'search' && activeQuery.value.trim() === '') {
-    return
-  }
-
-  // 临时测量：列表接口耗时 / 卡片进 DOM 耗时（页面时钟，和封面 Resource Timing 同一基准）
-  loading.value = true
-  failed.value = false
-  loaded.value = false
-  const currentRequest = ++requestId
-  const hadData = listLength.value > 0
-
-  try {
-    if (mode.value === 'novel') {
-      // 小说接口忽略 page，一次取完整份列表
-      const result = await retryResult(() => commands.getNovelList(NOVEL_ORDER, 1))
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      novels.value = result.data.list ?? []
-      results.value = []
-      total.value = result.data.total
-      page.value = 1
-      loaded.value = true
-      return
-    }
-
-    if (mode.value === 'weekly') {
-      const result = await retryResult(() =>
-        commands.getSerialization(weeklyType.value, weeklyDate.value, nextPage),
-      )
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      // 每周更新的对象只用到 id / 名称 / 作者，卡片不区分具体类型
-      results.value = result.data.list as unknown as typeof results.value
-      total.value = result.data.total
-      page.value = nextPage
-      loaded.value = true
-      return
-    }
-
-    let data: SearchResult
-    if (mode.value === 'ranking') {
-      const result = await retryResult(() =>
-        commands.getRanking(rankingCategory.value, rankingOrder.value, nextPage),
-      )
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      data = result.data
-    } else if (mode.value === 'category' && activeCategory.value !== undefined) {
-      const slug = activeCategory.value.slug
-      const result = await retryResult(() =>
-        commands.getRanking(slug, sortToOrder(sortSelected.value), nextPage),
-      )
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      data = result.data
-    } else if (mode.value === 'search') {
-      const result = await retryResult(() =>
-        commands.search(
-          activeQuery.value,
-          nextPage,
-          sortSelected.value,
-          yearSelected.value === 0 ? null : yearSelected.value,
-          monthSelected.value === 0 ? null : monthSelected.value,
-        ),
-      )
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      if (isComicVariant(result.data)) {
-        // 直接按禁漫号命中：先回到空闲态（清关键词、展开标签），再进详情。
-        resetToInitial()
-        emit('navigate', 'detail', { comicId: result.data.Comic.id, title: result.data.Comic.name })
-        return
-      }
-      data = result.data.SearchResult
-    } else {
-      const result = await retryResult(() =>
-        commands.getRanking(LATEST_CATEGORY_SLUG, sortToOrder(sortSelected.value), nextPage),
-      )
-      if (currentRequest !== requestId) return
-      if (result.status === 'error') {
-        handleLoadFailure(result.error, hadData)
-        return
-      }
-      data = result.data
-    }
-
-    novels.value = []
-    results.value = data.content
-    total.value = data.total
-    page.value = nextPage
-    loaded.value = true
-    void measureCardHeight()
-  } catch (error) {
-    console.error(error)
-    if (currentRequest === requestId) {
-      if (hadData) {
-        loaded.value = true
-        message.warning(t('mobile.refreshFailedApi', { api: apiLabel.value }))
-      } else {
-        failed.value = true
-      }
-    }
-  } finally {
-    if (currentRequest === requestId) {
-      loading.value = false
-    }
-  }
-}
-
 function changePage(next: number) {
   // 小说列表已经全在本地，翻页只换页码
   if (isNovelMode.value) {
@@ -676,7 +328,7 @@ async function refresh() {
 
 const { pullDistance, refreshing } = usePullRefresh(refresh)
 
-function openComic(comic: ComicInSearch) {
+function openComic(comic: Pick<SearchCard, 'id' | 'name'>) {
   emit('navigate', 'detail', { comicId: comic.id, title: comic.name })
 }
 
@@ -698,10 +350,7 @@ function enterMode(next: ListMode) {
   activeQuery.value = ''
   keyword.value = ''
   selectedTags.value = []
-  results.value = []
-  novels.value = []
-  total.value = 0
-  page.value = 1
+  clearResults()
   historyOpen.value = false
 }
 
@@ -1007,59 +656,6 @@ const statusEmpty = computed(
   () => !statusLoading.value && !failed.value && loaded.value && listLength.value === 0,
 )
 
-// ---------- 搜索历史 ----------
-
-function readStoredHistory(): string[] {
-  try {
-    const raw = localStorage.getItem(HISTORY_KEY)
-    const parsed: unknown = raw === null ? [] : JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === 'string').slice(0, MAX_HISTORY)
-      : []
-  } catch {
-    // localStorage 不可用（隐私模式）时按没有历史处理
-    return []
-  }
-}
-
-function loadHistory() {
-  history.value = readStoredHistory()
-}
-
-function saveHistory() {
-  try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(history.value))
-  } catch {
-    // 写不进去不影响搜索
-  }
-}
-
-function pushHistory(value: string) {
-  const trimmed = value.trim()
-  if (trimmed === '') {
-    return
-  }
-  // 读最新存储再合并：隐藏的旧搜索页不能拿过期内存数组把其它页写入的历史盖掉
-  const latest = readStoredHistory()
-  history.value = [trimmed, ...latest.filter((item) => item !== trimmed)].slice(0, MAX_HISTORY)
-  saveHistory()
-}
-
-function removeHistory(value?: string) {
-  const before = readStoredHistory()
-  const removed = before.filter((item) => value === undefined || item === value)
-  if (!removed.length) return
-  history.value = value === undefined ? [] : before.filter((item) => item !== value)
-  saveHistory()
-  showUndo(t(value === undefined ? 'undo.historyAll' : 'undo.history'), () => {
-    const latest = readStoredHistory()
-    const additions = latest.filter((item) => !before.includes(item))
-    history.value = [...additions, ...before.filter((item) => removed.includes(item) || latest.includes(item))].slice(0, MAX_HISTORY)
-    saveHistory()
-    return true
-  })
-}
-
 /// 点历史 = 填回搜索框再搜一次
 function useHistory(value: string) {
   keyword.value = value
@@ -1077,66 +673,16 @@ function resetToInitial() {
   sortSelected.value = 'Latest'
   yearSelected.value = 0
   monthSelected.value = 0
-  results.value = []
-  novels.value = []
-  total.value = 0
-  page.value = 1
-  loaded.value = false
-  failed.value = false
-  loading.value = false
+  clearResults()
   mode.value = 'idle'
   tagOperatorMode.value = null
   endSearchSession()
   // 回到未搜索态：清掉手动状态，标签区自动展开
   tagManualOpen.value = undefined
-  // 作废在途请求：回到空闲态后它们不该再把结果写回来
-  requestId += 1
   keywordInput.value?.blur()
   clearListMemory(MEMORY_KEY)
   clearListCache(MEMORY_KEY)
   scrollToTop()
-}
-
-/// force = 下拉刷新，跳过缓存判断与在途请求合并，始终请求最新
-let officialRequest: Promise<void> | undefined
-let officialRequestSeq = 0
-
-async function loadOfficialTags(force = false): Promise<void> {
-  if (!force && officialRequest !== undefined) {
-    await officialRequest
-    return
-  }
-  const seq = ++officialRequestSeq
-  const task = (async () => {
-    try {
-      const result = await commands.getCategories()
-      // 期间又发起了更新的一次请求：旧结果丢掉
-      if (seq !== officialRequestSeq) {
-        return
-      }
-      if (result.status === 'error') {
-        console.error(result.error)
-        return
-      }
-      store.categoryResp = result.data
-      cacheOfficialTags(result.data)
-    } catch (error) {
-      // 断网/后端失败：保留缓存，不给用户弹错
-      console.error(error)
-    }
-  })()
-  if (force) {
-    await task
-    return
-  }
-  officialRequest = task
-  try {
-    await task
-  } finally {
-    if (officialRequest === task) {
-      officialRequest = undefined
-    }
-  }
 }
 
 /// 返回这一屏时恢复的列表状态：只有上下文一致才恢复页码和滚动位置
@@ -1304,6 +850,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  invalidate()
   clearSearchResetHandler(searchResetToken)
   if (isIdle.value) {
     return
@@ -1365,77 +912,18 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="categoryButtons.length || sortable || mode === 'ranking' || mode === 'weekly'" class="head">
-      <div v-if="categoryButtons.length" class="category-bar">
-        <button
-          v-for="item in categoryButtons"
-          :key="item.id"
-          class="category-chip"
-          :class="{ active: item.id === activeCategoryButton }"
-          :aria-pressed="item.id === activeCategoryButton"
-          :title="item.id === 'unrated' ? t('mobile.unratedHint') : undefined"
-          type="button"
-          @click="selectCategoryButton(item)">
-          {{ item.label }}
-        </button>
-      </div>
-
-      <!-- 排行榜：第一排类型（与首页分类同源，'0' = 全部），第二排周期；两排都单选，组合起来请求 -->
+      <search-category-row
+        v-if="categoryButtons.length"
+        :items="categoryButtons"
+        :active="activeCategoryButton"
+        @select="selectCategoryButton" />
       <template v-if="mode === 'ranking'">
-        <div class="category-bar sub">
-          <button
-            class="category-chip sm"
-            :class="{ active: rankingCategory === LATEST_CATEGORY_SLUG }"
-            type="button"
-            @click="selectRankingCategory(LATEST_CATEGORY_SLUG)">
-            {{ t('ranking.all') }}
-          </button>
-          <button
-            v-for="category in topCategories"
-            :key="category.id"
-            class="category-chip sm"
-            :class="{ active: rankingCategory === category.slug }"
-            type="button"
-            @click="selectRankingCategory(category.slug)">
-            {{ category.name }}
-          </button>
-        </div>
-        <div class="category-bar sub">
-          <button
-            v-for="item in rankingOrders"
-            :key="item.value"
-            class="category-chip sm"
-            :class="{ active: rankingOrder === item.value }"
-            type="button"
-            @click="selectRankingOrder(item.value)">
-            {{ item.label }}
-          </button>
-        </div>
+        <search-category-row secondary :items="rankingCategories" :active="rankingCategory" @select="selectRankingCategory" />
+        <search-category-row secondary :items="rankingOrders" :active="rankingOrder" @select="selectRankingOrder" />
       </template>
-
-      <!-- 每周连载更新：类型（全部/日漫/韩漫）+ 星期（周一..周日） -->
       <template v-if="mode === 'weekly'">
-        <div class="category-bar sub">
-          <button
-            v-for="item in WEEKLY_TYPES"
-            :key="item.value"
-            class="category-chip sm"
-            :class="{ active: weeklyType === item.value }"
-            type="button"
-            @click="selectWeeklyType(item.value)">
-            {{ t(item.labelKey) }}
-          </button>
-        </div>
-        <div class="category-bar sub">
-          <button
-            v-for="day in WEEKLY_DAYS"
-            :key="day.date"
-            class="category-chip sm"
-            :class="{ active: weeklyDate === day.date }"
-            type="button"
-            @click="selectWeeklyDay(day.date)">
-            {{ t(day.labelKey) }}
-          </button>
-        </div>
+        <search-category-row secondary :items="weeklyTypes" :active="weeklyType" @select="selectWeeklyType" />
+        <search-category-row secondary :items="weeklyDays" :active="weeklyDate" @select="selectWeeklyDay" />
       </template>
 
       <!-- 筛选条：只在接受排序的列表里出现（小说只有最近更新，排行榜用自己的子选项） -->
@@ -1573,7 +1061,6 @@ onBeforeUnmount(() => {
           @update:page="changePage" />
       </template>
     </template>
-
 
     <mobile-sheet
       :showing="operatorSheetShowing"
@@ -1720,54 +1207,6 @@ onBeforeUnmount(() => {
 .search-button:disabled {
   opacity: 0.6;
 }
-
-.category-bar {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 2px;
-  scrollbar-width: none;
-}
-
-.category-bar::-webkit-scrollbar {
-  display: none;
-}
-
-.category-chip {
-  flex: 0 0 auto;
-  padding: 6px 14px;
-  border: 1px solid #ffd6b0;
-  border-radius: 999px;
-  background: #fff;
-  color: #d96200;
-  font-size: 13px;
-}
-
-.category-chip.active {
-  border-color: #ff7a00;
-  background: #ff7a00;
-  color: #fff;
-  font-weight: 600;
-}
-
-/* 排行榜的周/月/总/日：比分类小一号，表示它属于当前分类的子选项 */
-.category-chip.sm {
-  padding: 4px 12px;
-  font-size: 12px;
-}
-
-.category-bar.sub .category-chip {
-  border-color: #e6e6e6;
-  color: #666;
-}
-
-.category-bar.sub .category-chip.active {
-  border-color: #ff7a00;
-  background: #fff2e6;
-  color: #d96200;
-}
-
-
 
 .tag-drawer {
   border-radius: 12px;

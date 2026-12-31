@@ -1,6 +1,7 @@
 import { computed, nextTick, ref, watch, watchEffect } from 'vue'
 import { DropdownOption } from 'naive-ui'
 import { ChapterInfo, DownloadTaskState } from '../../bindings.ts'
+import { useMenuEscape } from '../../desktopOverlay.ts'
 import { useStore } from '../../store.ts'
 import { useMarqueeSelection } from '../../marqueeSelection.ts'
 import { useI18n } from '../../i18n.ts'
@@ -88,6 +89,7 @@ export function useChapterCheckbox(options: {
   const dropdownX = ref<number>(0)
   const dropdownY = ref<number>(0)
   const dropdownShowing = ref<boolean>(false)
+  useMenuEscape(() => dropdownShowing.value, () => { dropdownShowing.value = false })
   const dropdownOptions: DropdownOption[] = [
     {
       label: t('chapterExport.check'),
@@ -134,6 +136,10 @@ export function useChapterCheckbox(options: {
   ]
 
   async function showDropdown(e: MouseEvent) {
+    // 章节和框选范围保留勾选菜单，列表空白处交给漫画详情菜单。
+    if (!selectedIds.value.size && !(e.target instanceof Element && e.target.closest('[data-key]'))) return
+    e.preventDefault()
+    e.stopPropagation()
     dropdownShowing.value = false
     await nextTick()
     dropdownShowing.value = true

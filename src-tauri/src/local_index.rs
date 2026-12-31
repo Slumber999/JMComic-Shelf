@@ -288,6 +288,12 @@ pub(crate) fn count_tags(per_comic: HashMap<i64, Vec<String>>) -> Vec<LocalTag> 
     let mut counter: HashMap<String, u32> = HashMap::new();
     for tags in per_comic.into_values() {
         for tag in tags {
+            if tag
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+            {
+                continue;
+            }
             *counter.entry(tag).or_insert(0) += 1;
         }
     }
@@ -382,6 +388,16 @@ mod tests {
         assert_eq!(lite.tags, vec!["标签A", "标签B"]);
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn count_tags_skips_blank_names() {
+        let names = ["", " \t", "　", " \u{200b} ", "\u{feff}", "3P", "A B"];
+        let tags = count_tags(HashMap::from([(1, names.map(String::from).to_vec())]));
+        assert_eq!(
+            tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["3P", "A B"]
+        );
     }
 
     #[test]

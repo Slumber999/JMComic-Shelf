@@ -50,6 +50,46 @@ class MainActivity : TauriActivity() {
 
     private class PendingSave(val bytes: ByteArray, val mime: String, val name: String)
 
+    // 只接管页面声明可站内搜索的文字。输入框等区域保留 WebView 原生编辑菜单。
+    private var selectionMode: android.view.ActionMode? = null
+
+    override fun onActionModeStarted(mode: android.view.ActionMode) {
+        super.onActionModeStarted(mode)
+        val web = findWebView(window.decorView) ?: return
+        selectionMode = mode
+        web.evaluateJavascript("window.__jmSelection?.('labels')") { result ->
+            if (selectionMode !== mode) return@evaluateJavascript
+            val labels = runCatching { org.json.JSONArray(result) }.getOrNull() ?: return@evaluateJavascript
+            if (labels.length() != 2) return@evaluateJavascript
+            mode.menu.clear()
+            for ((index, action) in listOf("search", "copy").withIndex()) {
+                mode.menu.add(0, android.view.View.generateViewId(), index, labels.getString(index)).apply {
+                    setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
+                    setOnMenuItemClickListener {
+                        // 点下时重新读取选区，拖动手柄调整范围后仍以最新文本为准。
+                        web.evaluateJavascript("window.__jmSelection?.('$action')") { value ->
+                            if (action == "copy") {
+                                val text = runCatching { org.json.JSONTokener(value).nextValue() as? String }.getOrNull()
+                                if (!text.isNullOrEmpty()) {
+                                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText(null, text))
+                                }
+                            }
+                            if (selectionMode === mode) mode.finish()
+                        }
+                        true
+                    }
+                }
+            }
+            mode.invalidateContentRect()
+        }
+    }
+
+    override fun onActionModeFinished(mode: android.view.ActionMode) {
+        if (selectionMode === mode) selectionMode = null
+        super.onActionModeFinished(mode)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // 取证顺序：先看上次进程怎么没的（native 崩溃/LMK/ANR 不走 Java handler，只有这里查得到），
         // 再把上次的 Java 崩溃吐到 logcat，最后装 handler；super.onCreate 放最后，WebView 初始化崩了也能留痕

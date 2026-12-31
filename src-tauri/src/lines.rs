@@ -1,7 +1,7 @@
 //! 线路管理：API 线路测速 + 图片线路自动 fallback
 //!
 //! - **API 线路**：设置页可以一键对官方 6 条线路做轻量测速（并发请求 `/categories`），按延迟排序后选用最快的；
-//!   请求失败时按运行时顺序自动换线（见 jm_client::client 的 jm_request）
+//!   请求失败时按运行时顺序自动换线（见 jm_client::transport 的 jm_request）
 //! - **图片线路**：默认 host 是 `IMAGE_DOMAIN`，某条图片 CDN 挂掉就会出现「能搜到但下载 0 进度」
 
 use std::collections::HashMap;

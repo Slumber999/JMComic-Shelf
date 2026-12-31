@@ -100,6 +100,8 @@ async function downloadCheckedChapters() {
     submitting.value = false
   }
 }
+const canDownload = computed(() => targets.value.length > 0 && !submitting.value)
+defineExpose({ actionLabel, canDownload, downloadCheckedChapters })
 </script>
 
 <template>
@@ -123,7 +125,7 @@ async function downloadCheckedChapters() {
       <n-button
         size="small"
         type="primary"
-        :disabled="!targets.length"
+        :disabled="!canDownload"
         :loading="submitting"
         @click="downloadCheckedChapters">
         {{ actionLabel }}

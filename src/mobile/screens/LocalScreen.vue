@@ -4,7 +4,7 @@ let tagsExpandedInSession = false
 </script>
 
 <script setup lang="ts">
-import { enqueuePdf } from '../../pdfTasks.ts'
+import { useLocalExports } from '../local/useLocalExports.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhArrowClockwise, PhArrowsDownUp, PhBooks, PhSquaresFour, PhTag } from '@phosphor-icons/vue'
 import { useDialog, useMessage } from 'naive-ui'
@@ -19,7 +19,7 @@ import ListStatus from '../components/ListStatus.vue'
 import MobilePager from '../components/MobilePager.vue'
 import PullRefreshBar from '../components/PullRefreshBar.vue'
 import SelectionBar from '../components/SelectionBar.vue'
-import ChapterChooseSheet from '../components/ChapterChooseSheet.vue'
+import LocalPdfSheet from '../components/LocalPdfSheet.vue'
 import TagChips from '../components/TagChips.vue'
 import { tagExpandLabel, useTagCloudPaging } from '../../tagCloudPaging.ts'
 import { clearListMemory, readListMemory, useListMemory } from '../listMemory.ts'
@@ -33,7 +33,6 @@ import type { ShelfBook } from '../components/shelf/ShelfCanvas.vue'
 import { openReaderForComic } from '../../reader/localReader.ts'
 import GalleryPanel from '../components/GalleryPanel.vue'
 import { galleryEnabled } from '../useGalleryEnabled.ts'
-import { useZipExport } from '../useZipExport.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 import { usePageLayer } from '../useNavStack.ts'
 
@@ -88,12 +87,6 @@ watch(tagsExpanded, (value) => {
 })
 const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit } =
   useSelection()
-const {
-  exporting: zipExporting,
-  done: zipDone,
-  total: zipTotal,
-  exportZip,
-} = useZipExport()
 
 onMounted(() => registerSelection('local', { active: () => selecting.value, exit }))
 onBeforeUnmount(() => registerSelection('local'))
@@ -425,152 +418,10 @@ async function deleteSelected() {
   }
 }
 
-/// 选中漫画导出 zip：一本一个 zip，全部落在后端下载目录里，完成后提示完整路径
-/// 多章漫画：选章节 + 合并/拆分，返回 undefined 表示取消
-const pdfSheetShowing = ref(false)
-const pdfSheetComic = ref<Comic | undefined>(undefined)
-const pdfSheetDefault = ref<number[]>([])
-const pdfSplitMode = ref(false)
-let pdfSheetResolve: ((value: { ids: number[]; split: boolean } | undefined) => void) | undefined
-
-/// 章节选择用详情页那套底部弹窗；多一个「合并/拆分」选择器
-function pickPdfChapters(comic: Comic): Promise<{ ids: number[]; split: boolean } | undefined> {
-  const chapters = comic.chapterInfos
-  if (chapters.length === 0) {
-    return Promise.resolve({ ids: [], split: false })
-  }
-  if (chapters.length === 1) {
-    return Promise.resolve({ ids: [chapters[0].chapterId], split: false })
-  }
-
-  pdfSheetComic.value = comic
-  pdfSheetDefault.value = chapters.map((chapter) => chapter.chapterId)
-  pdfSplitMode.value = false
-  pdfSheetShowing.value = true
-  return new Promise((resolve) => {
-    pdfSheetResolve = resolve
-  })
-}
-
-function finishPdfSheet(result: { ids: number[]; split: boolean } | undefined) {
-  pdfSheetShowing.value = false
-  pdfSheetResolve?.(result)
-  pdfSheetResolve = undefined
-}
-
-watch(pdfSheetShowing, (showing) => {
-  if (!showing && pdfSheetResolve !== undefined) {
-    const resolve = pdfSheetResolve
-    pdfSheetResolve = undefined
-    resolve(undefined)
-  }
-})
-
-const pdfSheetChapters = computed(() =>
-  (pdfSheetComic.value?.chapterInfos ?? []).map((chapter) => ({
-    id: chapter.chapterId,
-    title: chapter.chapterTitle,
-    downloaded: chapter.isDownloaded === true,
-  })),
-)
-
-function onPdfChaptersChosen(ids: number[]) {
-  const split = pdfSplitMode.value
-  finishPdfSheet({ ids, split })
-}
-/// 选中漫画导出 PDF：落点和 zip 一样（后端下载目录 / 安卓公共 Download）
-const pdfExporting = ref(false)
-const pdfDone = ref(0)
-const pdfTotal = ref(0)
-
-async function exportSelectedPdf() {
-  if (selectedCount.value === 0 || deleting.value || zipExporting.value || pdfExporting.value) {
-    return
-  }
-  const targets = orderedComics.value.filter((comic) => selectedIds.value.has(comic.id))
-  if (targets.length === 0) {
-    exit()
-    return
-  }
-  const source = store.localLibrarySource
-  const jobs = []
-  pdfExporting.value = true
-  pdfTotal.value = targets.length
-  pdfDone.value = 0
-  try {
-    for (const comic of targets) {
-      const choice = await pickPdfChapters(comic)
-      if (!choice) break
-      jobs.push({ name: comic.name, split: choice.split, job: enqueuePdf(comic, { source, ...choice }) })
-      pdfDone.value++
-    }
-  } finally {
-    pdfExporting.value = false
-  }
-  if (!jobs.length) return
-  exit()
-  message.info(t('exportProgress.pdfQueued'))
-  let exported = 0
-  let failed = 0
-  let lastPath = ''
-  let lastSplit = false
-  let lastName = ''
-  let fileCount = 0
-  for (const { job, name, split } of jobs) {
-    const result = await job
-    if (result.status === 'error') {
-      if (result.error.code !== 'pdf_cancelled') failed++
-    } else {
-      exported++
-      lastPath = result.data[result.data.length - 1] ?? ''
-      lastSplit = split
-      lastName = name
-      fileCount += result.data.length
-    }
-  }
-
-  // 和 zip 同一套提示：说明落到了 下载/{name}，还是应用下载目录的完整路径
-  const publicPrefix = 'Download/'
-  const publicName = lastPath.startsWith(publicPrefix) ? lastPath.slice(publicPrefix.length) : ''
-  const index = Math.max(lastPath.lastIndexOf('/'), lastPath.lastIndexOf('\\'))
-  const folder = index > 0 ? lastPath.slice(0, index) : lastPath
-  const parts: string[] = []
-  if (exported > 0) {
-    parts.push(
-      lastSplit && publicName
-        ? t('mobile.pdfSplitDone', { count: fileCount, name: lastName })
-        : publicName
-          ? t('mobile.pdfSavedDownloads', { count: exported, name: publicName })
-          : t('mobile.pdfSaved', { count: exported, path: folder }),
-    )
-  }
-  if (failed > 0) {
-    parts.push(t('mobile.pdfSaveFailed', { count: failed }))
-  }
-  if (!parts.length) return
-  const summary = parts.join('，')
-  if (failed > 0) {
-    message.warning(summary, { duration: 10000 })
-  } else {
-    message.success(summary, { duration: 10000 })
-  }
-}
-
-async function exportSelectedZip() {
-  if (selectedCount.value === 0 || deleting.value || zipExporting.value) {
-    return
-  }
-  // 按列表显示顺序（当前排序方式）逐本打包，和用户看到的顺序一致
-  const targets = orderedComics.value.filter((comic) => selectedIds.value.has(comic.id))
-  if (targets.length === 0) {
-    exit()
-    return
-  }
-  const result = await exportZip(targets, store.localLibrarySource)
-  if (result.exported > 0) {
-    exit()
-  }
-}
+const {
+  busy, pdfSheet, pdfExporting, pdfDone, pdfTotal, exportSelectedPdf,
+  zipExporting, zipDone, zipTotal, exportSelectedZip,
+} = useLocalExports({ orderedComics, selectedIds, deleting, exit })
 
 /// 主动刷新 / 下拉刷新：回到第一页并丢掉旧的位置记忆
 async function refresh() {
@@ -651,7 +502,7 @@ onBeforeUnmount(() => {
               ? t('mobile.zipExporting', { done: zipDone, total: zipTotal })
               : ''
       "
-      :disabled="deleting || zipExporting || pdfExporting"
+      :disabled="busy"
       :page-count="pageComics.length"
       @page="selectPage(pageComics.map(comic => comic.id), $event)"
       @clear="clearSelection"
@@ -659,47 +510,23 @@ onBeforeUnmount(() => {
       <button
         class="primary"
         type="button"
-        :disabled="deleting || zipExporting || pdfExporting"
+        :disabled="busy"
         @click="exportSelectedZip">
         {{ t('mobile.zipExport') }}
       </button>
       <button
         class="primary"
         type="button"
-        :disabled="deleting || zipExporting || pdfExporting"
+        :disabled="busy"
         @click="exportSelectedPdf">
         {{ t('mobile.pdfExport') }}
       </button>
-      <button class="danger" type="button" :disabled="deleting || zipExporting || pdfExporting" @click="confirmDelete">
+      <button class="danger" type="button" :disabled="busy" @click="confirmDelete">
         {{ deleting ? t('mobile.deleting') : t('mobile.deleteSelected') }}
       </button>
     </selection-bar>
 
-    <!-- 导出 PDF：章节选择复用详情页弹窗，多一个合并/拆分选择器 -->
-    <chapter-choose-sheet
-      v-model:showing="pdfSheetShowing"
-      mode="export"
-      :chapters="pdfSheetChapters"
-      :default-selected="pdfSheetDefault"
-      :comic-name="pdfSheetComic?.name"
-      @confirm="onPdfChaptersChosen">
-      <template #extra>
-        <div class="pdf-mode">
-          <button
-            type="button"
-            :class="{ active: !pdfSplitMode }"
-            @click="pdfSplitMode = false">
-            {{ t('mobile.pdfMerge') }}
-          </button>
-          <button
-            type="button"
-            :class="{ active: pdfSplitMode }"
-            @click="pdfSplitMode = true">
-            {{ t('mobile.pdfSplit') }}
-          </button>
-        </div>
-      </template>
-    </chapter-choose-sheet>
+    <LocalPdfSheet ref="pdfSheet" />
 
     <div class="sources">
       <button
@@ -1063,26 +890,4 @@ onBeforeUnmount(() => {
   background: #fff2e6;
   color: #d96200;
 }
-.pdf-mode {
-  display: flex;
-  gap: 8px;
-}
-
-.pdf-mode button {
-  flex: 1;
-  padding: 9px 0;
-  border: 1px solid #eee;
-  border-radius: 10px;
-  background: #fff;
-  color: #666;
-  font-size: 13px;
-}
-
-.pdf-mode button.active {
-  border-color: #ff7a00;
-  background: #fff9f3;
-  color: #d96200;
-  font-weight: 600;
-}
-
 </style>

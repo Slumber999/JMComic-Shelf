@@ -267,7 +267,42 @@ function onHistorySelect(key: string) {
   if (!operator.value) void search(searchInput.value, 1, sortSelected.value)
 }
 
+// 仅保留最近一次划词搜索前的结果，返回无需重新请求或重排列表。
+let restoreSearch: (() => void) | undefined
+function rememberSearch() {
+  const result = store.searchResult
+  const top = listRef.value?.scrollTop ?? 0
+  const input = searchInput.value
+  const query = submittedKeyword.value
+  const category = categorySelected.value
+  const slug = browsingCategorySlug.value
+  const name = browsingCategoryName.value
+  const page = searchPage.value
+  const expanded = officialTagsExpanded.value
+  const year = yearSelected.value
+  const month = monthSelected.value
+  const sort = sortSelected.value
+  restoreSearch = () => {
+    requestId++
+    searching.value = false
+    store.searchResult = result
+    searchInput.value = input
+    submittedKeyword.value = query
+    categorySelected.value = category
+    browsingCategorySlug.value = slug
+    browsingCategoryName.value = name
+    searchPage.value = page
+    yearSelected.value = year
+    monthSelected.value = month
+    sortSelected.value = sort
+    setTagsExpanded(expanded)
+    void nextTick(() => { if (listRef.value) listRef.value.scrollTop = top })
+  }
+  resetFilters()
+}
+
 function home() {
+  restoreSearch = undefined
   if (listRef.value) listRef.value.scrollTop = 0
   requestId++
   searching.value = false
@@ -424,7 +459,8 @@ const keywordTokens = computed(
       searchInput.value
         .trim()
         .split(/\s+/)
-        .map((token) => token.replace(/^[+-]/, '')),
+        .map((token) => token.replace(/^[+-]/, ''))
+        .filter(Boolean),
     ),
 )
 function chooseOperator(next: Operator) {
@@ -477,7 +513,13 @@ function resetFilters() {
 }
 defineExpose({
   home,
+  rememberSearch,
   back() {
+    if (restoreSearch) {
+      restoreSearch()
+      restoreSearch = undefined
+      return true
+    }
     if (!store.searchResult && !searching.value) return false
     home()
     return true

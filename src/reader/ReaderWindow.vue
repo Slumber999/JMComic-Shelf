@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { listen } from '@tauri-apps/api/event'
+import SelectionMenu, { type TextQuery } from '../components/SelectionMenu.vue'
+import { emitTo, listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Comic, commands } from '../bindings.ts'
 import type { NovelReaderTarget } from '../types.ts'
 import ComicReader from './ComicReader.vue'
 import NovelReader from './NovelReader.vue'
 import { clearPendingNovelTarget, readPendingNovelTarget } from './novelTarget.ts'
+
+function searchSelection(query: TextQuery) {
+  void emitTo('main', 'reader-search', query)
+}
 
 /// 主窗口指定的阅读目标
 const target = ref<{ comic?: Comic; comicId?: number }>()
@@ -76,6 +81,7 @@ function applyPendingNovel() {
 </script>
 
 <template>
+  <SelectionMenu @search="searchSelection" />
   <comic-reader
     v-if="target !== undefined"
     :key="targetKey"

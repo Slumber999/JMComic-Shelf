@@ -1,6 +1,6 @@
 <script setup lang="tsx">
 import { enqueuePdf } from '../../pdfTasks.ts'
-import ExportActions from '../../components/ExportActions.vue'
+import ComicBatchBar from '../../components/ComicBatchBar.vue'
 import { showError } from '../../errors.ts'
 import { Comic, commands } from '../../bindings.ts'
 import { computed, nextTick, ref, watch, watchEffect, reactive, onBeforeUnmount } from 'vue'
@@ -21,7 +21,7 @@ const { t } = useI18n()
 const loading = ref(false)
 const listRef = ref<HTMLElement>()
 
-/// 勾选的漫画：Ctrl+左键加选，批量导出按钮作用于它们
+/// 批量操作只作用于当前页的勾选项。
 const checkedIds = ref<Set<number>>(new Set())
 const message = useMessage()
 const dialog = useDialog()
@@ -119,7 +119,7 @@ watchEffect(() => {
 
 watch([currentPage, () => store.localLibrarySource], ([, source], [, old]) => {
   if (source !== old) return
-  checkedIds.value.clear()
+  clearChecked()
   listRef.value?.scrollTo({ top: 0, behavior: 'instant' })
 })
 
@@ -263,18 +263,70 @@ function handleCheckboxClick(comic: Comic) {
   }
 }
 
+const selectedComics = computed(() => currentPageComics.value.filter(comic => checkedIds.value.has(comic.id)))
+const deleting = ref(false)
 const exporting = ref(false)
-async function exportChecked(format: 'pdf' | 'cbz') {
-  if (exporting.value || loading.value || checkedIds.value.size === 0) {
-    return
-  }
+const batchDisabled = computed(() => loading.value || exporting.value || deleting.value || !selectedComics.value.length)
 
-  const comics = currentPageComics.value.filter((comic) => checkedIds.value.has(comic.id))
-  if (!comics.length) return
+function confirmDeleteChecked() {
+  if (batchDisabled.value || checking.value) return
+  const source = store.localLibrarySource
+  const directory = t(fromExportDir.value ? 'settings.export.dir' : 'settings.download.dir')
+  const ids = selectedComics.value.map(comic => comic.id)
+  const prompt = dialog.warning({
+    title: `${t('downloaded.deleteTitle')} · ${directory}`,
+    content: t('mobile.deleteConfirmContent', { count: ids.length }),
+    positiveText: t('downloaded.delete'),
+    positiveButtonProps: { type: 'error' },
+    negativeText: t('common.cancel'),
+    onPositiveClick: async () => {
+      if (batchDisabled.value || source !== store.localLibrarySource ||
+          ids.length !== checkedIds.value.size || ids.some(id => !checkedIds.value.has(id))) return
+      deleting.value = true
+      prompt.loading = true
+      prompt.closable = prompt.maskClosable = prompt.closeOnEsc = false
+      prompt.negativeButtonProps = { disabled: true }
+      const failed = new Set<number>()
+      try {
+        for (const [index, id] of ids.entries()) {
+          prompt.content = `${t('mobile.deleting')} ${index + 1} / ${ids.length}`
+          try {
+            const result = await commands.deleteLocalComic(id, source)
+            if (result.status === 'error') {
+              failed.add(id)
+              console.error(result.error)
+            }
+          } catch (error) {
+            failed.add(id)
+            console.error(error)
+          }
+        }
+        await reloadComics(false, true)
+        if (!failed.size) {
+          message.success(t('mobile.deleteDone', { count: ids.length }))
+          return
+        }
+        message.warning(t('mobile.deleteFailed', { count: failed.size }))
+        if (source === store.localLibrarySource && !scanFailed.value) {
+          for (const comic of currentPageComics.value) {
+            if (failed.has(comic.id)) checkedIds.value.add(comic.id)
+          }
+          picking.value = checkedIds.value.size > 0
+        }
+      } finally {
+        deleting.value = false
+      }
+    },
+  })
+}
+
+async function exportChecked(format: 'pdf' | 'cbz') {
+  if (batchDisabled.value) return
+  const comics = selectedComics.value
   if (format === 'pdf') {
     const source = fromExportDir.value ? 'ExportDir' : undefined
     const jobs = comics.map(comic => enqueuePdf(comic, { source }))
-    checkedIds.value.clear()
+    clearChecked()
     message.info(t('exportProgress.pdfQueued'))
     const results = await Promise.all(jobs)
     const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
@@ -484,25 +536,19 @@ defineExpose({
         {{ key }}
       </n-tag>
     </div>
-    <div v-if="picking" class="batch flex gap-2 items-center px-2 select-none">
-      <span>{{ t('mobile.selectedCount', { count: checkedIds.size }) }}</span>
-      <n-button size="small" @click="clearChecked">{{ t('mobile.clearSelection') }}</n-button>
-      <n-button size="small" @click="selectPage">{{ t('desktop.selectPage') }}</n-button>
-      <n-button
-        v-if="fromExportDir"
-        class="ml-auto"
-        size="small"
-        :disabled="exporting || !checkedIds.size"
-        @click="exportPdf">
-        {{ t('downloaded.exportPdf') }}
+    <ComicBatchBar
+      v-if="picking"
+      :count="checkedIds.size"
+      :disabled="batchDisabled"
+      :pdf-only="fromExportDir"
+      @clear="clearChecked"
+      @page="selectPage"
+      @cbz="exportCbz"
+      @pdf="exportPdf">
+      <n-button size="small" type="error" secondary :disabled="batchDisabled || checking" @click="confirmDeleteChecked">
+        {{ t('downloaded.delete') }}
       </n-button>
-      <ExportActions
-        v-else
-        class="ml-auto"
-        :disabled="exporting || !checkedIds.size"
-        @cbz="exportCbz"
-        @pdf="exportPdf" />
-    </div>
+    </ComicBatchBar>
     <div v-if="loading" class="flex flex-col items-center gap-3 py-16 text-orange">
       <loading-spinner :size="14" />
       <span class="text-sm text-gray-500">{{ t('downloaded.scanning') }}</span>
@@ -555,21 +601,8 @@ defineExpose({
 .relative {
   container-type: inline-size;
 }
-.batch {
-  position: absolute;
-  bottom: 44px;
-  left: 50%;
-  transform: translateX(-50%);
-  background: white;
-  border: 1px solid #eee;
-  box-shadow: 0 3px 15px #0001;
-  border-radius: 12px;
-  white-space: nowrap;
-  padding: 9px 14px;
-  z-index: 2;
-}
 .downloaded-pane-list {
-  padding-bottom: 62px;
+  padding-bottom: var(--batch-space, 0px);
 }
 .library-tools {
   display: grid;

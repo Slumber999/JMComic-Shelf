@@ -5,7 +5,7 @@ import { userNameOf } from './useComments.ts'
 import { useI18n } from '../i18n.ts'
 
 /// 一条评论 + 它的回复（递归渲染）：官方 /forum 把回复放在 replys 里，层级由数据决定
-const props = defineProps<{ comment: Comment; depth?: number }>()
+const props = defineProps<{ kind: 'comic' | 'novel'; comment: Comment; depth?: number }>()
 const emit = defineEmits<{ select: [comment: Comment] }>()
 
 const depth = computed(() => props.depth ?? 0)
@@ -26,11 +26,11 @@ const { t } = useI18n()
         {{ t('comments.replyCount', { count: replies.length }) }}
       </span>
     </div>
-    <div class="mt-1 text-sm whitespace-pre-wrap break-words">{{ comment.content }}</div>
+    <div :data-search-text="kind" class="mt-1 text-sm whitespace-pre-wrap break-words">{{ comment.content }}</div>
     <div
       v-if="replies.length > 0 && depth < 5"
       class="mt-2 flex flex-col gap-2 border-l-2 border-gray-2 pl-8">
-      <comment-node v-for="reply in replies" :key="reply.CID" :comment="reply" :depth="depth + 1" />
+      <comment-node v-for="reply in replies" :key="reply.CID" :comment="reply" :kind="kind" :depth="depth + 1" />
     </div>
   </div>
 </template>

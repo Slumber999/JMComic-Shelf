@@ -31,6 +31,25 @@ beforeEach((t) => {
   useStore().userProfile = { uid: '1' }
 })
 
+test('标记通知已读只提交一次，成功立即消除红点，旧列表不能恢复红点', async (t) => {
+  const { useNotifications } = await load('notifications/useNotifications')
+  const state = useNotifications()
+  t.mock.method(commands, 'getNotifications', async () => ({
+    status: 'ok',
+    data: { list: [{ id: 42, read: false }] },
+  }))
+  const mark = t.mock.method(commands, 'markNotificationRead', async () => ({ status: 'ok', data: null }))
+  await state.refreshNotifications()
+  assert.equal(state.hasUnreadNotification.value, true)
+  const results = await Promise.all([state.markNotificationRead(), state.markNotificationRead()])
+  assert.deepEqual(results, [true, false])
+  assert.equal(mark.mock.callCount(), 1)
+  assert.equal(mark.mock.calls[0].arguments[0], 42)
+  assert.equal(state.hasUnreadNotification.value, false)
+  await state.refreshNotifications()
+  assert.equal(state.notification.value.read, true)
+})
+
 test('同一账号共享文件夹请求；切换账号后迟到的结果不能回写或清除新请求', async (t) => {
   const store = useStore()
   const pending = []

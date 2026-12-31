@@ -3,16 +3,15 @@ import { captureAnchor } from '../reader/scrollAnchor.ts'
 import { pageAtOffset } from '../reader/pageAtOffset.ts'
 import PdfFailure from '../reader/PdfFailure.vue'
 import type { ReaderChapter as PdfChapter } from '../bindings.ts'
-import { drawPageBlocks, isPageDrawn } from '../reader/pageBlocks.ts'
+import { usePageCanvas } from './reader/usePageCanvas.ts'
 import { useChapterLoader } from '../reader/useChapterLoader.ts'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { commands } from '../bindings.ts'
 import type { Comic, ReaderComic } from '../bindings.ts'
-import { PhCheck, PhX } from '@phosphor-icons/vue'
+import ReaderSheets from './components/ReaderSheets.vue'
 import { useMessage } from 'naive-ui'
 import { useI18n } from '../i18n.ts'
-import { showError } from '../errors.ts'
-import { galleryEnabled } from './useGalleryEnabled.ts'
+import { usePageSaving } from './reader/usePageSaving.ts'
 import { getProgress, getReadChapters, markChapterRead, saveProgress as saveReaderProgress } from '../reader/progress.ts'
 import { recordLocalHistory } from '../reader/history.ts'
 import { readerPageUrl } from '../reader/protocol.ts'
@@ -26,7 +25,7 @@ import { findExportedComic, resolveLocalComic } from '../reader/localReader.ts'
 import { readerLoadingGif, warmReaderLoadingGif } from './readerLoadingGif.ts'
 import { readerHand } from './useReaderHand.ts'
 import { readerVolumeKeys } from './useReaderVolume.ts'
-import { longPressSave } from './useLongPressSave.ts'
+import { useReaderGestures, type ReadingMode } from './reader/useReaderGestures.ts'
 import { useOverlayLayer } from './useNavStack.ts'
 
 /// 手机专用阅读器：操作栏竖排在左右一侧、底部是可拖动进度条；swipe 翻页、单击切换控件
@@ -35,8 +34,6 @@ const showing = defineModel<boolean>('showing', { required: true })
 
 const { t } = useI18n()
 const message = useMessage()
-
-type ReadingMode = 'paged' | 'scroll'
 
 const readerComic = ref<ReaderComic>()
 const chapterIndex = ref<number>(0)
@@ -47,18 +44,6 @@ const opening = ref<boolean>(false)
 const isFavorite = ref<boolean>(false)
 const commentDrawerShowing = ref<boolean>(false)
 const chapterSheetShowing = ref<boolean>(false)
-const catalogListEl = ref<HTMLElement>()
-
-// 打开目录时把当前章节滚到中间，长目录不用自己找
-watch(chapterSheetShowing, (showing) => {
-  if (!showing) return
-  void nextTick(() => {
-    const list = catalogListEl.value
-    const current = list?.querySelector<HTMLElement>('.sheet-item.current')
-    if (list === undefined || list === null || current === undefined || current === null) return
-    list.scrollTop = current.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop
-  })
-})
 
 const scrollContainer = ref<HTMLElement>()
 /// 在线打开 / 章节加载偶发失败（线路抖动）：自动重试一次再报错
@@ -133,7 +118,6 @@ const pageUrls = computed<string[]>(() => {
   return Array.from({ length: chapter.pageCount }, (_, index) => pageUrl(chapter.token, index))
 })
 
-
 /// 每页的加载状态：没有记录就是加载中
 const pageStates = ref<Record<number, 'ok' | 'failed'>>({})
 const currentPageState = computed(() => pageStates.value[pageIndex.value])
@@ -147,8 +131,6 @@ function pageSrc(index: number, url: string): string {
   const retry = pageRetries.value[index] ?? 0
   return retry === 0 ? url : url + '?r=' + retry
 }
-
-
 
 function onPageError(index: number): void {
   setPageState(index, 'failed')
@@ -367,7 +349,6 @@ async function open() {
   measureViewport()
   syncGifObserver()
   scrollToCurrentPage()
-  showBar()
   markCurrentChapterRead()
 }
 
@@ -621,7 +602,6 @@ function onScroll() {
   })
 }
 
-
 function setPageState(index: number, state: 'ok' | 'failed') {
   pageStates.value[index] = state
 }
@@ -646,9 +626,6 @@ function onPagedImageLoad(event: Event) {
 
 const readChapterSet = computed(() => getReadChapters(comicId.value))
 
-function isChapterRead(index: number): boolean {
-  return readChapterSet.value.has(index)
-}
 function pickChapter(index: number) {
   chapterSheetShowing.value = false
   if (index === chapterIndex.value) {
@@ -706,629 +683,23 @@ function onSeek(ratio: number) {
   showBar()
 }
 
-// ---------- 手势：双指缩放 / 放大后平移 > swipe 翻页 > 单击切控件 ----------
-
-const SWIPE_THRESHOLD = 50
-const DIRECTION_THRESHOLD = 8
-const TAP_MAX_MOVE = 10
-const TAP_MAX_MS = 280
-const EDGE_RATIO = 0.15
-/// 放大后拖到图片边界再拖出这么多像素，才触发翻页
-const EDGE_FLIP_PX = 56
-const MAX_ZOOM = 4
-
-interface PointerGesture {
-  id: number
-  startX: number
-  startY: number
-  startedAt: number
-  axis?: 'x' | 'y'
-}
-
-let gesture: PointerGesture | undefined
-
-// ---------- 放大：只缩放漫画图，控制栏保持原样 ----------
-
-const pagedImage = ref<HTMLImageElement>()
-const scrollLayer = ref<HTMLElement>()
-/// 条漫整条缩放：只对内容层做 transform，滚动位置不动；锚点换算后跟手
-const scrollScale = ref(1)
-const scrollTx = ref(0)
-const scrollTy = ref(0)
-const scrollZoomStyle = computed(() =>
-  scrollScale.value === 1
-    ? undefined
-    : { transform: `translate3d(${scrollTx.value}px, ${scrollTy.value}px, 0) scale(${scrollScale.value})` },
-)
-/// 手指中点下的内容坐标（未缩放）
-let scrollAnchor = { x: 0, y: 0 }
-let scrollPinch: { dist: number; scale: number } | undefined
-let scrollPan: { x: number; y: number; tx: number; ty: number } | undefined
-
-/// 把当前 transform 折算回滚动位置：缩回 1× 时画面停在该处，不回到起点
-function absorbScrollZoom(midY: number) {
-  const container = scrollContainer.value
-  if (container === undefined || scrollScale.value === 1) {
-    return
-  }
-  const contentY = (midY + container.scrollTop - scrollTy.value) / scrollScale.value
-  scrollScale.value = 1
-  scrollTx.value = 0
-  scrollTy.value = 0
-  container.scrollLeft = 0
-  container.scrollTop = contentY - midY
-}
-
-function resetScrollZoom(absorb = false) {
-  const container = scrollContainer.value
-  if (absorb && container !== undefined) {
-    absorbScrollZoom(container.clientHeight / 2)
-  }
-  scrollScale.value = 1
-  scrollTx.value = 0
-  scrollTy.value = 0
-  scrollPinch = undefined
-  scrollPan = undefined
-  if (container !== undefined) {
-    container.style.touchAction = ''
-  }
-}
-
-function clampScrollZoom() {
-  const container = scrollContainer.value
-  const layer = scrollLayer.value
-  if (container === undefined || layer === undefined) {
-    return
-  }
-  const s = scrollScale.value
-  scrollTx.value = Math.min(
-    container.scrollLeft,
-    Math.max(container.scrollLeft + container.clientWidth - s * layer.clientWidth, scrollTx.value),
-  )
-  scrollTy.value = Math.min(
-    container.scrollTop,
-    Math.max(container.scrollTop + container.clientHeight - s * layer.clientHeight, scrollTy.value),
-  )
-}
-
-function startScrollZoom(midX: number, midY: number, dist: number) {
-  const container = scrollContainer.value
-  if (container === undefined) {
-    return
-  }
-  container.style.touchAction = 'none'
-  const s = scrollScale.value
-  scrollAnchor = {
-    x: (midX + container.scrollLeft - scrollTx.value) / s,
-    y: (midY + container.scrollTop - scrollTy.value) / s,
-  }
-  scrollPinch = { dist, scale: s }
-}
-
-function applyScrollZoom(next: number, midX: number, midY: number, dist: number) {
-  const container = scrollContainer.value
-  if (container === undefined) {
-    return
-  }
-  const clamped = Math.min(MAX_ZOOM, Math.max(1, next))
-  if (clamped === 1) {
-    // 缩到最小后重新起手：不松指也能立刻再放大
-    absorbScrollZoom(midY)
-    scrollAnchor = { x: midX, y: midY + container.scrollTop }
-    scrollPinch = { dist, scale: 1 }
-    return
-  }
-  scrollScale.value = clamped
-  scrollTx.value = midX + container.scrollLeft - clamped * scrollAnchor.x
-  scrollTy.value = midY + container.scrollTop - clamped * scrollAnchor.y
-  clampScrollZoom()
-}
-
-const zoomScale = ref(1)
-const zoomTx = ref(0)
-const zoomTy = ref(0)
-/// 当前按下的触点：两指距离用来算缩放倍率
-const pointers = new Map<number, { x: number; y: number }>()
-let pinchStart: { dist: number; scale: number } | undefined
-let panStart:
-  | { x: number; y: number; tx: number; ty: number; edgeX: number; at: number }
-  | undefined
-
-function zoomTransform() {
-  return `translate3d(${zoomTx.value}px, ${zoomTy.value}px, 0) scale(${zoomScale.value})`
-}
-
-const zoomStyle = computed(() => (zoomScale.value === 1 ? undefined : { transform: zoomTransform() }))
-
-
-function beginPan(event: PointerEvent) {
-  panStart = {
-    x: event.clientX,
-    y: event.clientY,
-    tx: zoomTx.value,
-    ty: zoomTy.value,
-    edgeX: 0,
-    at: Date.now(),
-  }
-}
-
-function resetZoom() {
-  resetScrollZoom()
-  zoomScale.value = 1
-  zoomTx.value = 0
-  zoomTy.value = 0
-  pinchStart = undefined
-  panStart = undefined
-}
-
-/// 平移限制在图片内，超出部分用来判断「拖到边界后翻页」
-function clampPan(tx: number, ty: number) {
-  const container = scrollContainer.value
-  const scale = zoomScale.value
-  if (container === undefined) {
-    return { tx, ty, edgeX: 0 }
-  }
-  if (readingMode.value === 'paged') {
-    const image = pagedImage.value
-    if (image === undefined) {
-      return { tx, ty, edgeX: 0 }
-    }
-    const maxX = Math.max(0, (image.clientWidth * scale - container.clientWidth) / 2)
-    const maxY = Math.max(0, (image.clientHeight * scale - container.clientHeight) / 2)
-    const nextX = Math.min(maxX, Math.max(-maxX, tx))
-    const nextY = Math.min(maxY, Math.max(-maxY, ty))
-    return { tx: nextX, ty: nextY, edgeX: tx - nextX }
-  }
-  return { tx, ty, edgeX: 0 }
-}
-
-function onPointerDown(event: PointerEvent) {
-  if (event.pointerType === 'mouse' && event.button !== 0) {
-    return
-  }
-  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-  if (pointers.size === 1) {
-    startLongPress(event.clientX, event.clientY)
-  } else {
-    cancelLongPress()
-  }
-
-  // 两指：进入缩放，翻页手势作废
-  if (pointers.size === 2) {
-    gesture = undefined
-    const [first, second] = [...pointers.values()]
-    const dist = Math.hypot(first.x - second.x, first.y - second.y)
-    if (readingMode.value === 'scroll') {
-      startScrollZoom((first.x + second.x) / 2, (first.y + second.y) / 2, dist)
-    } else {
-      pinchStart = { dist, scale: zoomScale.value }
-    }
-    panStart = undefined
-    return
-  }
-  if (pointers.size > 2) {
-    return
-  }
-
-  // 放大后的单指：翻页模式拖图片，条漫模式拖当前页
-  if (readingMode.value === 'scroll' && scrollScale.value > 1) {
-    gesture = undefined
-    scrollPan = { x: event.clientX, y: event.clientY, tx: scrollTx.value, ty: scrollTy.value }
-    return
-  }
-  if (zoomScale.value > 1) {
-    gesture = undefined
-    beginPan(event)
-    return
-  }
-
-  // 第二根手指按下（缩放）不参与翻页/单击判定
-  if (gesture !== undefined) {
-    gesture = undefined
-    return
-  }
-  gesture = {
-    id: event.pointerId,
-    startX: event.clientX,
-    startY: event.clientY,
-    startedAt: Date.now(),
-  }
-}
-
-function onPointerMove(event: PointerEvent) {
-  if (pointers.has(event.pointerId)) {
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-  }
-  if (
-    longPressTimer !== 0 &&
-    (pointers.size > 1 ||
-      Math.hypot(event.clientX - longPressOrigin.x, event.clientY - longPressOrigin.y) >
-        TAP_MAX_MOVE)
-  ) {
-    cancelLongPress()
-  }
-
-  // 条漫：整条按两指距离缩放，锚点跟随中点
-  if (readingMode.value === 'scroll' && scrollPinch !== undefined && pointers.size >= 2) {
-    const [first, second] = [...pointers.values()]
-    const dist = Math.hypot(first.x - second.x, first.y - second.y)
-    if (scrollPinch.dist > 0) {
-      applyScrollZoom(
-        (dist / scrollPinch.dist) * scrollPinch.scale,
-        (first.x + second.x) / 2,
-        (first.y + second.y) / 2,
-        dist,
-      )
-    }
-    return
-  }
-
-  // 翻页：按两指距离缩放图片
-  if (pinchStart !== undefined && pointers.size >= 2) {
-    const [first, second] = [...pointers.values()]
-    const dist = Math.hypot(first.x - second.x, first.y - second.y)
-    if (pinchStart.dist > 0) {
-      const next = Math.min(MAX_ZOOM, Math.max(1, (dist / pinchStart.dist) * pinchStart.scale))
-      if (readingMode.value === 'paged') {
-        zoomScale.value = next
-        if (next === 1) {
-          zoomTx.value = 0
-          zoomTy.value = 0
-        } else {
-          const clamped = clampPan(zoomTx.value, zoomTy.value)
-          zoomTx.value = clamped.tx
-          zoomTy.value = clamped.ty
-        }
-      }
-    }
-    return
-  }
-
-  // 双指抬掉一根后继续平移，不打断
-  if (pinchStart === undefined && panStart === undefined && pointers.size === 1 && zoomScale.value > 1) {
-    beginPan(event)
-  }
-
-  if (scrollPan !== undefined) {
-    scrollTx.value = scrollPan.tx + (event.clientX - scrollPan.x)
-    scrollTy.value = scrollPan.ty + (event.clientY - scrollPan.y)
-    clampScrollZoom()
-    return
-  }
-  if (panStart !== undefined) {
-    const clamped = clampPan(
-      panStart.tx + (event.clientX - panStart.x),
-      panStart.ty + (event.clientY - panStart.y),
-    )
-    zoomTx.value = clamped.tx
-    zoomTy.value = clamped.ty
-    panStart.edgeX = clamped.edgeX
-    return
-  }
-
-  const current = gesture
-  if (current === undefined || current.id !== event.pointerId || current.axis !== undefined) {
-    return
-  }
-  const dx = event.clientX - current.startX
-  const dy = event.clientY - current.startY
-  if (Math.hypot(dx, dy) < DIRECTION_THRESHOLD) {
-    return
-  }
-  // 先定方向：横向手势才可能翻页，纵向交给浏览器滚动
-  current.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y'
-}
-
-function onPointerUp(event: PointerEvent) {
-  cancelLongPress()
-  pointers.delete(event.pointerId)
-  // 长按后忽略抬起
-  if (longPressFired) {
-    longPressFired = false
-    return
-  }
-  if (pointers.size < 2) {
-    pinchStart = undefined
-    scrollPinch = undefined
-  }
-  scrollPan = undefined
-  if (scrollScale.value <= 1.02) {
-    resetScrollZoom(true)
-  }
-
-  const pan = panStart
-  if (pan !== undefined) {
-    panStart = undefined
-    const moved = Math.hypot(event.clientX - pan.x, event.clientY - pan.y)
-    // 放大时轻点仍然切换控件显隐
-    if (moved < TAP_MAX_MOVE && Date.now() - pan.at < TAP_MAX_MS) {
-      handleTap(event)
-      return
-    }
-    // 只有左右翻页模式才有「拖到边界继续拖就翻页」；条漫模式不翻页
-    if (readingMode.value === 'paged' && Math.abs(pan.edgeX) >= EDGE_FLIP_PX) {
-      const goPrev = pan.edgeX > 0
-      resetZoom()
-      if (goPrev) {
-        prevPage()
-      } else {
-        nextPage()
-      }
-    }
-    return
-  }
-
-  const current = gesture
-  if (current === undefined || current.id !== event.pointerId) {
-    return
-  }
-  gesture = undefined
-
-  const dx = event.clientX - current.startX
-  const dy = event.clientY - current.startY
-  const distance = Math.hypot(dx, dy)
-  const duration = Date.now() - current.startedAt
-
-  // swipe：翻页模式 1x 时生效，放大后横向拖动用来平移图片
-  if (
-    readingMode.value === 'paged' &&
-    current.axis === 'x' &&
-    Math.abs(dx) >= SWIPE_THRESHOLD &&
-    Math.abs(dx) > Math.abs(dy) * 1.2
-  ) {
-    if (dx < 0) {
-      nextPage()
-    } else {
-      prevPage()
-    }
-    return
-  }
-
-  if (distance > TAP_MAX_MOVE || duration > TAP_MAX_MS) {
-    return
-  }
-  handleTap(event)
-}
-
-function onPointerCancel(event: PointerEvent) {
-  cancelLongPress()
-  pointers.delete(event.pointerId)
-  if (pointers.size < 2) {
-    pinchStart = undefined
-    scrollPinch = undefined
-  }
-  if (pointers.size === 0) {
-    panStart = undefined
-    scrollPan = undefined
-  }
-  if (scrollScale.value <= 1.02) {
-    resetScrollZoom(true)
-  }
-  if (gesture?.id === event.pointerId) {
-    gesture = undefined
-  }
-}
-
-// ---------- 长按保存当前页到系统相册 ----------
-
-const LONG_PRESS_MS = 600
-const saveSheetShowing = ref(false)
-const savePage = ref(0)
-let longPressTimer = 0
-let longPressFired = false
-const longPressOrigin = { x: 0, y: 0 }
-
-function cancelLongPress() {
-  if (longPressTimer !== 0) {
-    window.clearTimeout(longPressTimer)
-    longPressTimer = 0
-  }
-}
-
-function startLongPress(x: number, y: number) {
-  cancelLongPress()
-  longPressFired = false
-  if (!longPressSave.value || pageCount.value === 0 || loadingChapter.value) {
-    return
-  }
-  longPressOrigin.x = x
-  longPressOrigin.y = y
-  longPressTimer = window.setTimeout(() => {
-    longPressTimer = 0
-    longPressFired = true
-    savePage.value = pageIndex.value
-    saveSheetShowing.value = true
-  }, LONG_PRESS_MS)
-}
-
-// ---------- 切图还原（官方 H5 canvas 方案） ----------
-function blockNumAt(index: number): number {
-  return blockNums.value[index] ?? 0
-}
-
-function findPageCanvas(index: number): HTMLCanvasElement | undefined {
-  if (readingMode.value === 'paged') {
-    return document.querySelector<HTMLCanvasElement>('.paged-canvas') ?? undefined
-  }
-  const page = scrollContainer.value?.querySelector<HTMLElement>(`[data-page-index="${index}"]`)
-  return page?.querySelector<HTMLCanvasElement>('.scroll-canvas') ?? undefined
-}
-
-/// 仅保留附近的 canvas
-const CANVAS_KEEP = 10
-const PAGE_LOAD_RADIUS = 2
-function canvasNeeded(index: number): boolean {
-  return Math.abs(index - pageIndex.value) <= CANVAS_KEEP
-}
-
-/// 与官方 utils/Function.ts 的 scramble_image 相同：按块数把原图重新画到 canvas。
-/// 从原图直接绘制 canvas
-function drawScrambledPage(index: number, image: HTMLImageElement): boolean {
-  const num = blockNumAt(index)
-  if (num <= 1) return true
-  const canvas = findPageCanvas(index)
-  // 窗口外暂不绘制
-  if (canvas === undefined) return true
-  try {
-    return drawPageBlocks(image, canvas, num)
-  } catch (error) {
-    console.error(error)
-    return false
-  }
-}
-
-function findScrollImage(index: number): HTMLImageElement | undefined {
-  const page = scrollContainer.value?.querySelector<HTMLElement>(`[data-page-index="${index}"]`)
-  return page?.querySelector<HTMLImageElement>('img.scroll-image') ?? undefined
-}
-
-/// 处理当前页前后两页
-function drawNearbyScrambledPages() {
-  if (readingMode.value === 'paged') {
-    const image = pagedImage.value
-    if (image !== undefined && image !== null && image.naturalWidth > 0) {
-      drawScrambledPage(pageIndex.value, image)
-    }
-    return
-  }
-  const start = Math.max(0, pageIndex.value - PAGE_LOAD_RADIUS)
-  const end = Math.min(pageCount.value - 1, pageIndex.value + PAGE_LOAD_RADIUS)
-  for (let index = start; index <= end; index += 1) {
-    const image = findScrollImage(index)
-    if (image !== undefined && image.naturalWidth > 0) {
-      drawScrambledPage(index, image)
-    }
-  }
-}
-
-watch(blockNums, () => {
-  void nextTick(drawNearbyScrambledPages)
+const {
+  pagedImage, scrollLayer, zoomStyle, zoomScale, scrollZoomStyle, scrollScale, scrollTy,
+  saveSheetShowing, savePage, resetZoom, onPageContextMenu,
+  onPointerDown, onPointerMove, onPointerUp, onPointerCancel,
+} = useReaderGestures({
+  scrollContainer, readingMode, pageCount, pageIndex, loadingChapter, prevPage, nextPage, toggleBar,
 })
-watch(pageIndex, () => {
-  void nextTick(drawNearbyScrambledPages)
+
+const canvas = usePageCanvas({ readingMode, scrollContainer, pagedImage, blockNums, pageIndex, pageCount })
+const { blockNumAt, drawScrambledPage, canvasNeeded } = canvas
+const { collectCurrentPage, savePageToGallery } = usePageSaving({
+  currentChapter, comicId, comicTitle, pageUrls, savePage, saveSheetShowing, pageSrc, canvas,
 })
-async function canvasPngBase64(index: number): Promise<string | undefined> {
-  const canvas = findPageCanvas(index)
-  const image = readingMode.value === 'paged' ? pagedImage.value : findScrollImage(index)
-  if (!canvas || !image || !isPageDrawn(image, canvas, blockNumAt(index))) return undefined
-  if (readingMode.value === 'paged' && index !== pageIndex.value) return undefined
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
-  if (blob === null) return undefined
-  return await readAsBase64(blob)
-}
-function readAsBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = String(reader.result ?? '')
-      resolve(result.slice(result.indexOf(',') + 1))
-    }
-    reader.onerror = () => reject(reader.error)
-    reader.readAsDataURL(blob)
-  })
-}
-
-/// 取原始字节交给原生写入相册
-async function collectCurrentPage() {
-  const chapter = currentChapter.value
-  const index = savePage.value
-  saveSheetShowing.value = false
-  if (chapter === undefined) {
-    return
-  }
-  try {
-    const result =
-      blockNumAt(index) > 1
-        ? await (async () => {
-            const png = await canvasPngBase64(index)
-            if (png === undefined) {
-              return { status: 'error' as const, error: { err_title: '收藏到画廊失败', message: 'canvas 还原图不存在', code: 'unknown' } }
-            }
-            return await commands.galleryAddPagePng(
-              chapter.token,
-              index,
-              comicId.value,
-              comicTitle.value,
-              chapter.chapterId,
-              chapter.title,
-              index,
-              png,
-            )
-          })()
-        : await commands.galleryAddPage(
-            chapter.token,
-            index,
-            comicId.value,
-            comicTitle.value,
-            chapter.chapterId,
-            chapter.title,
-            index,
-          )
-    if (result.status === 'error') {
-      showError(result.error)
-      return
-    }
-    message.success(t('mobile.collectedToGallery'))
-  } catch (error) {
-    console.error(error)
-    message.error(t('mobile.collectGalleryFailed'))
-  }
-}
-
-async function savePageToGallery() {
-  const index = savePage.value
-  const url = pageUrls.value[index] ?? ''
-  saveSheetShowing.value = false
-  if (url === '') {
-    return
-  }
-  const bridge = (window as Window & {
-    JMGallery?: { saveImage?: (base64: string, mime: string, name: string) => string }
-  }).JMGallery
-  if (bridge?.saveImage === undefined) {
-    message.warning(t('mobile.saveUnsupported'))
-    return
-  }
-  try {
-    let base64: string
-    let mime: string
-    let ext: string
-    if (blockNumAt(index) > 1) {
-      const png = await canvasPngBase64(index)
-      if (png === undefined) {
-        message.error(t('mobile.saveFailed'))
-        return
-      }
-      base64 = png
-      mime = 'image/png'
-      ext = 'png'
-    } else {
-      const response = await fetch(pageSrc(index, url))
-      if (!response.ok) throw new Error(String(response.status))
-      const blob = await response.blob()
-      if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) throw new Error('无效图片')
-      base64 = await readAsBase64(blob)
-      mime = blob.type === '' ? 'image/jpeg' : blob.type
-      ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
-    }
-    const title = (currentChapter.value?.title ?? comicTitle.value ?? 'page').replace(/[\\/:*?"<>|]/g, '_')
-    const name = title + '_' + (index + 1) + '.' + ext
-    const result = bridge.saveImage(base64, mime, name)
-    if (result === 'ok') {
-      message.success(t('mobile.saveSuccess'))
-    } else {
-      message.error(t('mobile.saveFailed'))
-    }
-  } catch (error) {
-    console.error(error)
-    message.error(t('mobile.saveFailed'))
-  }
-}
 
 // ---------- 音量键翻页（安卓原生把按键转成事件） ----------
 
 let lastVolumeAt = 0
-
 
 function onVolumeKey(direction: number) {
   if (!readerVolumeKeys.value || !showing.value || pageCount.value === 0 || loadingChapter.value) {
@@ -1353,48 +724,6 @@ function onVolumeKey(direction: number) {
     return
   }
   container?.scrollBy({ top: direction * container.clientHeight * 0.9, behavior: 'smooth' })
-}
-
-/// 长按保存入口
-function onPageContextMenu(event: MouseEvent) {
-  event.preventDefault()
-  if (!longPressSave.value || pageCount.value === 0 || loadingChapter.value) {
-    return
-  }
-  savePage.value = pageIndex.value
-  saveSheetShowing.value = true
-}
-
-/// 单击立即处理
-function handleTap(event: PointerEvent) {
-  onSingleTap(event.clientX)
-}
-
-function onSingleTap(clientX: number) {
-  const container = scrollContainer.value
-  // 放大时仅切换控件
-  if (zoomScale.value > 1) {
-    toggleBar()
-    return
-  }
-  // 翻页模式只把左右边缘 15% 留给翻页，中间区域留给显隐控件
-  if (
-    container !== undefined &&
-    readingMode.value === 'paged' &&
-    pageCount.value > 0
-  ) {
-    const rect = container.getBoundingClientRect()
-    const ratio = (clientX - rect.left) / rect.width
-    if (ratio < EDGE_RATIO) {
-      prevPage()
-      return
-    }
-    if (ratio > 1 - EDGE_RATIO) {
-      nextPage()
-      return
-    }
-  }
-  toggleBar()
 }
 
 // ---------- 生命周期 ----------
@@ -1465,7 +794,6 @@ onBeforeUnmount(() => {
     __jmVolumeKey?: (direction: number) => void
   }).__jmOnLowMemory
   delete (window as Window & { __jmVolumeKey?: (direction: number) => void }).__jmVolumeKey
-  cancelLongPress()
   clearSeekSettleTimer()
   const host = window as Window & { JMGallery?: { setReaderActive?: (active: boolean) => void } }
   host.JMGallery?.setReaderActive?.(false)
@@ -1612,59 +940,15 @@ onBeforeUnmount(() => {
         @grabbing="seeking = $event" />
     </reader-rail>
 
-    <div v-if="chapterSheetShowing" class="sheet-mask" @pointerdown.self="chapterSheetShowing = false">
-      <section class="sheet">
-        <header class="sheet-head">
-          <span>{{ t('mobile.readerCatalog') }}</span>
-          <span class="sheet-count">{{ t('mobile.chapterCount', { count: chapters.length }) }}</span>
-          <button class="sheet-close" type="button" :aria-label="t('mobile.back')" @click="chapterSheetShowing = false">
-            <ph-x :size="20" />
-          </button>
-        </header>
-        <div ref="catalogListEl" class="sheet-list">
-          <button
-            v-for="(chapter, index) in chapters"
-            :key="chapter.token"
-            class="sheet-item"
-            :class="{ current: index === chapterIndex, read: isChapterRead(index) }"
-            type="button"
-            @click="pickChapter(index)">
-            <span class="sheet-index">{{ index + 1 }}</span>
-            <span class="sheet-title">{{ chapter.title }}</span>
-            <ph-check v-if="isChapterRead(index)" class="chapter-read" :size="12" />
-            <span v-if="chapter.downloaded" class="chapter-mark downloaded" :title="t('mobile.chapterDownloaded')" />
-            <span v-if="chapter.exported" class="chapter-mark exported" :title="t('mobile.chapterExported')" />
-            <span class="sheet-pages">
-              {{ chapter.online && chapter.pageCount === 0 ? t('mobile.chapterOnline') : chapter.pageCount + 'P' }}
-            </span>
-          </button>
-        </div>
-      </section>
-    </div>
-
-    <!-- 长按漫画页：保存到系统相册 -->
-    <div v-if="saveSheetShowing" class="sheet-mask" @pointerdown.self="saveSheetShowing = false">
-      <section class="sheet">
-        <header class="sheet-head">
-          <span>{{ t('mobile.saveTitle') }}</span>
-          <button
-            class="sheet-close"
-            type="button"
-            :aria-label="t('mobile.back')"
-            @click="saveSheetShowing = false">
-            <ph-x :size="20" />
-          </button>
-        </header>
-        <div class="sheet-list">
-          <button v-if="galleryEnabled" class="sheet-item" type="button" @click="collectCurrentPage">
-            <span class="sheet-title">{{ t('mobile.collectToGallery') }}</span>
-          </button>
-          <button class="sheet-item" type="button" @click="savePageToGallery">
-            <span class="sheet-title">{{ t('mobile.saveToGallery') }}</span>
-          </button>
-        </div>
-      </section>
-    </div>
+    <ReaderSheets
+      v-model:catalog="chapterSheetShowing"
+      v-model:saving="saveSheetShowing"
+      :chapters="chapters"
+      :chapter-index="chapterIndex"
+      :read-chapters="readChapterSet"
+      @pick="pickChapter"
+      @collect="collectCurrentPage"
+      @save="savePageToGallery" />
 
     <MobileCommentSheet
       v-if="commentTarget !== undefined"
@@ -1890,134 +1174,5 @@ onBeforeUnmount(() => {
   color: #8a8a8a;
   font-size: 11px;
   transform: translateX(-50%);
-}
-
-.sheet-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  display: flex;
-  align-items: flex-end;
-  background: rgb(0 0 0 / 45%);
-}
-
-.sheet {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  max-height: 72%;
-  padding-bottom: env(safe-area-inset-bottom);
-  border-radius: 16px 16px 0 0;
-  background: #fff;
-  color: #222;
-}
-
-.sheet-count {
-  margin-left: auto;
-  margin-right: 8px;
-  color: #999;
-  font-size: 11px;
-}
-
-.chapter-read {
-  flex: 0 0 auto;
-  color: #ff7a00;
-}
-
-.sheet-item.read .sheet-index,
-.sheet-item.read .sheet-title {
-  color: #ff7a00;
-}
-
-.sheet-item.current .sheet-index,
-.sheet-item.current .sheet-title {
-  color: #d96200;
-}
-
-
-.sheet-head {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid #f0f0f0;
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.sheet-close {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 44px;
-  height: 44px;
-  border: none;
-  border-radius: 50%;
-  background: #fff;
-  color: #333;
-}
-
-.sheet-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 4px 0;
-}
-
-.sheet-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  min-height: 48px;
-  padding: 6px 14px;
-  border: none;
-  border-bottom: 1px solid #f6f6f6;
-  background: none;
-  color: inherit;
-  text-align: left;
-}
-
-.sheet-item.current {
-  background: #fff2e6;
-  color: #d96200;
-}
-
-.sheet-index {
-  flex: 0 0 auto;
-  width: 34px;
-  color: #aaa;
-  font-size: 11px;
-  text-align: right;
-}
-
-.sheet-title {
-  flex: 1;
-  overflow: hidden;
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chapter-mark {
-  flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-}
-
-.chapter-mark.downloaded {
-  background: #8ec9a9;
-}
-
-.chapter-mark.exported {
-  background: #ff7a00;
-}
-
-.sheet-pages {
-  flex: 0 0 auto;
-  color: #aaa;
-  font-size: 11px;
 }
 </style>

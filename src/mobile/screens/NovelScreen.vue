@@ -16,6 +16,7 @@ import { usePullRefresh } from '../usePullRefresh.ts'
 import { useScreenScroll } from '../useScrollHost.ts'
 import type { MobileScreen, NovelTarget } from '../useNavStack.ts'
 
+const props = defineProps<{ initialKeyword?: string }>()
 const MEMORY_KEY = 'novel'
 
 const { t } = useI18n()
@@ -86,6 +87,11 @@ const savedState = (() => {
 })()
 
 onMounted(async () => {
+  if (props.initialKeyword) {
+    keyword.value = props.initialKeyword
+    await search()
+    return
+  }
   if (searchedFromPending) {
     return
   }

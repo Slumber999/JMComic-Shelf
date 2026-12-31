@@ -1,4 +1,5 @@
 <script setup lang="tsx">
+import SelectionMenu, { type TextQuery } from './components/SelectionMenu.vue'
 import { hasVisibleOverlay, dismissOverlay } from './desktopOverlay.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { markAuthReady, setErrorNotifier, showError } from './errors.ts'
@@ -55,6 +56,7 @@ function togglePanel(name: 'history' | 'settings' | 'tasks') {
   panel.value = panel.value === name ? undefined : name
 }
 
+const chapterPane = ref<InstanceType<typeof ChapterPane>>()
 const details = computed(() => store.currentTabName === 'chapter')
 const discover = computed(() => [
   { key: 'search', label: t('tab.search') },
@@ -96,8 +98,30 @@ function navigate(tab: CurrentTabName) {
   panel.value = undefined
   store.currentTabName = tab
 }
-type PaneActions = { back?: () => boolean; home?: () => void }
+type PaneActions = { rememberSearch?: () => void; back?: () => boolean; home?: () => void }
 const paneRefs = new Map<string, PaneActions>()
+function searchSelection({ keyword, kind }: TextQuery) {
+  panel.value = undefined
+  if (kind === 'novel') {
+    store.searchNovelsByKeyword(keyword)
+  } else {
+    paneRefs.get('search')?.rememberSearch?.()
+    store.searchByKeyword(keyword)
+  }
+}
+
+let stopReaderSearch: (() => void) | undefined
+onMounted(async () => {
+  const main = getCurrentWindow()
+  stopReaderSearch = await main.listen<TextQuery>('reader-search', async ({ payload }) => {
+    if (!payload?.keyword?.trim()) return
+    searchSelection(payload)
+    if (await main.isMinimized()) await main.unminimize()
+    await main.setFocus()
+  })
+})
+onBeforeUnmount(() => stopReaderSearch?.())
+
 function goHome() {
   navigate('search')
   paneRefs.get('search')?.home?.()
@@ -316,6 +340,7 @@ onMounted(async () => {
     <loading-spinner :size="16" />
   </div>
   <div v-else class="desktop-shell">
+    <SelectionMenu @search="searchSelection" />
     <nav class="rail" :aria-label="t('desktop.shelf')">
       <button type="button" class="brand" :title="t('desktop.home')" @click="goHome">
         <PhBooks :size="25" weight="duotone" />
@@ -410,7 +435,7 @@ onMounted(async () => {
         <button v-if="details || panelOpen" class="shade" :aria-label="t('desktop.close')" @click="closeTopPane" />
       </transition>
       <transition name="slide">
-        <aside v-if="details" class="side-pane detail-pane" :aria-label="t('tab.chapter')" :inert="panelOpen">
+        <aside v-if="details" class="side-pane detail-pane" @contextmenu="chapterPane?.openContextMenu($event)" :aria-label="t('tab.chapter')" :inert="panelOpen">
           <div class="pane-title">
             {{ t('tab.chapter') }}
             <button class="link dismiss" :title="t('desktop.close')" @click="navigate(active)"><PhX :size="17" /></button>
@@ -428,7 +453,7 @@ onMounted(async () => {
             </template>
             <small>JM{{ store.detailRequest.id }}</small>
           </div>
-          <div v-else class="pane-body"><ChapterPane /></div>
+          <div v-else class="pane-body"><ChapterPane ref="chapterPane" /></div>
         </aside>
       </transition>
       <transition name="slide">

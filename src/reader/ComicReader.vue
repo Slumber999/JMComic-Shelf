@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ReaderScrollbar from './ReaderScrollbar.vue'
 import { hasVisibleOverlay, dismissOverlay } from '../desktopOverlay.ts'
 import PdfFailure from '../reader/PdfFailure.vue'
 import type { ReaderChapter as PdfChapter } from '../bindings.ts'
@@ -506,7 +507,7 @@ onBeforeUnmount(() => {
           </template>
         </n-button>
 
-        <span class="truncate flex-1 font-medium" :title="comicTitle">{{ comicTitle }}</span>
+        <span data-search-text="comic" class="truncate flex-1 font-medium" :title="comicTitle">{{ comicTitle }}</span>
 
         <span v-if="opening" class="text-orange-4 whitespace-nowrap">{{ t('reader.opening') }}</span>
         <span class="text-gray-400 whitespace-nowrap">{{ pageIndex + 1 }} / {{ pageCount || '…' }}</span>
@@ -666,6 +667,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </div>
+      <ReaderScrollbar v-if="scrollContainer && readingMode === 'scroll'" :container="scrollContainer" />
     </div>
 
     <!-- 底部工具条：翻页模式下才有页码控制 -->

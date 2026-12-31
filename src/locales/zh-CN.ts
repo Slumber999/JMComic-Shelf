@@ -20,6 +20,7 @@ export default {
     history: '已删除搜索记录', historyAll: '已清空搜索历史',
   },
   common: {
+    copy: '复制',
     loading: '加载中…',
     add: '添加',
     confirm: '确定',
@@ -38,6 +39,7 @@ export default {
     comments: '评论',
   },
   desktop: {
+    backToChapters: '返回章节与下载',
     current: '没有发现新章节',
     finished: '导出完成',
     details: '漫画详情',

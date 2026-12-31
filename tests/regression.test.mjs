@@ -925,3 +925,120 @@ test('阅读器允许多个独立空白块，跨栏后可保存、删除，默�
     saveLayout(original)
   }
 })
+
+test('移动端分类先显示缓存，强制刷新后较早的请求不能覆盖新数据', async (t) => {
+  const { useOfficialCategories } = await load('mobile/search/useOfficialCategories')
+  const { commands } = await load('bindings')
+  const { useStore } = await load('store')
+  setActivePinia(createPinia())
+  const store = useStore()
+  const key = 'search:tagsCache'
+  const blocks = (tag) => [{ title: '主题', content: [tag] }]
+  data.set(key, JSON.stringify({ savedAt: 1, data: blocks('缓存') }))
+  t.after(() => data.delete(key))
+  const pending = []
+  t.mock.method(commands, 'getCategories', () => new Promise(resolve => pending.push(resolve)))
+  const { isOfficialCacheStale, loadOfficialTags } = useOfficialCategories()
+  assert.equal(isOfficialCacheStale(), true)
+  assert.deepEqual(store.categoryResp.blocks, blocks('缓存'))
+  const first = loadOfficialTags()
+  const duplicate = loadOfficialTags()
+  const refresh = loadOfficialTags(true)
+  assert.equal(pending.length, 2)
+  pending[1]({ status: 'ok', data: { categories: [], blocks: blocks('新') } })
+  await refresh
+  pending[0]({ status: 'ok', data: { categories: [], blocks: blocks('旧') } })
+  await Promise.all([first, duplicate])
+  assert.equal(isOfficialCacheStale(), false)
+  assert.deepEqual(store.categoryResp.blocks, blocks('新'))
+  assert.deepEqual(JSON.parse(data.get(key)).data, blocks('新'))
+})
+
+test('桌面收藏只用完整的标签结果排除漫画，清空后忽略在途结果', async (t) => {
+  const { useOfficialTagSets } = await load('panes/favorite/useOfficialTagSets')
+  const { commands } = await load('bindings')
+  const { resolveOfficialTagSets, isExcludedByOfficial, clearOfficialTagSets } = useOfficialTagSets(ref(false))
+  const result = (total) => ({ status: 'ok', data: { SearchResult: { content: [{ id: 1 }], total } } })
+  const search = t.mock.method(commands, 'search', async (tag) => result(tag === '热门' ? 5000 : 1))
+  await resolveOfficialTagSets(['热门', '日常'])
+  assert.equal(isExcludedByOfficial(2, ['热门']), false)
+  assert.equal(isExcludedByOfficial(2, ['日常']), true)
+  assert.equal(isExcludedByOfficial(1, ['日常']), false)
+  let finish
+  search.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const pending = resolveOfficialTagSets(['校园'])
+  clearOfficialTagSets()
+  finish(result(1))
+  await pending
+  assert.equal(isExcludedByOfficial(2, ['日常', '校园']), false)
+})
+
+test('移动端切换搜索模式、清空和退出时，旧请求不能覆盖当前列表或打开详情', async (t) => {
+  const { useSearchResults } = await load('mobile/search/useSearchResults')
+  const { commands } = await load('bindings')
+  let filters = { mode: 'search', query: '123', sort: 'Latest' }
+  const pending = []
+  const opened = []
+  const errors = []
+  t.mock.method(commands, 'search', () => new Promise(resolve => pending.push(resolve)))
+  t.mock.method(commands, 'getSerialization', async () => ({
+    status: 'ok',
+    data: { list: [{ id: 2, name: '连载', author: '作者', is_favorite: true }], total: 45 },
+  }))
+  const list = useSearchResults({
+    criteria: () => filters,
+    onComic: comic => opened.push(comic.id),
+    onFailure: (...args) => errors.push(args),
+    onCardsReady() {},
+  })
+  const directHit = { status: 'ok', data: { Comic: { id: 123 } } }
+  const old = list.load(1)
+  filters = { mode: 'weekly', weeklyType: 'all', weeklyDate: 2 }
+  await list.load(2)
+  pending.shift()(directHit)
+  await old
+  assert.equal(list.page.value, 2)
+  assert.equal(list.total.value, 45)
+  assert.equal(list.results.value[0].isFavorite, true)
+  filters = { mode: 'search', query: '123', sort: 'Latest' }
+  for (const reset of [list.clearResults, list.invalidate]) {
+    const request = list.load(1)
+    reset()
+    pending.shift()(directHit)
+    await request
+    assert.deepEqual(list.results.value, [])
+    assert.equal(list.loading.value, false)
+  }
+  assert.deepEqual(opened, [])
+  const current = list.load(1)
+  pending.shift()(directHit)
+  await current
+  assert.deepEqual(opened, [123])
+  assert.deepEqual(errors, [])
+})
+
+test('移动端切图仅预绘当前页前后两页，翻页模式只查找当前阅读器的画布', async () => {
+  const { usePageCanvas } = await load('mobile/reader/usePageCanvas')
+  const scope = effectScope()
+  const queries = []
+  const container = { querySelector(selector) { queries.push(selector); return null } }
+  const pageIndex = ref(0)
+  const readingMode = ref('scroll')
+  const canvas = scope.run(() => usePageCanvas({
+    readingMode, pageIndex, scrollContainer: ref(container), pagedImage: ref(),
+    pageCount: ref(30), blockNums: ref(Array(30).fill(5)),
+  }))
+  try {
+    pageIndex.value = 12
+    await nextTick()
+    await nextTick()
+    assert.deepEqual(queries, [10, 11, 12, 13, 14].map(i => `[data-page-index="${i}"]`))
+    assert.equal(canvas.canvasNeeded(22), true)
+    assert.equal(canvas.canvasNeeded(23), false)
+    readingMode.value = 'paged'
+    assert.equal(await canvas.canvasPngBase64(12), undefined)
+    assert.equal(queries.at(-1), '.paged-canvas')
+  } finally {
+    scope.stop()
+  }
+})

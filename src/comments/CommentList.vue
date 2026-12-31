@@ -40,7 +40,7 @@ function onCommentClick(comment: Comment) {
         <span class="ml-auto rounded bg-gray-2 px-1">JM{{ comment.AID }}</span>
       </div>
       <div v-else class="text-xs text-gray-500">{{ comment.addtime }}</div>
-      <div class="mt-1 text-sm whitespace-pre-wrap break-words select-text">{{ comment.content }}</div>
+      <div data-search-text="comic" class="mt-1 text-sm whitespace-pre-wrap break-words select-text">{{ comment.content }}</div>
     </div>
   </div>
 </template>

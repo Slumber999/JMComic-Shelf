@@ -475,7 +475,7 @@ async function changePage(next: number) {
         </span>
         <div class="hero-meta">
           <!-- 长标题整段展开：最多三行会把一长串名字截掉 -->
-          <h2>{{ comicName }}</h2>
+          <h2 data-search-text="comic">{{ comicName }}</h2>
           <p v-if="authorNames.length > 0" class="author">
             <span>{{ t('author.prefix') }}</span>
             <template v-for="(name, index) in authorNames" :key="name">

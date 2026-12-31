@@ -119,7 +119,7 @@ function confirmLogout() {
       <!-- 最新一条的标题/日期行始终显示，正文按折叠状态展开，收起时整条只占一行高 -->
       <div v-else class="flex flex-col gap-1 rounded border border-gray-200 p-2 dark:border-gray-700">
         <div class="flex items-center gap-2">
-          <span class="truncate text-sm font-medium">{{ notification.title }}</span>
+          <span data-search-text="comic" class="truncate text-sm font-medium">{{ notification.title }}</span>
           <span class="ml-auto shrink-0 text-xs text-gray-500">
             {{ notification.read === false ? t('account.notificationUnread') : t('account.notificationRead') }}
           </span>
@@ -136,7 +136,7 @@ function confirmLogout() {
           </n-button>
         </div>
         <template v-if="notificationExpanded">
-          <p
+          <p data-search-text="comic"
             v-for="(paragraph, index) in notificationParagraphs"
             :key="index"
             class="whitespace-pre-wrap text-xs text-gray-600 dark:text-gray-400">

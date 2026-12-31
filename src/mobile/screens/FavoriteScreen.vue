@@ -1,20 +1,16 @@
 <script setup lang="ts">
-import { enqueuePdf } from '../../pdfTasks.ts'
-import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PhMagnifyingGlass } from '@phosphor-icons/vue'
-import { NButton, NInput, NSelect, useDialog, useMessage } from 'naive-ui'
+import { NSelect, useDialog, useMessage } from 'naive-ui'
 import { commands } from '../../bindings.ts'
 import type {
-  Comic,
   ComicInFavorite,
-  DownloadFormat,
-  FavoritesFolderIndex,
   GetFavoriteResult,
-  LocalTag,
 } from '../../bindings.ts'
 import { showError } from '../../errors.ts'
 import { useI18n } from '../../i18n.ts'
 import { useStore } from '../../store.ts'
+import { useFavoriteIndex } from '../favorite/useFavoriteIndex.ts'
 import { useFavoriteRequests } from '../../favoriteFolders.ts'
 import { coverThumbUrl } from '../../reader/protocol.ts'
 import { tagExpandLabel, useTagCloudPaging } from '../../tagCloudPaging.ts'
@@ -23,10 +19,7 @@ import ComicGrid from '../components/ComicGrid.vue'
 import ComicGridCard from '../components/ComicGridCard.vue'
 import FavoriteFilterDrawer, { type FavoriteFilter } from '../components/FavoriteFilterDrawer.vue'
 import FavoriteGroupCard from '../components/FavoriteGroupCard.vue'
-import FormatChooseSheet from '../components/FormatChooseSheet.vue'
-import BatchChapterSheet from '../components/BatchChapterSheet.vue'
-import ChapterChooseSheet from '../components/ChapterChooseSheet.vue'
-import type { ChapterOption } from '../components/ChapterChooseSheet.vue'
+import FavoriteBatchSheets from '../components/FavoriteBatchSheets.vue'
 import ListStatus from '../components/ListStatus.vue'
 import MobilePager from '../components/MobilePager.vue'
 import PullRefreshBar from '../components/PullRefreshBar.vue'
@@ -40,16 +33,13 @@ import { useScreenScroll } from '../useScrollHost.ts'
 import { retryResult } from '../netRetry.ts'
 import { registerSelection } from '../selectionMode.ts'
 import { useSelection } from '../useSelection.ts'
-import { useFavoriteGroups } from '../useFavoriteGroups.ts'
+import { useGroupView } from '../favorite/useGroupView.ts'
 import { usePageLayer } from '../useNavStack.ts'
 import { removeTemporaryWithUndo, useUndoMessage } from '../../useUndoMessage.ts'
 import type { DetailTarget, MobileScreen } from '../useNavStack.ts'
 
 /// 收藏夹服务端每页约 20 条（与桌面一致：一次并取两页 = 40 条）
 const SERVER_PAGES_PER_PAGE = 2
-/// 标签逐本核对的上限：一次筛选最多请求这么多本，取到的会永久缓存
-const TAG_FETCH_BUDGET = 240
-const TAG_FETCH_CHUNK = 60
 const MEMORY_KEY = 'favorite'
 /// 临时收藏夹的伪文件夹 id（纯本地）
 const TEMP_FOLDER_ID = -1
@@ -102,45 +92,15 @@ const serverPageSize = ref(0)
 const page = ref(1)
 const loading = ref(false)
 const failed = ref(false)
-const busyAction = ref<'download' | 'exportCbz' | 'unfavorite' | ''>('')
-const batchDone = ref(0)
-const batchTotal = ref(0)
+const transfers = ref<InstanceType<typeof FavoriteBatchSheets>>()
+const removing = ref(false)
+const removalDone = ref(0)
+const removalTotal = ref(0)
 
-const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit } =
-  useSelection()
+const selection = useSelection()
+const { selecting, selectedIds, selectedCount, isSelected, enter, toggle, clearSelection, selectPage, exit } = selection
+const busy = computed(() => removing.value || !!transfers.value?.busy)
 
-/// 收藏分组：完全本地（localStorage），只引用 comicId，不参与收藏夹的内容与顺序
-const {
-  groups,
-  findFavoriteGroup,
-  createFavoriteGroup,
-  renameFavoriteGroup,
-  removeGroupWithUndo,
-  addComicsToGroup,
-  removeMembersWithUndo,
-  setGroupMeta,
-} = useFavoriteGroups()
-const groupViewOpen = ref(false)
-const activeGroupId = ref('')
-const activeGroup = computed(() =>
-  activeGroupId.value === '' ? undefined : findFavoriteGroup(activeGroupId.value),
-)
-/// 分组视图的漫画：按 comicIds 顺序取收藏夹里的详情，已经不在收藏夹的跳过
-/// 组内漫画直接用建组/加入时记下的标题、作者快照渲染，不请求服务端
-const groupComics = computed(() => {
-  const group = activeGroup.value
-  if (group === undefined) {
-    return []
-  }
-  return group.comicIds.map((comicId) => {
-    const meta = group.meta[String(comicId)]
-    return {
-      id: comicId,
-      name: meta?.name ?? `JM${comicId}`,
-      author: meta?.author ?? '',
-    }
-  })
-})
 /// 分组抽屉只在「全部」收藏夹显示；展开状态只在本会话里，每次进来默认收起
 const showGroupDrawer = computed(() => folderId.value === 0)
 const activeFilter = ref<FavoriteFilter | null>(null)
@@ -149,123 +109,31 @@ const visibleFilter = computed(() => (showGroupDrawer.value || tagsExpanded.valu
 
 // 分组视图压在收藏夹这一屏里：返回键先收起分组，再走原来的屏幕返回
 usePageLayer(computed(() => !!visibleFilter.value), () => { activeFilter.value = null })
-usePageLayer(groupViewOpen, closeGroupView)
-
-watch(groupViewOpen, (open) => {
-  if (open) {
-    return
-  }
-  // 退出分组视图：清掉选中与当前分组
-  activeGroupId.value = ''
-  exit()
+const {
+  groups, activeGroup, groupComics, groupViewOpen, openGroup, closeGroupView,
+  renameActiveGroup, deleteActiveGroup, openAddToGroup, removeSelectedFromGroup,
+} = useGroupView({
+  selection, busy, orderedSelection, groupMetaFor, scrollToTop,
+  showGroups: () => { activeFilter.value = 'groups' },
 })
 
 onMounted(() => registerSelection('favorite', { active: () => selecting.value, exit }))
 onBeforeUnmount(() => registerSelection('favorite'))
 
-/// 下载 / 导出共用通用格式弹层：选定格式后才开始批量操作
-const downloadSheetShowing = ref(false)
-const exportSheetShowing = ref(false)
+const {
+  tagIndex, favoriteTags, comicTags, tagIndexComics, tagTotal, tagCached, tagUnknownCount,
+  indexBuilding, indexRefreshing, indexRefreshDone, indexRefreshTotal, tagFetching, tagCheckFailed,
+  loadFavoritesIndex, loadFavoriteTags, refreshTagData, autoRefreshIndex, promptBuildIndex,
+  requestTagFetch, cancelTagFetch, resetAccountIndex,
+} = useFavoriteIndex({ folderId, total, serverPageSize, favoriteRequest })
 
-/// 批量操作的目标：每本带一份「这次处理哪些章节」，多章漫画先让用户决定
-interface BatchPlan {
-  comic: Comic
-  ids: number[]
-  skip: boolean
-}
-const pendingPlans = ref<BatchPlan[]>([])
-/// 多章漫画的决策弹层：跳过 / 逐本选章节 / 全部
-const batchSheetShowing = ref(false)
-const batchSheetMode = ref<'download' | 'export'>('download')
-const multiChapterNames = ref<string[]>([])
-/// 「选择章节」时逐本弹章节面板
-const pickShowing = ref(false)
-const pickQueue = ref<number[]>([])
-const pickIndex = ref(0)
-const pickComic = ref<Comic>()
-const pickDefaultIds = ref<number[]>([])
-/// 逐本选择时的「第 x / y 本」
-const pickTotal = ref(0)
-const pickCurrent = ref(0)
-/// 取详情期间先挡住重复点击（批量前要先知道每本有几章）
-const preparing = ref(false)
-/// 详情缓存：同一本再操作一次不用重新请求
-const detailCache = new Map<number, Comic>()
-const downloadFormat = ref<DownloadFormat>('Jpeg')
-/// 导出格式只记住这次的选择，用来给面板高亮默认项
-const exportFormat = ref<'pdf' | 'cbz'>('pdf')
-
-/// 下载格式选项：顺序按枚举书写顺序，文案与详情页共用
-const DOWNLOAD_FORMATS: Record<DownloadFormat, { label: string; hintKey: string }> = {
-  Jpeg: { label: 'jpg', hintKey: 'mobile.downloadJpegHint' },
-  Png: { label: 'png', hintKey: 'mobile.downloadPngHint' },
-  Webp: { label: 'webp', hintKey: 'mobile.downloadWebpHint' },
-}
-const DOWNLOAD_FORMAT_ORDER = Object.keys(DOWNLOAD_FORMATS) as DownloadFormat[]
-const downloadFormatOptions = computed(() =>
-  DOWNLOAD_FORMAT_ORDER.map((format) => ({
-    value: format,
-    label: DOWNLOAD_FORMATS[format].label,
-    hint: t(DOWNLOAD_FORMATS[format].hintKey),
-  })),
-)
-const exportFormatOptions = computed(() => [
-  { value: 'pdf', label: 'PDF' },
-  { value: 'cbz', label: 'CBZ', hint: t('mobile.exportCbzHint') },
-])
-
-function isDownloadFormat(value: string | null): value is DownloadFormat {
-  return value !== null && DOWNLOAD_FORMAT_ORDER.some((format) => format === value)
-}
-
-/// 上次选的下载格式与详情页共用同一个键：只决定面板打开时高亮哪一项
-const DOWNLOAD_FORMAT_KEY = 'mobile:downloadFormat'
-
-function rememberedDownloadFormat(): DownloadFormat {
-  try {
-    const saved = localStorage.getItem(DOWNLOAD_FORMAT_KEY)
-    if (isDownloadFormat(saved)) {
-      return saved
-    }
-  } catch {
-    // 忽略 localStorage 读取失败
-  }
-  return store.config?.downloadFormat ?? 'Jpeg'
-}
-
-function rememberDownloadFormat(format: DownloadFormat) {
-  try {
-    localStorage.setItem(DOWNLOAD_FORMAT_KEY, format)
-  } catch {
-    // 忽略 localStorage 写入失败
-  }
-}
-
-/// 标签快照：标签计数和 comicId -> 标签都由后端缓存提供，前端不自己算
-const tagIndex = ref<FavoritesFolderIndex | null>(null)
-const favoriteTags = ref<LocalTag[]>([])
-const comicTags = ref<Map<number, string[]>>(new Map())
-const tagTotal = ref(0)
-const tagCached = ref(0)
 const selectedTags = ref<string[]>([])
 /// 搜索框：keyword 是输入中的文字，activeKeyword 是回车生效的搜索词
 const keyword = ref('')
 const activeKeyword = ref('')
-const indexBuilding = ref(false)
-const tagFetching = ref(false)
-const tagFetchCancelled = ref(false)
-const tagCheckFailed = ref(0)
-/// 本会话里已经确认过核对代价的收藏夹：再点标签不重复弹提示
-const tagCheckConfirmed = new Set<number>()
-const indexPromptDismissed = new Set<number>()
-/// 下拉刷新自动更新索引的轻量进度：total 是这次要补标签的新收藏数，0 表示还在扫索引
-const indexRefreshing = ref(false)
-const indexRefreshDone = ref(0)
-const indexRefreshTotal = ref(0)
 /// 连点收藏夹/翻页时只认最后一次请求
 let requestId = 0
 
-const busy = computed(() => busyAction.value !== '' || preparing.value)
 /// 设置里可隐藏冷门标签：只影响标签筛选抽屉的展示
 const filteredFavoriteTags = computed(() =>
   hideRareTags.value
@@ -285,8 +153,6 @@ const {
 const tagFilterActive = computed(() => selectedTags.value.length > 0)
 const searchActive = computed(() => activeKeyword.value.trim() !== '')
 const filterActive = computed(() => searchActive.value || tagFilterActive.value)
-const tagIndexComics = computed(() => tagIndex.value?.comics ?? [])
-const tagUnknownCount = computed(() => Math.max(0, tagTotal.value - tagCached.value))
 
 /// 搜索按桌面收藏索引过滤：标题 / 作者 / 禁漫号；标签多选 = 同时包含（AND）
 const filteredIndexComics = computed(() => {
@@ -353,23 +219,12 @@ const folderOptions = computed(() => {
   return options
 })
 
-const busyText = computed(() => {
-  if (preparing.value) {
-    return t('mobile.batchPreparing')
-  }
-  if (busyAction.value === '') {
-    return ''
-  }
-  const progress = (action: string) =>
-    t('mobile.batchProgress', { action, done: batchDone.value, total: batchTotal.value })
-  if (busyAction.value === 'download') {
-    return progress(t('mobile.batchDownloading'))
-  }
-  if (busyAction.value === 'unfavorite') {
-    return progress(t('favorite.unfavorite'))
-  }
-  return progress(t('mobile.batchExporting'))
-})
+const busyText = computed(() => removing.value
+  ? t('mobile.batchProgress', {
+      action: t('favorite.unfavorite'), done: removalDone.value, total: removalTotal.value,
+    })
+  : transfers.value?.busyText ?? '',
+)
 
 const tagProgressText = computed(() => {
   if (!tagFilterActive.value) {
@@ -601,223 +456,6 @@ function clearSearch() {
   scrollToTop()
 }
 
-async function loadFavoritesIndex() {
-  if (store.userProfile === undefined) {
-    return
-  }
-  const current = favoriteRequest('index')
-  const index = await commands.getFavoritesIndex(folderId.value)
-  // 读的时候换了收藏夹：这份结果属于上一个目录，丢掉
-  if (!current()) {
-    return
-  }
-  tagIndex.value = index
-  if (index === null) {
-    favoriteTags.value = []
-    comicTags.value = new Map()
-    tagTotal.value = 0
-    tagCached.value = 0
-  }
-}
-
-/// 读标签快照：纯本地读缓存文件，不发请求
-async function loadFavoriteTags() {
-  if (store.userProfile === undefined) {
-    return
-  }
-  const current = favoriteRequest('tags')
-  const snapshot = await commands.getFavoritesTags(folderId.value)
-  if (!current()) {
-    return
-  }
-  favoriteTags.value = snapshot.tags
-  comicTags.value = new Map(snapshot.comics.map((comic) => [comic.id, comic.tags]))
-  tagTotal.value = snapshot.total
-  tagCached.value = snapshot.cached
-}
-
-async function refreshTagData() {
-  if (store.userProfile === undefined) {
-    return
-  }
-  await loadFavoritesIndex()
-  if (tagIndex.value !== null) {
-    await loadFavoriteTags()
-  }
-}
-
-/// 下拉刷新时自动增量更新索引：只对「索引已建过 + 标签已建立」的收藏夹生效，
-async function autoRefreshIndex() {
-  if (indexRefreshing.value || store.userProfile === undefined) {
-    return
-  }
-  // 索引是本地文件，先读一次：没建过就直接返回
-  const current = favoriteRequest()
-  await loadFavoritesIndex()
-  if (!current() || tagIndex.value === null) {
-    return
-  }
-  await loadFavoriteTags()
-  if (!current() || tagCached.value === 0) {
-    return
-  }
-
-  const targetFolder = folderId.value
-  const knownIds = new Set(tagIndexComics.value.map((comic) => comic.id))
-  indexRefreshing.value = true
-  indexRefreshDone.value = 0
-  indexRefreshTotal.value = 0
-  try {
-    const result = await commands.updateFavoritesIndex(targetFolder)
-    if (!current()) return
-    if (result.status === 'error') {
-      showError(result.error)
-      return
-    }
-    await loadFavoritesIndex()
-    if (!current()) return
-    await loadFavoriteTags()
-    if (!current()) return
-    // 新收藏还没有标签：用「补标签」同一套命令按本数报进度
-    const newIds = tagIndexComics.value
-      .filter(
-        (comic) => !knownIds.has(comic.id) && comicTags.value.get(comic.id) === undefined,
-      )
-      .slice(0, TAG_FETCH_BUDGET)
-      .map((comic) => comic.id)
-    indexRefreshTotal.value = newIds.length
-    for (let offset = 0; offset < newIds.length; offset += TAG_FETCH_CHUNK) {
-      if (!current()) {
-        break
-      }
-      const chunk = newIds.slice(offset, offset + TAG_FETCH_CHUNK)
-      const fetched = await commands.fetchComicTags(chunk, chunk.length)
-      if (!current()) return
-      if (fetched.status === 'error') {
-        showError(fetched.error)
-        break
-      }
-      await loadFavoriteTags()
-      indexRefreshDone.value = Math.min(indexRefreshTotal.value, offset + chunk.length)
-      if (fetched.data.fetched === 0) {
-        break
-      }
-    }
-  } catch (error) {
-    console.error(error)
-  } finally {
-    indexRefreshing.value = false
-  }
-}
-
-/// 首次按标签筛选/搜索要先有本地索引：先问一句，过程里用「正在建立索引…」占位
-function promptBuildIndex(force = false) {
-  if (indexBuilding.value || (!force && indexPromptDismissed.has(folderId.value))) {
-    return
-  }
-  const pages = serverPageSize.value > 0 ? Math.ceil(total.value / serverPageSize.value) : 0
-  dialog.warning({
-    title: t('favorite.index.buildTitle'),
-    content: () =>
-      h('div', { style: 'display:flex;flex-direction:column;gap:6px' }, [
-        h('div', t('favorite.index.buildScope')),
-        h('div', t('favorite.index.buildTime', { total: total.value, pages })),
-        h('div', t('favorite.index.buildStaleNote')),
-      ]),
-    positiveText: t('favorite.index.buildConfirm'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => void buildIndex(),
-    onNegativeClick: () => indexPromptDismissed.add(folderId.value),
-  })
-}
-
-async function buildIndex() {
-  const current = favoriteRequest()
-  indexBuilding.value = true
-  try {
-    const result = await commands.buildFavoritesIndex(folderId.value)
-    if (!current()) return
-    if (result.status === 'error') {
-      showError(result.error)
-      return
-    }
-    await refreshTagData()
-    message.success(t('favorite.index.built', { total: result.data.total }))
-  } finally {
-    indexBuilding.value = false
-  }
-}
-
-
-/// 开始核对前的代价提示：每个收藏夹本会话只问一次
-function requestTagFetch() {
-  if (tagFetching.value || tagUnknownCount.value === 0 || tagIndex.value === null) {
-    return
-  }
-  if (tagCheckConfirmed.has(folderId.value)) {
-    void fetchMissingTags()
-    return
-  }
-
-  const count = Math.min(tagUnknownCount.value, TAG_FETCH_BUDGET)
-  dialog.warning({
-    title: t('favorite.tags.fetchTitle'),
-    content: () => h('div', t('favorite.tags.fetchSimple', { count })),
-    positiveText: t('favorite.tags.fetchConfirm'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => {
-      tagCheckConfirmed.add(folderId.value)
-      void fetchMissingTags()
-    },
-  })
-}
-
-/// 分批补标签：每核完一批就刷新快照，筛选结果随缓存一点点变多；可随时停止
-async function fetchMissingTags() {
-  if (tagFetching.value || tagIndex.value === null) {
-    return
-  }
-  const current = favoriteRequest()
-  tagFetchCancelled.value = false
-  tagCheckFailed.value = 0
-  tagFetching.value = true
-  try {
-    let budget = TAG_FETCH_BUDGET
-    while (budget > 0 && !tagFetchCancelled.value && current()) {
-      const ids = tagIndexComics.value
-        .filter((comic) => comicTags.value.get(comic.id) === undefined)
-        .slice(0, Math.min(TAG_FETCH_CHUNK, budget))
-        .map((comic) => comic.id)
-      if (ids.length === 0) {
-        break
-      }
-      const result = await commands.fetchComicTags(ids, ids.length)
-      if (!current()) return
-      if (result.status === 'error') {
-        showError(result.error)
-        break
-      }
-      budget -= ids.length
-      tagCheckFailed.value += result.data.failed
-      await loadFavoriteTags()
-      // 一本都没取到：多半是网络或登录问题，别在这儿无限转
-      if (result.data.fetched === 0) {
-        break
-      }
-    }
-  } finally {
-    tagFetching.value = false
-  }
-}
-
-function cancelTagFetch() {
-  if (!tagFetching.value) {
-    return
-  }
-  tagFetchCancelled.value = true
-  message.info(t('favorite.tags.fetchStopped'))
-}
-
 async function toggleFilter(filter: FavoriteFilter) {
   activeFilter.value = activeFilter.value === filter ? null : filter
   if (!tagsExpanded.value) return
@@ -855,12 +493,6 @@ function selectFolder(id: number) {
   keyword.value = ''
   activeKeyword.value = ''
   selectedTags.value = []
-  favoriteTags.value = []
-  comicTags.value = new Map()
-  tagIndex.value = null
-  tagTotal.value = 0
-  tagCached.value = 0
-  tagCheckFailed.value = 0
   clearListMemory(MEMORY_KEY)
   clearListCache(MEMORY_KEY)
   scrollToTop()
@@ -897,47 +529,6 @@ function onCardLongPress(comic: { id: number }) {
   enter(comic.id)
 }
 
-/// 打开分组：取一次收藏夹全量数据，只显示组内的那几本；列表本身的顺序不动
-async function openGroup(groupId: string) {
-  if (busy.value || selecting.value) {
-    return
-  }
-  exit()
-  activeGroupId.value = groupId
-  groupViewOpen.value = true
-  void backfillGroupMeta(groupId)
-  scrollToTop()
-}
-
-/// 老分组（或建组时不在当前页的漫画）没有标题/作者快照：用本地收藏索引补上并落盘，
-/// 索引是本地文件，不联网。补不到的先用「JM号」占位。
-async function backfillGroupMeta(groupId: string) {
-  const group = findFavoriteGroup(groupId)
-  if (group === undefined || store.userProfile === undefined) {
-    return
-  }
-  const missing = group.comicIds.filter((id) => group.meta[String(id)] === undefined)
-  if (missing.length === 0) {
-    return
-  }
-  const index = await commands.getFavoritesIndex(0)
-  if (index === null || index.comics === undefined) {
-    return
-  }
-  const byId = new Map(index.comics.map((comic) => [comic.id, comic]))
-  const patch: Record<string, { name: string; author: string }> = {}
-  for (const comicId of missing) {
-    const hit = byId.get(comicId)
-    if (hit !== undefined) {
-      patch[String(comicId)] = { name: hit.name, author: hit.author }
-    }
-  }
-  if (Object.keys(patch).length === 0) {
-    return
-  }
-  setGroupMeta(groupId, patch)
-}
-
 /// 建组 / 加入时把标题和作者一起存下来，分组视图就不用再拉整个收藏夹
 function groupMetaFor(comicIds: number[]): Record<string, { name: string; author: string }> {
   const meta: Record<string, { name: string; author: string }> = {}
@@ -959,192 +550,6 @@ function groupMetaFor(comicIds: number[]): Record<string, { name: string; author
   return meta
 }
 
-function closeGroupView() {
-  if (!groupViewOpen.value) {
-    return
-  }
-  groupViewOpen.value = false
-  scrollToTop()
-}
-
-/// 创建 / 重命名共用一个输入弹窗：默认值预填，确认时去掉首尾空格
-function promptGroupName(
-  title: string,
-  initial: string,
-  confirmText: string,
-  onConfirm: (name: string) => void,
-) {
-  let name = initial
-  dialog.warning({
-    title,
-    content: () =>
-      h(NInput, {
-        defaultValue: initial,
-        maxlength: 24,
-        placeholder: t('favorite.groups.namePlaceholder'),
-        'onUpdate:value': (value: string) => {
-          name = value
-        },
-      }),
-    positiveText: confirmText,
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => {
-      const trimmed = name.trim()
-      if (trimmed === '') {
-        message.warning(t('favorite.groups.nameEmpty'))
-        return false
-      }
-      onConfirm(trimmed)
-      return true
-    },
-  })
-}
-
-/// 把当前选中的漫画收进新分组：只写本地，收藏夹内容与顺序都不变
-function createGroupFromSelection() {
-  if (selectedCount.value === 0 || busy.value) {
-    return
-  }
-  const comicIds = orderByListOrder([...selectedIds.value])
-  const defaultName = t('favorite.groups.defaultName', { n: groups.value.length + 1 })
-  promptGroupName(
-    t('favorite.groups.createTitle'),
-    defaultName,
-    t('favorite.groups.create'),
-    (name) => {
-      createFavoriteGroup(name, comicIds, groupMetaFor(comicIds))
-      // 建完顺手展开抽屉，能立刻看到新分组的四宫格
-      activeFilter.value = 'groups'
-      message.success(t('favorite.groups.createSuccess', { name, count: comicIds.length }))
-      exit()
-    },
-  )
-}
-
-/// 没有分组时「添加到分组」只提示一句，不弹空列表
-function showNoGroupHint() {
-  createGroupFromSelection()
-}
-
-/// 添加到已有分组：弹分组列表，点哪个就追加进哪个，重复的跳过并报本数
-function openAddToGroup() {
-  if (selectedCount.value === 0 || busy.value) {
-    return
-  }
-  if (groups.value.length === 0) {
-    showNoGroupHint()
-    return
-  }
-  const comicIds = orderByListOrder([...selectedIds.value])
-  const picker = dialog.warning({
-    title: t('favorite.groups.addTitle'),
-    content: () =>
-      h(
-        'div',
-        { style: 'display:flex;flex-direction:column;gap:6px' },
-        groups.value.map((group) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              style:
-                'padding:8px 10px;border:1px solid #eee;border-radius:10px;background:#fafafa;color:#333;font-size:13px;text-align:left',
-              onClick: () => {
-                const result = addComicsToGroup(group.id, comicIds, groupMetaFor(comicIds))
-                picker.destroy()
-                exit()
-                if (result.added === 0) {
-                  message.info(
-                    t('favorite.groups.addSkippedAll', {
-                      name: group.name,
-                      skipped: result.skipped,
-                    }),
-                  )
-                  return
-                }
-                if (result.skipped > 0) {
-                  message.success(
-                    t('favorite.groups.addPartial', {
-                      name: group.name,
-                      added: result.added,
-                      skipped: result.skipped,
-                    }),
-                  )
-                  return
-                }
-                message.success(
-                  t('favorite.groups.addDone', { name: group.name, count: result.added }),
-                )
-              },
-            },
-            `${group.name}（${t('favorite.groups.count', { count: group.comicIds.length })}）`,
-          ),
-        ),
-      ),
-    action: () =>
-      h('div', { style: 'display:flex;justify-content:flex-end;gap:8px' }, [
-        h(
-          NButton,
-          {
-            size: 'small',
-            onClick: () => {
-              picker.destroy()
-              createGroupFromSelection()
-            },
-          },
-          { default: () => t('favorite.new') },
-        ),
-        h(
-          NButton,
-          { size: 'small', onClick: () => picker.destroy() },
-          { default: () => t('common.cancel') },
-        ),
-      ]),
-  })
-}
-
-function renameActiveGroup() {
-  const group = activeGroup.value
-  if (group === undefined) {
-    return
-  }
-  promptGroupName(t('favorite.groups.renameTitle'), group.name, t('favorite.groups.save'), (name) => {
-    renameFavoriteGroup(group.id, name)
-    message.success(t('favorite.groups.renamed', { name }))
-  })
-}
-
-/// 删除分组只删本地记录：收藏夹里的漫画、顺序、分页都不受影响
-function deleteActiveGroup() {
-  const group = activeGroup.value
-  if (group === undefined) {
-    return
-  }
-  dialog.warning({
-    title: t('favorite.groups.deleteTitle'),
-    content: t('favorite.groups.deleteConfirm', { name: group.name }),
-    positiveText: t('favorite.groups.delete'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => {
-      const undo = removeGroupWithUndo(group.id)
-      groupViewOpen.value = false
-      if (undo) showUndo(t('favorite.groups.deleted', { name: group.name }), undo)
-    },
-  })
-}
-
-/// 移除选中：只把 comicId 从分组里去掉，漫画仍在收藏夹里
-function removeSelectedFromGroup() {
-  const group = activeGroup.value
-  if (group === undefined || selectedCount.value === 0 || busy.value) {
-    return
-  }
-  const count = selectedIds.value.size
-  const undo = removeMembersWithUndo(group.id, [...selectedIds.value])
-  exit()
-  if (undo) showUndo(t('favorite.groups.removeDone', { count }), undo)
-}
-
 /// 批量操作按用户看到的顺序逐本处理：先按当前列表（筛选时是命中集）的展示顺序，
 /// 不在当前列表里的选中项（跨页等）接在后面，仍保持各自的选中顺序。
 function orderByListOrder(ids: number[]): number[] {
@@ -1161,284 +566,8 @@ function orderByListOrder(ids: number[]): number[] {
   return [...inList, ...ids.filter((id) => !position.has(id))]
 }
 
-/// 并行取选中漫画的详情并缓存
-async function loadSelectedComics(): Promise<Comic[]> {
-  const current = favoriteRequest()
-  const ids = orderByListOrder([...selectedIds.value])
-  preparing.value = true
-  batchDone.value = 0
-  batchTotal.value = ids.length
-  try {
-    const results = await Promise.all(
-      ids.map(async (id) => {
-        const cached = detailCache.get(id)
-        if (cached !== undefined) {
-          return cached
-        }
-        try {
-          const result = await retryResult(() => commands.getComic(id))
-          if (result.status === 'error') {
-            console.error(result.error)
-            return undefined
-          }
-          if (!current()) return undefined
-          detailCache.set(id, result.data)
-          return result.data
-        } catch (error) {
-          console.error(error)
-          return undefined
-        } finally {
-          batchDone.value += 1
-        }
-      }),
-    )
-    return results.filter((comic): comic is Comic => comic !== undefined)
-  } finally {
-    preparing.value = false
-  }
-}
-
-/// 批量入口：多章漫画先问怎么处理
-async function startBatch(mode: 'download' | 'export') {
-  if (selectedCount.value === 0 || busy.value) {
-    return
-  }
-  batchSheetMode.value = mode
-  const current = favoriteRequest()
-  const comics = await loadSelectedComics()
-  if (!current()) return
-  if (comics.length === 0) {
-    message.warning(t('mobile.startFailed'))
-    return
-  }
-  pendingPlans.value = comics.map((comic) => ({
-    comic,
-    ids:
-      mode === 'download'
-        ? comic.chapterInfos.filter((chapter) => chapter.isDownloaded !== true).map((chapter) => chapter.chapterId)
-        : comic.chapterInfos.map((chapter) => chapter.chapterId),
-    skip: false,
-  }))
-
-  const multi = pendingPlans.value.filter((plan) => plan.comic.chapterInfos.length > 1)
-  if (multi.length === 0) {
-    openFormatSheet()
-    return
-  }
-  multiChapterNames.value = multi.map((plan) => plan.comic.name)
-  batchSheetShowing.value = true
-}
-
-/// 多章漫画的处理方式
-function onBatchChoice(choice: 'skip' | 'pick' | 'all') {
-  batchSheetShowing.value = false
-  if (choice === 'skip') {
-    for (const plan of pendingPlans.value) {
-      if (plan.comic.chapterInfos.length > 1) {
-        plan.skip = true
-      }
-    }
-    openFormatSheet()
-    return
-  }
-  if (choice === 'all') {
-    openFormatSheet()
-    return
-  }
-
-  pickQueue.value = pendingPlans.value
-    .map((plan, index) => (plan.comic.chapterInfos.length > 1 ? index : -1))
-    .filter((index) => index >= 0)
-  pickTotal.value = pickQueue.value.length
-  nextPick()
-}
-
-function nextPick() {
-  const index = pickQueue.value.shift()
-  if (index === undefined) {
-    openFormatSheet()
-    return
-  }
-  const plan = pendingPlans.value[index]
-  pickIndex.value = index
-  pickCurrent.value = pickTotal.value - pickQueue.value.length
-  pickComic.value = plan.comic
-  pickDefaultIds.value = plan.ids
-  pickShowing.value = true
-}
-
-const pickStepText = computed(() =>
-  pickTotal.value > 1
-    ? t('mobile.chapterChooseStep', { current: pickCurrent.value, total: pickTotal.value })
-    : undefined,
-)
-
-const pickChapters = computed<ChapterOption[]>(() =>
-  (pickComic.value?.chapterInfos ?? []).map((chapter) => ({
-    id: chapter.chapterId,
-    title: chapter.chapterTitle,
-    downloaded: chapter.isDownloaded === true,
-  })),
-)
-
-function onChapterPick(ids: number[]) {
-  const plan = pendingPlans.value[pickIndex.value]
-  if (plan !== undefined) {
-    plan.ids = ids
-  }
-  pickShowing.value = false
-  nextPick()
-}
-
-/// 章节范围定下来后弹格式面板
-function openFormatSheet() {
-  if (batchSheetMode.value === 'download') {
-    downloadFormat.value = rememberedDownloadFormat()
-    downloadSheetShowing.value = true
-    return
-  }
-  exportSheetShowing.value = true
-}
-
-/// 选定格式后逐本建下载任务
-async function downloadWithFormat(value: string) {
-  if (!isDownloadFormat(value) || selectedCount.value === 0 || busy.value) {
-    return
-  }
-  const format = value
-  busyAction.value = 'download'
-  batchDone.value = 0
-  batchTotal.value = pendingPlans.value.length
-  let created = 0
-  let alreadyDownloaded = 0
-  let failed = 0
-  try {
-    // 只改内存，写盘交给统一保存
-    if (store.config !== undefined) {
-      store.config.downloadFormat = format
-    }
-    rememberDownloadFormat(format)
-    downloadSheetShowing.value = false
-    // 按列表顺序逐本建任务
-    for (const plan of pendingPlans.value) {
-      if (plan.skip) {
-        batchDone.value += 1
-        continue
-      }
-      if (plan.ids.length === 0) {
-        alreadyDownloaded += 1
-        batchDone.value += 1
-        continue
-      }
-      try {
-        // 只建选中章节的任务
-        await commands.createDownloadTasks(plan.comic, plan.ids)
-        created += 1
-      } catch (error) {
-        failed += 1
-        console.error(error)
-      }
-      batchDone.value += 1
-    }
-  } finally {
-    busyAction.value = ''
-  }
-
-  const parts = [t('favorite.createdTasks', { created })]
-  if (alreadyDownloaded > 0) {
-    parts.push(t('favorite.allDownloaded', { count: alreadyDownloaded }))
-  }
-  if (failed > 0) {
-    parts.push(t('favorite.failedCount', { count: failed }))
-  }
-  if (failed > 0) {
-    message.warning(parts.join('，'), { duration: 8000 })
-  } else {
-    message.success(parts.join('，'), { duration: 8000 })
-  }
-  exit()
-}
-
-/// 选定格式后关面板，再按格式走各自的批量导出
-async function exportWithFormat(value: string) {
-  if (busy.value || (value !== 'pdf' && value !== 'cbz')) {
-    return
-  }
-  exportFormat.value = value
-  exportSheetShowing.value = false
-  if (value === 'pdf') {
-    await exportSelectedPdf()
-  } else {
-    await exportSelectedCbz()
-  }
-}
-
-/// 逐本导出 cbz：免下载直出，每本一个导出任务，失败只影响这一本
-async function exportSelectedCbz() {
-  if (selectedCount.value === 0 || busy.value) {
-    return
-  }
-  const plans = pendingPlans.value.filter((plan) => !plan.skip && plan.ids.length > 0)
-  busyAction.value = 'exportCbz'
-  batchDone.value = 0
-  batchTotal.value = plans.length
-  let exported = 0
-  let failed = 0
-  try {
-    for (const plan of plans) {
-      try {
-        // 按选中的章节导（全部时就是所有章节）
-        const result = await commands.exportCbzChaptersWithoutDownload(plan.comic, plan.ids)
-        if (result.status === 'error') {
-          failed += 1
-          console.error(result.error)
-        } else {
-          exported += 1
-        }
-      } catch (error) {
-        failed += 1
-        console.error(error)
-      }
-      batchDone.value += 1
-    }
-  } finally {
-    busyAction.value = ''
-  }
-
-  const parts: string[] = []
-  if (exported > 0) {
-    parts.push(t('favorite.exportedMsg', { count: exported }))
-  }
-  if (failed > 0) {
-    parts.push(t('favorite.failedCount', { count: failed }))
-  }
-  if (parts.length === 0) {
-    parts.push(t('mobile.batchFailed', { count: plans.length }))
-  }
-  const summary = parts.join('，')
-  if (failed > 0) {
-    message.warning(summary, { duration: 8000 })
-  } else {
-    message.success(summary, { duration: 8000 })
-  }
-  if (exported > 0) {
-    exit()
-  }
-}
-
-async function exportSelectedPdf() {
-  const plans = pendingPlans.value.filter((plan) => !plan.skip && plan.ids.length > 0)
-  if (plans.length === 0 || busy.value) {
-    return
-  }
-  const jobs = plans.map(({ comic, ids }) => enqueuePdf(comic, { ids }))
-  message.info(t('exportProgress.pdfQueued'))
-  exit()
-  const results = await Promise.all(jobs)
-  const failed = results.filter(result => result.status === 'error' && result.error.code !== 'pdf_cancelled').length
-  const completed = results.filter(result => result.status === 'ok').length
-  if (failed) message.warning(t('mobile.pdfFailed', { count: failed }))
-  else if (completed) message.success(t('mobile.pdfExported', { count: completed }))
+function orderedSelection() {
+  return orderByListOrder([...selectedIds.value])
 }
 
 /// 取消收藏：只移除收藏，不删除本地文件；逐本调用和桌面收藏按钮同一个命令
@@ -1449,7 +578,9 @@ async function unfavoriteSelected() {
   const comicIds = [...selectedIds.value]
   const current = favoriteRequest()
   if (folderId.value === TEMP_FOLDER_ID) {
-    busyAction.value = 'unfavorite'
+    removalDone.value = 0
+    removalTotal.value = comicIds.length
+    removing.value = true
     try {
       const { count, undo } = await removeTemporaryWithUndo(comicIds)
       if (current()) exit()
@@ -1458,7 +589,7 @@ async function unfavoriteSelected() {
       console.error(error)
       message.error(t('favorite.failedCount', { count: comicIds.length }))
     } finally {
-      busyAction.value = ''
+      removing.value = false
     }
     return
   }
@@ -1475,9 +606,9 @@ async function unfavoriteSelected() {
 
 async function runUnfavorite(comicIds: number[]) {
   const current = favoriteRequest()
-  busyAction.value = 'unfavorite'
-  batchDone.value = 0
-  batchTotal.value = comicIds.length
+  removing.value = true
+  removalDone.value = 0
+  removalTotal.value = comicIds.length
   let removed = 0
   let failed = 0
   try {
@@ -1497,10 +628,10 @@ async function runUnfavorite(comicIds: number[]) {
         failed += 1
         console.error(error)
       }
-      batchDone.value += 1
+      removalDone.value += 1
     }
   } finally {
-    busyAction.value = ''
+    removing.value = false
   }
 
   if (!current()) return
@@ -1598,25 +729,14 @@ watch(
       page.value = 1
       exit()
       activeFilter.value = null
-      downloadSheetShowing.value = exportSheetShowing.value = false
-      batchSheetShowing.value = pickShowing.value = false
-      pendingPlans.value = []
-      detailCache.clear()
-      tagIndex.value = null
-      favoriteTags.value = []
-      comicTags.value = new Map()
-      tagTotal.value = 0
-      tagCached.value = 0
-      tagCheckFailed.value = 0
+      transfers.value?.reset()
+      resetAccountIndex()
       selectedTags.value = []
       keyword.value = ''
       activeKeyword.value = ''
       folderCounts.value = new Map()
       folderCountsLoading.value = false
       groupViewOpen.value = false
-      tagCheckConfirmed.clear()
-      indexPromptDismissed.clear()
-      tagFetchCancelled.value = true
       await load(1)
       return
     }
@@ -1729,16 +849,16 @@ onBeforeUnmount(() => {
       @clear="clearSelection"
       @cancel="exit">
       <!-- 没有分组时按钮禁用，外层接住点击给出提示（disabled 按钮自己不收点击） -->
-      <span v-if="!groupViewOpen && groups.length === 0" class="add-hint" @click="showNoGroupHint">
+      <span v-if="!groupViewOpen && groups.length === 0" class="add-hint" @click="openAddToGroup">
         <button type="button" disabled>{{ t('favorite.groups.addTo') }}</button>
       </span>
       <button v-else-if="!groupViewOpen" type="button" :disabled="busy" @click="openAddToGroup">
         {{ t('favorite.groups.addTo') }}
       </button>
-      <button class="primary" type="button" :disabled="busy" @click="startBatch('download')">
+      <button class="primary" type="button" :disabled="busy" @click="transfers?.startBatch('download')">
         {{ t('favorite.download') }}
       </button>
-      <button class="primary" type="button" :disabled="busy" @click="startBatch('export')">
+      <button class="primary" type="button" :disabled="busy" @click="transfers?.startBatch('export')">
         {{ t('comic.export') }}
       </button>
       <button v-if="groupViewOpen" class="danger" type="button" :disabled="busy" @click="removeSelectedFromGroup">
@@ -1947,40 +1067,13 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <!-- 选中项里有多章漫画：先决定跳过 / 逐本选章节 / 全部章节 -->
-    <batch-chapter-sheet
-      v-model:showing="batchSheetShowing"
-      :mode="batchSheetMode"
-      :names="multiChapterNames"
-      @choose="onBatchChoice" />
-
-    <!-- 逐本选章节：和详情页共用同一张章节面板 -->
-    <chapter-choose-sheet
-      v-if="pickComic !== undefined"
-      v-model:showing="pickShowing"
-      :mode="batchSheetMode"
-      :chapters="pickChapters"
-      :default-selected="pickDefaultIds"
-      :comic-name="pickComic.name"
-      :step-text="pickStepText"
-      @confirm="onChapterPick" />
-
-    <!-- 下载 / 导出格式面板：选定后才开始批量操作，取消则什么都不做 -->
-    <format-choose-sheet
-      v-model:showing="downloadSheetShowing"
-      :title="t('mobile.downloadChooseTitle')"
-      :options="downloadFormatOptions"
-      :selected="downloadFormat"
-      :busy="busy"
-      @confirm="downloadWithFormat" />
-
-    <format-choose-sheet
-      v-model:showing="exportSheetShowing"
-      :title="t('mobile.exportChooseTitle')"
-      :options="exportFormatOptions"
-      :selected="exportFormat"
-      :busy="busy"
-      @confirm="exportWithFormat" />
+    <favorite-batch-sheets
+      ref="transfers"
+      :ordered-ids="orderedSelection"
+      :favorite-request="favoriteRequest"
+      :has-selection="selectedCount > 0"
+      :disabled="removing"
+      @done="exit" />
   </section>
 </template>
 

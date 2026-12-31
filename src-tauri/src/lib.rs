@@ -302,11 +302,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if window.label() == READER_WINDOW_LABEL {
-                if let tauri::WindowEvent::Resized(size) = event {
-                    reader_window::remember_resize(window, size.width);
-                }
+                reader_window::remember_geometry(window, event);
                 if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                    reader_window::save_width(window.app_handle());
+                    reader_window::save_geometry(window.app_handle());
                 }
             }
             // 阅读窗口关掉了就释放它的后端缓存
@@ -326,7 +324,7 @@ pub fn run() {
                     if let Some(reader_window) =
                         window.app_handle().get_webview_window(READER_WINDOW_LABEL)
                     {
-                        reader_window::save_width(window.app_handle());
+                        reader_window::save_geometry(window.app_handle());
                         let _ = reader_window.close();
                     }
 
@@ -360,8 +358,6 @@ pub fn run() {
         })
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
-            #[cfg(desktop)]
-            app.manage(reader_window::ReaderWidth::default());
             builder.mount_events(app);
 
             let app_data_dir = app
@@ -373,6 +369,9 @@ pub fn run() {
                 "failed to create app data dir: {}",
                 app_data_dir.display()
             ))?;
+
+            #[cfg(desktop)]
+            app.manage(reader_window::ReaderGeometry::load(&app_data_dir));
 
             // panic hook 落盘用同一个日志目录（logger 的 logs_dir 也在 app_data_dir/日志）
             crash::set_log_dir(app_data_dir.join("日志"));
